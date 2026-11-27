@@ -125,9 +125,10 @@ Adding a `ClientInterface` method updates `CachingClient`, `stubClient` in `inte
 - Files: Modify `internal/web/templates/base.html`, `internal/web/server.go`, Create `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, Modify `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 9 steps 1 and 2
-- Verify: `go test ./internal/web/ -count=1 -run 'TestPrintersPageOrdersByNameAndReloads|TestPrintersPageEmpty|TestPrintersPagePrinterLoadError|TestQueuePageNavListsPrintersFirst'`
+- Verify: `go test ./internal/web/ -count=1 -run 'TestPrintersPageOrdersByName|TestPrintersPageEmpty|TestPrintersPagePrinterLoadError|TestQueuePageNavListsPrintersFirst'`
 - Acceptance:
-  - `GET /printers` returns `200` HTML with heading `Printers`, `#printers`, `#last-refresh` text starting `Last refreshed: `, and a script that reloads after `10000` milliseconds
+  - `GET /printers` returns `200` HTML with heading `Printers` and `#printers`
+  - The response has no `#last-refresh` and the script source has no `location.reload`
   - `#nav-printers` is the first nav link, `href="/printers"`, label `Printers`, and class `active` on `/printers`
   - `GET /queue` renders `#nav-printers` before the Print Queue link, and `#nav-printers` is not active
   - Printer `{id: b, name: alpha}` renders `id="printer-b"` before printer `{id: a, name: Beta}` renders `id="printer-a"`

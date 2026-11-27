@@ -10,7 +10,7 @@
 
 `#printers` is `display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px`. Each `article.printer` is 240×320, `position: relative`, with the status background from `user-flows.md`. The name is white. The thumbnail inset is `#f8fafc`. `#ready-{id}` sits in the top-right of the article. A disabled checkbox uses `opacity: 0.45`. `.error-overlay` is absolutely positioned across the top of the thumbnail, one line, ellipsis, background `rgba(220,38,38,0.92)`, white text. `.progress` is an 8px bar. `.time-left` is directly under it.
 
-The reload script matches the queue page: write `#last-refresh` as `Last refreshed: ` plus `toLocaleTimeString()`, then `setTimeout` of `10000` calling `location.reload()`.
+The page does not reload on a timer. `#last-refresh` is not rendered. How blocks update after the first response is specified by a follow-up to live-updates, not by this file.
 
 ## Data the handler loads
 

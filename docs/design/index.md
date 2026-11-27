@@ -3,4 +3,5 @@
 | Design | Status | Progress |
 |---|---|---|
 | [smart-queue](smart-queue/) | complete | all 4 batches |
-| [printers-page](printers-page/) | ready | not started |
+| [live-updates](live-updates/) | ready | not started |
+| [printers-page](printers-page/) | blocked on live-updates | not started |

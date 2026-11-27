@@ -53,7 +53,7 @@ Buddy instead weights each pending job by age, `2^(age / half-life)`, matches no
 - Turning off sets `automaticQueueMatching` to true even when it was already false before turn-on.
 - Prioritize does not move a job between normal and low.
 - There is no confirm step on Prioritize. There is a confirm step on both switch directions.
-- The queue page keeps its 10 second reload. That reload only reads the cache.
+- A manual reload of `/queue` reads the cached plan and does not rematch. The 10-second timer reload is withdrawn by [live-updates](../live-updates/).
 - A priority other than `1000` is a normal job. `1000` is low.
 - The queue page lists one row per visible pending job. Copies that share a part, label, and colors are separate rows, each with its own assignment. The xN collapse is not rendered.
 - `Plan.Enabled` matches the state file as soon as that file is saved. Assignment rows publish only after a finished recompute, and, when the switch is on, only after every reservation PATCH for that plan has succeeded.

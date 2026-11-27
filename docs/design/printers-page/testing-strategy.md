@@ -6,7 +6,7 @@ Unit tests cover colour, time and percent text, preview edges, and next-job sele
 
 | Flow | Test |
 |---|---|
-| Flow 1 | `TestPrintersPageOrdersByNameAndReloads` |
+| Flow 1 | `TestPrintersPageOrdersByName` |
 | Flow 1 on `/queue` | `TestQueuePageNavListsPrintersFirst` |
 | Flow 2 | `TestPrintersPageRunningJob` |
 | Flow 3 | `TestPrintersPageSmartQueueAssignment` |

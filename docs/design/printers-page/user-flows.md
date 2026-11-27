@@ -15,8 +15,8 @@ Block markup, on every flow that renders a printer:
 **Steps:**
 1. Open `/printers`, or click **Printers** (`#nav-printers`, the first nav link) → the URL stays `/printers`, `#nav-printers` is active, and the **Print Queue** link is second.
 2. The page shows a heading `Printers` and `#printers`, a left-to-right wrap of the blocks, one per printer, ordered A–Z by name ignoring case, then by printer id.
-3. `#last-refresh` shows `Last refreshed: ` plus the browser's local time.
-4. After 10 seconds `location.reload()` runs.
+3. The page does not show `#last-refresh`, and its script does not call `location.reload()`.
+4. Updates after the first response are specified by a follow-up to [live-updates](../live-updates/), not by this design.
 **Error paths:**
 - Loading printers fails → Flow 9 step 2.
 - The store has no printers → Flow 9 step 1.

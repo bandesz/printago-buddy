@@ -14,8 +14,8 @@ Always includes:
 
 - `#nav-printers` as the first nav link, labeled `Printers`, with `href="/printers"`. On this page it has class `active`. The **Print Queue** link is second.
 - A heading `Printers`.
-- `#last-refresh`.
-- A script that calls `location.reload()` after `10000` milliseconds.
+- No `#last-refresh`.
+- No script that calls `location.reload()`.
 
 Query `error`, when non-empty, is shown in `.error`.
 

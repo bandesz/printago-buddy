@@ -5,8 +5,11 @@ A printers floor page at `/printers`, first in the left nav. Each printer is a f
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.
 
 ## Implementation status
-**Status:** ready
+**Status:** blocked
+**Blocked on:** [live-updates](../live-updates/)
 **Progress:** not started
+
+Do not implement `/printers` from this design until a follow-up specifies how blocks update on the live socket. The 10-second reload is withdrawn.
 
 ## Read this first
 
@@ -25,7 +28,7 @@ The queue page lists jobs. It does not show, at a glance, which printer is offli
 
 ## Decisions
 
-1. **Server-rendered HTML.** `GET /printers` returns the blocks. The browser reloads the page every 10 seconds, the same way `/queue` does. There is no JSON poll and no MQTT client.
+1. **Server-rendered HTML.** `GET /printers` returns the blocks. The page does not reload on a timer. Live updates wait on [live-updates](../live-updates/). There is no browser MQTT client.
 2. **Colour order.** Offline, then error, then running, then a next job, then no job. The ready toggle does not change the colour. It is disabled only while the block is running.
 3. **Progress comes from job telemetry.** The latest sample's `percent` and `timeRemaining` (seconds) fill the bar. The page fetches telemetry while rendering, for the current job of a printer that is running or in error.
 4. **Next job.** With smart queue on, the block shows that printer's plan assignment. With smart queue off, it shows the earliest pending job the smart queue would allow on that printer, and the same job can show on every idle printer that can run it. A tag whose name starts with `build_plate_` does not block this preview. The smart queue plan and `Edges` stay unchanged.
@@ -47,14 +50,14 @@ The queue page lists jobs. It does not show, at a glance, which printer is offli
 - Overlay text is that latest error event's message when it is non-empty, otherwise `errorMessage` on the job, otherwise `Error`.
 - Slots, materials, or variants failing to load uses the queue page's early return: the banner is shown and there are no blocks.
 - A part-assignment miss logs a warning and leaves that job's filament list empty. It does not add a banner.
-- `location.reload()` keeps a `?error=` query until the operator opens `/printers` without it.
+- A `?error=` query is shown on the first response. This design does not reload the document.
 - The daemon still has no login.
 - `user.tags` that is not an `&=` list is not treated as a build-plate exception.
 - A nil plan snapshot is smart queue off. A plan with `Enabled` true still supplies next jobs when `Err` is non-empty.
 
 ## Non-goals
 
-- No MQTT subscription and no slicer-progress topic.
+- No browser MQTT client and no slicer-progress topic. Daemon MQTT belongs to live-updates.
 - No change to smart queue assignment, reservations, or `Edges`.
 - No printer detail page. The block is not a link.
 - No cancel, prioritize, or filament editor on this page.
@@ -67,4 +70,4 @@ The queue page lists jobs. It does not show, at a glance, which printer is offli
 
 1. **Printago reads** — printer status fields, confirm-ready, active and single job reads, telemetry.
 2. **Block decision** — colour, progress text, preview edges, next job.
-3. **Printers page** — nav, blocks, reload, ready toggle, load failures.
+3. **Printers page** — nav, blocks, ready toggle, load failures. Not started. Blocked on live-updates.

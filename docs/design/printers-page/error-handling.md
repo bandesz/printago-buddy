@@ -16,4 +16,4 @@ A part-assignment error is logged and that job's filament list is empty. No bann
 
 `POST /printers/ready` does not render the page. It redirects as `public-surface.md` specifies. The checkbox the operator sees after the redirect is the confirmed-ready value from the following `GET`, so a rejected update leaves the previous value.
 
-`location.reload()` repeats a `?error=` query. Opening `/printers` with no query clears it.
+A `?error=` query is shown on the first response. This design does not reload the document.

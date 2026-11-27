@@ -2,6 +2,8 @@
 
 This file is the behaviour contract for smart queue.
 
+The 10-second timer reload and the scripted navigation after a queue post are superseded by [live-updates](../live-updates/). A manual browser reload of `/queue` still follows Flow 2. With `X-Buddy-Inline: 1`, turning smart queue on or off stays on `/queue` and the socket updates the control. Without that header, the post still redirects.
+
 A pending job Buddy manages is a pending job with no `parentJobId`. Merged-plate children are shown and otherwise left alone.
 
 Assignment cell text is one of:
@@ -28,7 +30,7 @@ Assignment cell text is one of:
 **Actor:** operator
 **Precondition:** A plan is cached. The switch may be on or off.
 **Steps:**
-1. Reload `/queue`, including the page's 10 second reload → the assignment column shows the cached plan.
+1. Reload `/queue`, including a manual browser reload → the assignment column shows the cached plan.
 2. The reload does not call group matching, troubleshoot, job tag updates, or queue run.
 
 ## Flow 3: Turn smart queue on
@@ -37,7 +39,7 @@ Assignment cell text is one of:
 **Steps:**
 1. Click `Smart queue: Off` → the browser asks `Turn on smart queue? Printago will stop automatic matching, and Buddy will choose which job each printer runs.`
 2. Confirm → Buddy saves the switch as on, sets `automaticQueueMatching` to false, and turns automatic plate merging off.
-3. `/queue` reloads. The control reads `Smart queue: On`. Best-matching printers is gone. Prioritize remains. Each managed job shows its assignment. Each ready printer starts the job assigned to it. A printer that is on but not cleared does not start.
+3. The control reads `Smart queue: On`. Best-matching printers is gone. Prioritize remains. Each managed job shows its assignment. Each ready printer starts the job assigned to it. A printer that is on but not cleared does not start. With `X-Buddy-Inline: 1` the URL stays `/queue`. Without the header the browser loads `/queue` again.
 
 **Error paths:**
 - The operator cancels the confirm → the switch stays off and Printago is unchanged.
@@ -91,7 +93,7 @@ Assignment cell text is one of:
 **Steps:**
 1. Click `Smart queue: On` → the browser asks `Turn off smart queue? This removes printer assignments and park tags and turns Printago automatic matching back on.`
 2. Confirm → Buddy removes `buddy-hold` and `printer.id` from managed pending jobs, sets `automaticQueueMatching` to true, and restores automatic plate merging.
-3. `/queue` reloads. The control reads `Smart queue: Off`. Best-matching printers and Prioritize are shown. The assignment column still shows the cached plan. Printago assigns with its own matcher.
+3. The control reads `Smart queue: Off`. Best-matching printers and Prioritize are shown. The assignment column still shows the cached plan. Printago assigns with its own matcher. With `X-Buddy-Inline: 1` the URL stays `/queue`. Without the header the browser loads `/queue` again.
 
 **Error paths:**
 - The operator cancels the confirm → the switch stays on and reservations stay.
