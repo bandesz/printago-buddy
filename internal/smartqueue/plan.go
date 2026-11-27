@@ -142,16 +142,31 @@ func assignedRow(names map[string]string, printerID string) Row {
 
 // PlanCache stores the latest published plan.
 type PlanCache struct {
-	mu   sync.Mutex
-	plan *Plan
+	mu       sync.Mutex
+	plan     *Plan
+	listener func(*Plan)
 }
 
-// Publish stores a deep copy of the plan.
+// Publish stores a deep copy of the plan, then calls the listener with a separate clone.
+// The listener runs after the cache mutex is released. A nil listener is not called.
 func (c *PlanCache) Publish(plan Plan) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	copied := clonePlan(plan)
 	c.plan = &copied
+	listener := c.listener
+	notify := clonePlan(copied)
+	c.mu.Unlock()
+	if listener != nil {
+		listener(&notify)
+	}
+}
+
+// SetListener installs the function Publish calls after it stores a plan.
+// A nil listener is not called.
+func (c *PlanCache) SetListener(listener func(*Plan)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listener = listener
 }
 
 // Snapshot returns a deep copy of the published plan.

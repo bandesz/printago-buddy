@@ -61,6 +61,119 @@ func TestSnapshotCopyDoesNotChangePublishedPlan(t *testing.T) {
 	}
 }
 
+func TestPlanCachePublishNotifiesWithClone(t *testing.T) {
+	var cache smartqueue.PlanCache
+	published := smartqueue.Plan{
+		Enabled: true,
+		Err:     "poll failed",
+		Rows: map[string]smartqueue.Row{
+			"job-1": {PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"},
+			"job-2": {Status: "waiting"},
+		},
+	}
+
+	var (
+		called     bool
+		gotEnabled bool
+		gotErr     string
+		gotRow1    smartqueue.Row
+		gotRow2    smartqueue.Row
+		gotLen     int
+		snapInside *smartqueue.Plan
+	)
+	cache.SetListener(func(plan *smartqueue.Plan) {
+		called = true
+		snapInside = cache.Snapshot()
+		if plan == nil {
+			return
+		}
+		gotEnabled = plan.Enabled
+		gotErr = plan.Err
+		gotLen = len(plan.Rows)
+		gotRow1 = plan.Rows["job-1"]
+		gotRow2 = plan.Rows["job-2"]
+		plan.Err = "changed"
+		plan.Rows["job-1"] = smartqueue.Row{PrinterID: "other", PrinterName: "changed", Status: "incompatible"}
+		delete(plan.Rows, "job-2")
+		plan.Rows["job-3"] = smartqueue.Row{Status: "merged"}
+	})
+
+	returned := make(chan struct{})
+	go func() {
+		cache.Publish(published)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Publish timed out; Snapshot inside the listener deadlocks if the cache mutex is still held")
+	}
+	if !called {
+		t.Fatal("Publish did not call the listener")
+	}
+	if snapInside == nil || !snapInside.Enabled || snapInside.Err != "poll failed" {
+		t.Fatalf("Snapshot inside listener = %#v, want the stored plan", snapInside)
+	}
+	if !gotEnabled || gotErr != "poll failed" || gotLen != 2 {
+		t.Fatalf("listener plan = enabled %v err %q rows %d, want the published clone", gotEnabled, gotErr, gotLen)
+	}
+	wantJob1 := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+	if gotRow1 != wantJob1 || gotRow2 != (smartqueue.Row{Status: "waiting"}) {
+		t.Fatalf("listener rows = job-1 %+v job-2 %+v, want the published clone", gotRow1, gotRow2)
+	}
+
+	got := cache.Snapshot()
+	if got == nil || !got.Enabled || got.Err != "poll failed" || len(got.Rows) != 2 {
+		t.Fatalf("Snapshot() = %#v, want the published plan after the listener mutated its clone", got)
+	}
+	if got.Rows["job-1"] != wantJob1 {
+		t.Errorf("job-1 = %+v, want %+v", got.Rows["job-1"], wantJob1)
+	}
+	if got.Rows["job-2"] != (smartqueue.Row{Status: "waiting"}) {
+		t.Errorf("job-2 = %+v, want waiting", got.Rows["job-2"])
+	}
+	if _, ok := got.Rows["job-3"]; ok {
+		t.Errorf("job-3 = %+v, want it absent from the stored plan", got.Rows["job-3"])
+	}
+}
+
+func TestPlanCacheNilListenerLeavesPublishAndSnapshot(t *testing.T) {
+	var bare smartqueue.PlanCache
+	bare.Publish(smartqueue.Plan{Enabled: true, Err: "plain"})
+	if snap := bare.Snapshot(); snap == nil || !snap.Enabled || snap.Err != "plain" {
+		t.Fatalf("Snapshot() = %#v, want the plan published with no listener set", snap)
+	}
+
+	var cache smartqueue.PlanCache
+	var calls int
+	cache.SetListener(func(*smartqueue.Plan) {
+		calls++
+	})
+	cache.Publish(smartqueue.Plan{Err: "first"})
+	if calls != 1 {
+		t.Fatalf("Publish calls = %d, want 1", calls)
+	}
+
+	cache.SetListener(nil)
+	cache.Publish(smartqueue.Plan{
+		Enabled: false,
+		Err:     "second",
+		Rows: map[string]smartqueue.Row{
+			"job-1": {Status: "waiting"},
+		},
+	})
+	if calls != 1 {
+		t.Fatalf("Publish with a nil listener calls = %d, want 1", calls)
+	}
+	got := cache.Snapshot()
+	if got == nil || got.Enabled || got.Err != "second" || len(got.Rows) != 1 {
+		t.Fatalf("Snapshot() = %#v, want the plan published after SetListener(nil)", got)
+	}
+	if got.Rows["job-1"] != (smartqueue.Row{Status: "waiting"}) {
+		t.Errorf("job-1 = %+v, want waiting", got.Rows["job-1"])
+	}
+}
+
 func TestBuildPlanAssignedUsesPrinterName(t *testing.T) {
 	plan := smartqueue.BuildPlan(planInput(
 		[]smartqueue.PlanJob{job("job-1", 100, ago(time.Hour))},
