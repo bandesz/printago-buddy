@@ -1,5 +1,7 @@
 package web
 
+import "encoding/json"
+
 // QueueView is one rendered queue fragment, ready to compare.
 type QueueView struct {
 	Banner       string
@@ -18,12 +20,38 @@ type QueueRow struct {
 }
 
 // LiveMessage is one socket frame produced by Diff.
+// The wire object uses type, and html, id, section, or before when that frame has them.
 type LiveMessage struct {
-	Type    string
-	ID      string
-	Section string
-	Before  string
-	HTML    string
+	Type    string `json:"type"`
+	ID      string `json:"id,omitempty"`
+	Section string `json:"section,omitempty"`
+	Before  string `json:"before,omitempty"`
+	HTML    string `json:"html,omitempty"`
+}
+
+// MarshalJSON writes the fields for this frame. An upsert always includes before,
+// including when it is empty, because empty means the row is last in its section.
+func (m LiveMessage) MarshalJSON() ([]byte, error) {
+	switch m.Type {
+	case "upsert":
+		return json.Marshal(struct {
+			Type    string `json:"type"`
+			ID      string `json:"id"`
+			Section string `json:"section"`
+			Before  string `json:"before"`
+			HTML    string `json:"html"`
+		}{m.Type, m.ID, m.Section, m.Before, m.HTML})
+	case "remove":
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		}{m.Type, m.ID})
+	default:
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			HTML string `json:"html"`
+		}{m.Type, m.HTML})
+	}
 }
 
 // Diff returns the messages that turn previous into next.

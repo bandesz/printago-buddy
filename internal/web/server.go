@@ -33,6 +33,7 @@ type Server struct {
 	scheduler queueScheduler
 	port      int
 	queueTmpl *template.Template
+	hub       *Hub
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any
@@ -81,6 +82,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/cancel-job", s.handleCancelJob)
 	mux.HandleFunc("/prioritize-job", s.handlePrioritizeJob)
 	mux.HandleFunc("/half-life", s.handleHalfLife)
+	mux.HandleFunc("/live", s.handleLive)
 	return mux
 }
 

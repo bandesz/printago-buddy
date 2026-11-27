@@ -31,15 +31,26 @@ func main() {
 		StateFile:    cfg.SmartQueueStateFile,
 	})
 	schedCtx, stopScheduler := context.WithCancel(context.Background())
+
+	session := realtime.NewSession(realtime.NewSessionConfig(cfg.StoreID, cfg.APIKey))
+	session.SetInvalidator(client)
+
+	webSrv, err := web.NewServer(client, scheduler, cfg.WebPort)
+	if err != nil {
+		slog.Error("failed to create web server", "error", err)
+		os.Exit(1)
+	}
+	hub := web.NewHub(webSrv)
+	scheduler.SetPlanListener(hub.PlanListener())
+	session.SetRefetch(hub.Refresh)
+
+	go hub.Start(schedCtx)
 	go func() {
 		if runErr := scheduler.Run(schedCtx); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("smart queue scheduler stopped", "error", runErr)
 			os.Exit(1)
 		}
 	}()
-
-	session := realtime.NewSession(realtime.NewSessionConfig(cfg.StoreID, cfg.APIKey))
-	session.SetInvalidator(client)
 	go func() {
 		if runErr := session.Run(schedCtx, nil); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("realtime session stopped", "error", runErr)
@@ -57,11 +68,6 @@ func main() {
 	}
 	c.Start()
 
-	webSrv, err := web.NewServer(client, scheduler, cfg.WebPort)
-	if err != nil {
-		slog.Error("failed to create web server", "error", err)
-		os.Exit(1)
-	}
 	go func() {
 		if err := webSrv.Start(); err != nil {
 			slog.Error("web server error", "error", err)

@@ -1,0 +1,561 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
+)
+
+func TestLivePageQuery(t *testing.T) {
+	fx := newLiveFixture(t, &viewClient{}, nil)
+
+	t.Run("unknown page", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=printers", nil)
+		if err == nil {
+			conn.Close(websocket.StatusNormalClosure, "")
+			t.Fatal("page=printers upgraded")
+		}
+		if resp == nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			t.Fatal("upgraded")
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.TrimSpace(string(body)) != "unknown page" {
+			t.Fatalf("body = %q, want unknown page", body)
+		}
+	})
+
+	t.Run("plain get", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fx.srv.URL+"/live?page=queue", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusSwitchingProtocols || resp.Header.Get("Upgrade") != "" {
+			t.Fatal("plain GET upgraded")
+		}
+	})
+}
+
+func TestLiveHubEmptySnapshot(t *testing.T) {
+	api := &viewClient{}
+	fx := newLiveFixture(t, api, nil)
+	_, frames := fx.dial(t)
+
+	msg := awaitLive(t, frames)
+	assertSnapshotContains(t, msg, `id="queue-live"`, "No pending print jobs.")
+	if strings.Contains(msg.HTML, "<table>") || strings.Contains(msg.HTML, `id="job-`) {
+		t.Fatalf("empty snapshot has a table or a job:\n%s", msg.HTML)
+	}
+
+	api.jobs = []printago.PrintJob{liveJob("job-added", "Added")}
+	fx.hub.Refresh(context.Background())
+
+	got := awaitFrames(t, frames)
+	if len(got) != 1 || got[0].Type != "snapshot" || !strings.Contains(got[0].HTML, `id="job-job-added"`) {
+		t.Fatalf("frames = %#v, want one snapshot containing the new job", got)
+	}
+}
+
+func TestLiveHubJobUpsertAndRemove(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha job")}}
+	fx := newLiveFixture(t, api, nil)
+	_, first := fx.dial(t)
+
+	msg := awaitLive(t, first)
+	assertSnapshotContains(t, msg, `id="queue-live"`, `id="job-job-a"`)
+
+	api.jobs = append(api.jobs, liveJob("job-b", "Beta job"))
+	fx.hub.Refresh(context.Background())
+	frames := awaitFrames(t, first)
+	upsert, ok := liveFrame(frames, "upsert", "job-b")
+	if !ok || upsert.Section != "normal" || !strings.Contains(upsert.HTML, `id="job-job-b"`) {
+		t.Fatalf("frames = %#v, want an upsert for job-b", frames)
+	}
+
+	_, second := fx.dial(t)
+	secondSnap := awaitLive(t, second)
+	assertSnapshotContains(t, secondSnap, `id="job-job-a"`, `id="job-job-b"`)
+
+	api.jobs = []printago.PrintJob{liveJob("job-a", "Alpha job")}
+	fx.hub.Refresh(context.Background())
+	firstFrames := awaitFrames(t, first)
+	secondFrames := awaitFrames(t, second)
+	if _, ok := liveFrame(firstFrames, "remove", "job-b"); !ok {
+		t.Fatalf("first frames = %#v, want remove job-b", firstFrames)
+	}
+	if _, ok := liveFrame(secondFrames, "remove", "job-b"); !ok {
+		t.Fatalf("second frames = %#v, want remove job-b", secondFrames)
+	}
+
+	api.jobs = nil
+	fx.hub.Refresh(context.Background())
+	firstFrames = awaitFrames(t, first)
+	secondFrames = awaitFrames(t, second)
+	assertEmptySnapshot(t, firstFrames)
+	assertEmptySnapshot(t, secondFrames)
+}
+
+func TestLiveHubLoadErrorThenRecovery(t *testing.T) {
+	api := &viewClient{jobsErr: errors.New("disk full")}
+	fx := newLiveFixture(t, api, nil)
+	_, frames := fx.dial(t)
+
+	msg := awaitLive(t, frames)
+	assertSnapshotContains(t, msg, "Failed to load print jobs: disk full")
+	if strings.Contains(msg.HTML, `id="job-`) {
+		t.Fatalf("failed first snapshot contains a job:\n%s", msg.HTML)
+	}
+
+	api.jobsErr = nil
+	api.jobs = []printago.PrintJob{liveJob("job-back", "Back")}
+	fx.hub.Refresh(context.Background())
+
+	got := awaitFrames(t, frames)
+	if len(got) != 1 || got[0].Type != "snapshot" {
+		t.Fatalf("frames = %#v, want one snapshot", got)
+	}
+	if !strings.Contains(got[0].HTML, `id="job-job-back"`) || strings.Contains(got[0].HTML, `class="error"`) {
+		t.Fatalf("recovery snapshot = %s", got[0].HTML)
+	}
+}
+
+func TestLiveHubLoadErrorKeepsRows(t *testing.T) {
+	tests := []struct {
+		name   string
+		set    func(*viewClient)
+		banner string
+	}{
+		{
+			name:   "jobs",
+			set:    func(api *viewClient) { api.jobsErr = errors.New("disk full") },
+			banner: "Failed to load print jobs: disk full",
+		},
+		{
+			name:   "printers",
+			set:    func(api *viewClient) { api.printersErr = errors.New("disk full") },
+			banner: "Failed to load printers: disk full",
+		},
+		{
+			name:   "slots",
+			set:    func(api *viewClient) { api.slotsErr = errors.New("disk full") },
+			banner: "Failed to load printer slots: disk full",
+		},
+		{
+			name:   "materials",
+			set:    func(api *viewClient) { api.materialsErr = errors.New("disk full") },
+			banner: "Failed to load materials: disk full",
+		},
+		{
+			name:   "variants",
+			set:    func(api *viewClient) { api.variantsErr = errors.New("disk full") },
+			banner: "Failed to load material variants: disk full",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			api := &viewClient{jobs: []printago.PrintJob{liveJob("job-keep", "Kept")}}
+			fx := newLiveFixture(t, api, nil)
+			_, frames := fx.dial(t)
+			awaitLive(t, frames)
+
+			test.set(api)
+			fx.hub.Refresh(context.Background())
+
+			got := awaitFrames(t, frames)
+			if len(got) != 1 || got[0].Type != "snapshot" {
+				t.Fatalf("frames = %#v, want one snapshot", got)
+			}
+			html := got[0].HTML
+			if !strings.Contains(html, test.banner) || !strings.Contains(html, `id="job-job-keep"`) {
+				t.Fatalf("snapshot = %s", html)
+			}
+		})
+	}
+}
+
+func TestLiveSocketSurvivesWriteTimeout(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-slow", "Slow")}}
+	srv := newViewServer(t, api, nil)
+	hub := NewHub(srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Start(ctx)
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{
+		Handler:      srv.routes(),
+		ReadTimeout:  200 * time.Millisecond,
+		WriteTimeout: 200 * time.Millisecond,
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = httpSrv.Close() })
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
+	conn, _, err := websocket.Dial(dialCtx, "http://"+ln.Addr().String()+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	frames := collectLive(t, conn)
+	awaitLive(t, frames)
+
+	time.Sleep(500 * time.Millisecond)
+	api.jobs = append(api.jobs, liveJob("job-later", "Later"))
+	hub.Refresh(context.Background())
+
+	got := awaitFrames(t, frames)
+	if _, ok := liveFrame(got, "upsert", "job-later"); !ok {
+		if len(got) != 1 || got[0].Type != "snapshot" || !strings.Contains(got[0].HTML, `id="job-job-later"`) {
+			t.Fatalf("frames = %#v, want a frame containing the new job after silence", got)
+		}
+	}
+}
+
+func TestLiveHubIgnoresClientText(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha job")}}
+	fx := newLiveFixture(t, api, nil)
+	conn, frames := fx.dial(t)
+	awaitLive(t, frames)
+
+	writeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := conn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	api.jobs = append(api.jobs, liveJob("job-b", "Beta job"))
+	fx.hub.Refresh(context.Background())
+	got := awaitFrames(t, frames)
+	if _, ok := liveFrame(got, "upsert", "job-b"); !ok {
+		t.Fatalf("frames = %#v, want the socket still open for an upsert", got)
+	}
+}
+
+func TestLiveHubPing(t *testing.T) {
+	api := &viewClient{}
+	srv := newViewServer(t, api, nil)
+	hub := NewHub(srv)
+	if hub.pingEvery != 30*time.Second {
+		t.Fatalf("ping interval = %s, want 30s", hub.pingEvery)
+	}
+	hub.SetPingInterval(20 * time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Start(ctx)
+	ts := newLiveHTTP(t, srv)
+
+	pinged := make(chan struct{}, 1)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dialCancel()
+	conn, _, err := websocket.Dial(dialCtx, ts.URL+"/live?page=queue", &websocket.DialOptions{
+		OnPingReceived: func(context.Context, []byte) bool {
+			select {
+			case pinged <- struct{}{}:
+			default:
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
+	go func() {
+		for {
+			if _, _, readErr := conn.Read(readCtx); readErr != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-pinged:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for a ping")
+	}
+}
+
+func TestLiveHubFilamentUpsert(t *testing.T) {
+	variantID := "var-crimson"
+	color := "#CC0000FF"
+	api := &viewClient{
+		jobs: []printago.PrintJob{{
+			ID:       "job-fil",
+			PartName: "Widget",
+			Priority: 100,
+			MaterialAssignments: printago.MaterialAssignments{
+				"0": {{VariantID: "var-crimson", MaterialID: "mat-pla"}},
+			},
+		}},
+		printers: []printago.Printer{
+			{ID: "p-alpha", Name: "Alpha"},
+			{ID: "p-zulu", Name: "Zulu"},
+		},
+		slots: []printago.PrinterSlot{{
+			ID:        "slot-1",
+			PrinterID: "p-alpha",
+			VariantID: &variantID,
+		}},
+		materials: []printago.Material{{
+			ID: "mat-pla", Name: "PLA Basic", Brand: "Bambu", Type: "PLA",
+		}},
+		variants: []printago.MaterialVariant{{
+			ID: "var-crimson", MaterialID: "mat-pla", Name: "Crimson", Color: &color,
+		}},
+	}
+	fx := newLiveFixture(t, api, &smartqueue.Plan{})
+	_, frames := fx.dial(t)
+	first := awaitLive(t, frames)
+	assertSnapshotContains(t, first, "Alpha")
+	if strings.Contains(first.HTML, "Zulu") {
+		t.Fatalf("first snapshot already names Zulu:\n%s", first.HTML)
+	}
+
+	api.slots[0].PrinterID = "p-zulu"
+	fx.hub.Refresh(context.Background())
+
+	got := awaitFrames(t, frames)
+	if len(got) != 1 || got[0].Type != "upsert" || got[0].ID != "job-fil" {
+		t.Fatalf("frames = %#v, want one upsert", got)
+	}
+	if !strings.Contains(got[0].HTML, "Zulu") || strings.Contains(got[0].HTML, "Alpha") {
+		t.Fatalf("upsert html = %s", got[0].HTML)
+	}
+}
+
+func TestLiveHubPlanErrorSnapshot(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-plan", "Planned")}}
+	plan := &smartqueue.Plan{Rows: map[string]smartqueue.Row{
+		"job-plan": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned},
+	}}
+	fx := newLiveFixture(t, api, plan)
+	_, frames := fx.dial(t)
+	first := awaitLive(t, frames)
+	assertSnapshotContains(t, first, `class="assignment">Alpha`)
+	if strings.Contains(first.HTML, `class="error"`) {
+		t.Fatalf("first snapshot has an error:\n%s", first.HTML)
+	}
+
+	plan.Err = "reservations failed"
+	fx.hub.PlanListener()(plan)
+
+	msg := awaitLive(t, frames)
+	if msg.Type != "snapshot" {
+		t.Fatalf("type = %q, want snapshot", msg.Type)
+	}
+	if !strings.Contains(msg.HTML, "reservations failed") || !strings.Contains(msg.HTML, `class="assignment">Alpha`) {
+		t.Fatalf("snapshot = %s", msg.HTML)
+	}
+	if fx.stub.enables != 0 || fx.stub.disables != 0 || len(fx.stub.prioritized) != 0 {
+		t.Fatalf("listener called enable/disable/prioritize: %+v", fx.stub)
+	}
+}
+
+func TestLiveHubPlanListenerDoesNotBlockOrRead(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha job")}}
+	stub := &stubScheduler{}
+	srv := newSwitchServer(t, api, stub)
+	hub := NewHub(srv)
+	listener := hub.PlanListener()
+
+	done := make(chan struct{})
+	go func() {
+		listener(nil)
+		listener(&smartqueue.Plan{Err: "again"})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("plan listener blocked")
+	}
+	if calls := api.callList(); len(calls) != 0 {
+		t.Fatalf("listener calls = %v, want no REST read", calls)
+	}
+	if stub.enables != 0 || stub.disables != 0 || len(stub.prioritized) != 0 {
+		t.Fatalf("listener called enable/disable/prioritize: %+v", stub)
+	}
+}
+
+type liveFixture struct {
+	api  *viewClient
+	stub *stubScheduler
+	hub  *Hub
+	srv  *httptest.Server
+}
+
+func newLiveFixture(t *testing.T, api *viewClient, plan *smartqueue.Plan) *liveFixture {
+	t.Helper()
+	stub := &stubScheduler{plan: plan}
+	srv := newSwitchServer(t, api, stub)
+	hub := NewHub(srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go hub.Start(ctx)
+	ts := httptest.NewServer(srv.routes())
+	t.Cleanup(ts.Close)
+	return &liveFixture{api: api, stub: stub, hub: hub, srv: ts}
+}
+
+func newLiveHTTP(t *testing.T, srv *Server) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(srv.routes())
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func (f *liveFixture) dial(t *testing.T) (*websocket.Conn, <-chan LiveMessage) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn, resp, err := websocket.Dial(ctx, f.srv.URL+"/live?page=queue", nil)
+	if err != nil {
+		body := ""
+		if resp != nil && resp.Body != nil {
+			b, _ := io.ReadAll(resp.Body)
+			body = string(b)
+			resp.Body.Close()
+		}
+		t.Fatalf("dial: %v body %s", err, body)
+	}
+	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+	return conn, collectLive(t, conn)
+}
+
+// collectLive reads frames until the test ends.
+// Canceling a coder/websocket read closes the socket, so timeouts stay off that context.
+func collectLive(t *testing.T, conn *websocket.Conn) <-chan LiveMessage {
+	t.Helper()
+	out := make(chan LiveMessage, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		defer close(out)
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg LiveMessage
+			if unmarshalErr := json.Unmarshal(data, &msg); unmarshalErr != nil {
+				return
+			}
+			select {
+			case out <- msg:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func awaitLive(t *testing.T, frames <-chan LiveMessage) LiveMessage {
+	t.Helper()
+	select {
+	case msg, ok := <-frames:
+		if !ok {
+			t.Fatal("socket closed")
+		}
+		return msg
+	case <-time.After(3 * time.Second):
+		t.Fatal("no frame")
+	}
+	return LiveMessage{}
+}
+
+func awaitFrames(t *testing.T, frames <-chan LiveMessage) []LiveMessage {
+	t.Helper()
+	var msgs []LiveMessage
+	select {
+	case msg, ok := <-frames:
+		if !ok {
+			t.Fatal("socket closed")
+		}
+		msgs = append(msgs, msg)
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+	for {
+		select {
+		case msg, ok := <-frames:
+			if !ok {
+				t.Fatal("socket closed")
+			}
+			msgs = append(msgs, msg)
+		case <-time.After(50 * time.Millisecond):
+			return msgs
+		}
+	}
+}
+
+func assertSnapshotContains(t *testing.T, msg LiveMessage, parts ...string) {
+	t.Helper()
+	if msg.Type != "snapshot" {
+		t.Fatalf("type = %q, want snapshot (%+v)", msg.Type, msg)
+	}
+	for _, part := range parts {
+		if !strings.Contains(msg.HTML, part) {
+			t.Fatalf("snapshot missing %q:\n%s", part, msg.HTML)
+		}
+	}
+}
+
+func assertEmptySnapshot(t *testing.T, frames []LiveMessage) {
+	t.Helper()
+	if len(frames) != 1 || frames[0].Type != "snapshot" || !strings.Contains(frames[0].HTML, "No pending print jobs.") {
+		t.Fatalf("frames = %#v, want one empty snapshot", frames)
+	}
+}
+
+func liveFrame(frames []LiveMessage, kind, id string) (LiveMessage, bool) {
+	for _, msg := range frames {
+		if msg.Type == kind && msg.ID == id {
+			return msg, true
+		}
+	}
+	return LiveMessage{}, false
+}
+
+func liveJob(id, name string) printago.PrintJob {
+	return printago.PrintJob{ID: id, PartName: name, Priority: 100}
+}

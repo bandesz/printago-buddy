@@ -1932,6 +1932,33 @@ func TestPollUndecodableStateFilePublishesError(t *testing.T) {
 	assertNoPrintagoWrites(t, api)
 }
 
+func TestSchedulerSetPlanListener(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "smart-queue.json")
+	if writeErr := os.WriteFile(path, []byte("{"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	sched := smartqueue.NewScheduler(nil, smartqueue.Config{
+		PollInterval: time.Hour,
+		StateFile:    path,
+	})
+	var got *smartqueue.Plan
+	sched.SetPlanListener(func(plan *smartqueue.Plan) {
+		got = plan
+	})
+
+	err := sched.Poll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode state file") {
+		t.Fatalf("Poll() error = %v, want a decode error", err)
+	}
+	if got == nil || got.Err != err.Error() {
+		t.Fatalf("listener plan = %#v, want err %v", got, err)
+	}
+	snap := sched.Snapshot()
+	if snap == nil || snap.Err != got.Err {
+		t.Fatalf("Snapshot() = %#v, listener saw %#v", snap, got)
+	}
+}
+
 func TestPollDisabledFileFetchErrorPublishesSwitch(t *testing.T) {
 	env := newEnableEnv(t)
 	env.api.jobsErr = errors.New("jobs")

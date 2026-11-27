@@ -3,6 +3,7 @@ module github.com/bandesz/printago-buddy
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.13
 	github.com/eclipse/paho.mqtt.golang v1.5.1
 	github.com/robfig/cron/v3 v3.0.1
 )

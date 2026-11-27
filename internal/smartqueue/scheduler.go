@@ -78,6 +78,12 @@ func (s *Scheduler) Snapshot() *Plan {
 	return s.cache.Snapshot()
 }
 
+// SetPlanListener installs the function Publish calls after it stores a plan.
+// The cache invokes it after releasing its own mutex.
+func (s *Scheduler) SetPlanListener(listener func(*Plan)) {
+	s.cache.SetListener(listener)
+}
+
 // HalfLife is the saved age-weight half-life, or 1h when the state file does not set one.
 func (s *Scheduler) HalfLife() string {
 	state, err := LoadState(s.cfg.StateFile)
