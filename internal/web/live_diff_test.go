@@ -1,6 +1,9 @@
 package web
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestDiffQueueNilPreviousSnapshot(t *testing.T) {
 	next := &QueueView{
@@ -190,9 +193,31 @@ func TestDiffQueueReorder(t *testing.T) {
 
 	want := []LiveMessage{
 		{Type: "upsert", ID: "b", Section: "normal", Before: "", HTML: `<tr id="job-b">b</tr>`},
+		{Type: "upsert", ID: "a", Section: "normal", Before: "b", HTML: `<tr id="job-a">a</tr>`},
 		{Type: "upsert", ID: "c", Section: "normal", Before: "a", HTML: `<tr id="job-c">c</tr>`},
 	}
 	assertLiveMessages(t, got, want)
+}
+
+func TestDiffQueueBlockMove(t *testing.T) {
+	row := func(id string) QueueRow {
+		return QueueRow{ID: id, Section: "normal", HTML: `<tr id="job-` + id + `">` + id + `</tr>`}
+	}
+	previous := &QueueView{Rows: []QueueRow{row("a"), row("b"), row("c"), row("d")}}
+	next := &QueueView{Rows: []QueueRow{row("c"), row("d"), row("a"), row("b")}}
+
+	got := Diff(previous, next)
+
+	want := []LiveMessage{
+		{Type: "upsert", ID: "b", Section: "normal", Before: "", HTML: `<tr id="job-b">b</tr>`},
+		{Type: "upsert", ID: "a", Section: "normal", Before: "b", HTML: `<tr id="job-a">a</tr>`},
+		{Type: "upsert", ID: "d", Section: "normal", Before: "a", HTML: `<tr id="job-d">d</tr>`},
+		{Type: "upsert", ID: "c", Section: "normal", Before: "d", HTML: `<tr id="job-c">c</tr>`},
+	}
+	assertLiveMessages(t, got, want)
+	if applied := applyQueueMessages([]string{"a", "b", "c", "d"}, got); !slices.Equal(applied, []string{"c", "d", "a", "b"}) {
+		t.Fatalf("applied = %v, want [c d a b]", applied)
+	}
 }
 
 func sampleView() *QueueView {
@@ -207,6 +232,38 @@ func sampleView() *QueueView {
 			{ID: "c", Section: "low", HTML: `<tr id="job-c">c</tr>`},
 		},
 	}
+}
+
+// applyQueueMessages moves existing ids the way a client applies upserts:
+// each upsert inserts that id before Before, or at the end of the list when Before is "".
+func applyQueueMessages(order []string, msgs []LiveMessage) []string {
+	ids := append([]string(nil), order...)
+	for _, msg := range msgs {
+		if msg.Type != "upsert" {
+			continue
+		}
+		ids = removeID(ids, msg.ID)
+		at := len(ids)
+		if msg.Before != "" {
+			for i, id := range ids {
+				if id == msg.Before {
+					at = i
+					break
+				}
+			}
+		}
+		ids = append(ids[:at], append([]string{msg.ID}, ids[at:]...)...)
+	}
+	return ids
+}
+
+func removeID(ids []string, id string) []string {
+	for i, existing := range ids {
+		if existing == id {
+			return append(ids[:i], ids[i+1:]...)
+		}
+	}
+	return ids
 }
 
 func assertLiveMessages(t *testing.T, got, want []LiveMessage) {

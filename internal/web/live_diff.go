@@ -57,8 +57,9 @@ func Diff(previous, next *QueueView) []LiveMessage {
 	}
 
 	var upserts []LiveMessage
+	upsert := rowsToUpsert(previous.Rows, next.Rows, prevByID, nextByID, prevAt)
 	for i, row := range next.Rows {
-		if !rowChanged(previous.Rows, next.Rows, i, prevByID, nextByID, prevAt) {
+		if !upsert[i] {
 			continue
 		}
 		upserts = append(upserts, LiveMessage{
@@ -82,13 +83,52 @@ func structureChanged(previous, next *QueueView) bool {
 		previous.TableAbsent != next.TableAbsent
 }
 
-func rowChanged(previous, next []QueueRow, i int, prevByID, nextByID map[string]QueueRow, prevAt map[string]int) bool {
-	row := next[i]
-	old, ok := prevByID[row.ID]
-	if !ok || old.HTML != row.HTML || old.Section != row.Section {
-		return true
+// rowsToUpsert reports which rows of next need an upsert.
+// A new row, a section change, or a changed stable successor is a position upsert.
+// A row that kept its section is also a position upsert when its old and new stable
+// successors are the same id and that successor is already a position upsert.
+// That repeats to a fixed point, so a moved block that keeps its internal order
+// upserts the interior rows. An html-only upsert is not a position upsert and does not cascade.
+func rowsToUpsert(previous, next []QueueRow, prevByID, nextByID map[string]QueueRow, prevAt map[string]int) []bool {
+	include := make([]bool, len(next))
+	position := make(map[string]bool, len(next))
+	// sameSucc is the stable successor when this row kept its section and that id did not change.
+	sameSucc := make([]string, len(next))
+	for i, row := range next {
+		old, seen := prevByID[row.ID]
+		var oldSucc string
+		if seen {
+			oldSucc = stableNext(previous, prevAt[row.ID], prevByID, nextByID)
+		}
+		newSucc := stableNext(next, i, prevByID, nextByID)
+		kept := seen && old.Section == row.Section
+		if kept && oldSucc == newSucc {
+			sameSucc[i] = newSucc
+		}
+		switch {
+		case !kept || oldSucc != newSucc:
+			include[i] = true
+			position[row.ID] = true
+		case old.HTML != row.HTML:
+			include[i] = true
+		}
 	}
-	return stableNext(previous, prevAt[row.ID], prevByID, nextByID) != stableNext(next, i, prevByID, nextByID)
+	for {
+		added := false
+		for i, row := range next {
+			succ := sameSucc[i]
+			if include[i] || succ == "" || !position[succ] {
+				continue
+			}
+			include[i] = true
+			position[row.ID] = true
+			added = true
+		}
+		if !added {
+			break
+		}
+	}
+	return include
 }
 
 // nextInSection is the following row in the same section, or "" at the end of that section.
