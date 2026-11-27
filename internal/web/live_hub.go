@@ -15,17 +15,21 @@ import (
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
-const livePingInterval = 30 * time.Second
+const (
+	livePingInterval = 30 * time.Second
+	liveWriteTimeout = 5 * time.Second
+)
 
 // Hub fans live queue fragments out to open sockets.
 type Hub struct {
-	mu        sync.Mutex
-	server    *Server
-	pingEvery time.Duration
-	wake      chan struct{}
-	clients   map[*liveConn]struct{}
-	view      *QueueView
-	succeeded bool
+	mu           sync.Mutex
+	server       *Server
+	pingEvery    time.Duration
+	writeTimeout time.Duration
+	wake         chan struct{}
+	clients      map[*liveConn]struct{}
+	view         *QueueView
+	succeeded    bool
 }
 
 type liveConn struct {
@@ -36,10 +40,11 @@ type liveConn struct {
 // NewHub attaches a hub to server. The ping interval is 30 seconds.
 func NewHub(server *Server) *Hub {
 	h := &Hub{
-		server:    server,
-		pingEvery: livePingInterval,
-		wake:      make(chan struct{}, 1),
-		clients:   make(map[*liveConn]struct{}),
+		server:       server,
+		pingEvery:    livePingInterval,
+		writeTimeout: liveWriteTimeout,
+		wake:         make(chan struct{}, 1),
+		clients:      make(map[*liveConn]struct{}),
 	}
 	server.hub = h
 	return h
@@ -52,12 +57,20 @@ func (h *Hub) SetPingInterval(d time.Duration) {
 	h.pingEvery = d
 }
 
+// SetWriteTimeout overrides how long one socket write may block.
+func (h *Hub) SetWriteTimeout(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.writeTimeout = d
+}
+
 // Refresh rebuilds the queue view and broadcasts the diff before returning.
 func (h *Hub) Refresh(ctx context.Context) {
 	h.mu.Lock()
-	dead := h.rebuild(ctx)
+	clients, msgs := h.swapView(ctx)
+	timeout := h.writeTimeout
 	h.mu.Unlock()
-	closeLive(dead)
+	h.drop(broadcast(ctx, clients, msgs, timeout))
 }
 
 // PlanListener is installed on the scheduler. It wakes the hub and does not read REST.
@@ -99,7 +112,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -109,18 +122,30 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	h.mu.Lock()
-	dead := h.ensureView(ctx)
+	var peers []*liveConn
+	var prior []LiveMessage
+	if !h.succeeded {
+		peers, prior = h.swapView(ctx)
+	}
+	timeout := h.writeTimeout
+	h.mu.Unlock()
+	h.drop(broadcast(ctx, peers, prior, timeout))
+
 	client := &liveConn{conn: conn}
+	h.mu.Lock()
 	h.clients[client] = struct{}{}
 	msg := snapshotMessage(h.view)
-	writeErr := client.writeMsg(ctx, msg)
-	if writeErr != nil {
-		delete(h.clients, client)
-	}
+	timeout = h.writeTimeout
 	pingEvery := h.pingEvery
+	client.mu.Lock()
 	h.mu.Unlock()
-	closeLive(dead)
+
+	writeErr := client.writeLocked(ctx, []LiveMessage{msg}, timeout)
+	client.mu.Unlock()
 	if writeErr != nil {
+		h.mu.Lock()
+		delete(h.clients, client)
+		h.mu.Unlock()
 		_ = conn.Close(websocket.StatusGoingAway, "")
 		return
 	}
@@ -129,42 +154,57 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	h.readLoop(ctx, client)
 }
 
-func (h *Hub) ensureView(ctx context.Context) []*liveConn {
-	if h.succeeded {
-		return nil
-	}
-	return h.rebuild(ctx)
-}
-
-func (h *Hub) rebuild(ctx context.Context) []*liveConn {
+// swapView replaces the queue view. The caller holds h.mu.
+func (h *Hub) swapView(ctx context.Context) ([]*liveConn, []LiveMessage) {
 	next := h.server.BuildQueueView(ctx, h.view)
 	msgs := Diff(h.view, next)
 	if !loadFailed(next) {
 		h.succeeded = true
 	}
 	h.view = next
-	return h.send(ctx, msgs)
+	return h.clientSlice(), msgs
 }
 
-func (h *Hub) send(ctx context.Context, msgs []LiveMessage) []*liveConn {
-	if len(msgs) == 0 {
+func (h *Hub) clientSlice() []*liveConn {
+	clients := make([]*liveConn, 0, len(h.clients))
+	for client := range h.clients {
+		clients = append(clients, client)
+	}
+	return clients
+}
+
+func broadcast(ctx context.Context, clients []*liveConn, msgs []LiveMessage, timeout time.Duration) []*liveConn {
+	if len(msgs) == 0 || len(clients) == 0 {
 		return nil
 	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
 	var dead []*liveConn
-	for client := range h.clients {
-		failed := false
-		for _, msg := range msgs {
-			if err := client.writeMsg(ctx, msg); err != nil {
-				failed = true
-				break
+	for _, client := range clients {
+		wg.Add(1)
+		go func(client *liveConn) {
+			defer wg.Done()
+			if err := client.writeMsgs(ctx, msgs, timeout); err != nil {
+				mu.Lock()
+				dead = append(dead, client)
+				mu.Unlock()
 			}
-		}
-		if failed {
-			delete(h.clients, client)
-			dead = append(dead, client)
-		}
+		}(client)
 	}
+	wg.Wait()
 	return dead
+}
+
+func (h *Hub) drop(clients []*liveConn) {
+	if len(clients) == 0 {
+		return
+	}
+	h.mu.Lock()
+	for _, client := range clients {
+		delete(h.clients, client)
+	}
+	h.mu.Unlock()
+	closeLive(clients)
 }
 
 func (h *Hub) readLoop(ctx context.Context, client *liveConn) {
@@ -204,14 +244,26 @@ func (h *Hub) ping(ctx context.Context, client *liveConn, every time.Duration) {
 	}
 }
 
-func (c *liveConn) writeMsg(ctx context.Context, msg LiveMessage) error {
+func (c *liveConn) writeMsgs(ctx context.Context, msgs []LiveMessage, timeout time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
+	return c.writeLocked(ctx, msgs, timeout)
+}
+
+func (c *liveConn) writeLocked(ctx context.Context, msgs []LiveMessage, timeout time.Duration) error {
+	for _, msg := range msgs {
+		data, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, timeout)
+		err = c.conn.Write(writeCtx, websocket.MessageText, data)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	return c.conn.Write(ctx, websocket.MessageText, data)
+	return nil
 }
 
 func (c *liveConn) ping(ctx context.Context) error {

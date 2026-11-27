@@ -8,7 +8,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,6 +247,169 @@ func TestLiveSocketSurvivesWriteTimeout(t *testing.T) {
 			t.Fatalf("frames = %#v, want a frame containing the new job after silence", got)
 		}
 	}
+}
+
+func TestLiveHubOrigin(t *testing.T) {
+	fx := newLiveFixture(t, &viewClient{}, nil)
+	u, err := url.Parse(fx.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("same host", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=queue", &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": {"http://" + u.Host}},
+		})
+		if err != nil {
+			t.Fatalf("same-host origin: %v", err)
+		}
+		conn.Close(websocket.StatusNormalClosure, "")
+	})
+
+	t.Run("other site", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=queue", &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": {"http://evil.example"}},
+		})
+		if err == nil {
+			conn.Close(websocket.StatusNormalClosure, "")
+			t.Fatal("foreign origin upgraded")
+		}
+		if resp == nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", resp.StatusCode)
+		}
+	})
+}
+
+func TestLiveHubStalledWriteDoesNotBlockRefresh(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-keep", "Kept")}}
+	srv := newViewServer(t, api, nil)
+	hub := NewHub(srv)
+	hub.SetWriteTimeout(200 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Start(ctx)
+
+	ts := httptest.NewUnstartedServer(srv.routes())
+	stall := &stallListener{Listener: ts.Listener}
+	ts.Listener = stall
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
+	reader, _, err := websocket.Dial(dialCtx, ts.URL+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(websocket.StatusNormalClosure, "")
+	frames := collectLive(t, reader)
+	awaitLive(t, frames)
+
+	stalledCtx, stalledCancel := context.WithCancel(context.Background())
+	defer stalledCancel()
+	stalled, _, err := websocket.Dial(stalledCtx, ts.URL+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close(websocket.StatusGoingAway, "")
+	snapTimer := time.AfterFunc(2*time.Second, func() {
+		_ = stalled.Close(websocket.StatusGoingAway, "")
+	})
+	if _, _, err := stalled.Read(context.Background()); err != nil {
+		t.Fatalf("stalled snapshot: %v", err)
+	}
+	snapTimer.Stop()
+	stall.stallLast(t)
+
+	api.jobs = append(api.jobs, liveJob("job-later", "Later"))
+	done := make(chan struct{})
+	go func() {
+		hub.Refresh(context.Background())
+		close(done)
+	}()
+
+	got := awaitFrames(t, frames)
+	if _, ok := liveFrame(got, "upsert", "job-later"); !ok {
+		t.Fatalf("frames = %#v, want job-later while the other peer is not reading", got)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Refresh blocked by a peer that stopped reading")
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		_, _, readErr := stalled.Read(context.Background())
+		errc <- readErr
+	}()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("timed-out peer stayed open")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed-out peer stayed open")
+	}
+}
+
+// stallListener blocks a later write on one accepted socket.
+// A peer that stops reading fills the kernel buffer; this stands in for that
+// block so the test does not depend on the host's socket buffer size.
+type stallListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []*stallConn
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	sc := &stallConn{Conn: c, closed: make(chan struct{})}
+	l.mu.Lock()
+	l.conns = append(l.conns, sc)
+	l.mu.Unlock()
+	return sc, nil
+}
+
+func (l *stallListener) stallLast(t *testing.T) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.conns) != 2 {
+		t.Fatalf("accepted %d conns, want 2", len(l.conns))
+	}
+	l.conns[1].stall.Store(true)
+}
+
+type stallConn struct {
+	net.Conn
+	stall  atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if c.stall.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func TestLiveHubIgnoresClientText(t *testing.T) {
