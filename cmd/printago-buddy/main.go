@@ -13,6 +13,7 @@ import (
 	"github.com/bandesz/printago-buddy/internal/config"
 	"github.com/bandesz/printago-buddy/internal/jobs"
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 	"github.com/bandesz/printago-buddy/internal/web"
 )
@@ -34,6 +35,14 @@ func main() {
 		if runErr := scheduler.Run(schedCtx); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("smart queue scheduler stopped", "error", runErr)
 			os.Exit(1)
+		}
+	}()
+
+	session := realtime.NewSession(realtime.NewSessionConfig(cfg.StoreID, cfg.APIKey))
+	session.SetInvalidator(client)
+	go func() {
+		if runErr := session.Run(schedCtx, nil); runErr != nil && schedCtx.Err() == nil {
+			slog.Error("realtime session stopped", "error", runErr)
 		}
 	}()
 
