@@ -18,6 +18,7 @@ type stubClient struct {
 	materialCalls             int
 	materialVariantCalls      int
 	partAssignmentCalls       map[string]int
+	printJobCalls             int
 	storeSettingsCalls        int
 	storeSettingsUpdates      []printago.StoreSettingsUpdate
 	printJobTagUpdates        []printJobTagUpdate
@@ -46,6 +47,7 @@ func (s *stubClient) UpdatePrinterTags(_ context.Context, _ string, _ []string) 
 	return nil
 }
 func (s *stubClient) GetPrintJobs(_ context.Context) ([]printago.PrintJob, error) {
+	s.printJobCalls++
 	return nil, nil
 }
 
@@ -516,5 +518,124 @@ func TestUpdatePrintJobTags_CachingClientForwardsEveryCall(t *testing.T) {
 	}
 	if !reflect.DeepEqual(stub.printJobTagUpdates[0].tags, tags) || !reflect.DeepEqual(stub.printJobTagUpdates[1].tags, tags) {
 		t.Errorf("tags = %#v and %#v, want both %#v", stub.printJobTagUpdates[0].tags, stub.printJobTagUpdates[1].tags, tags)
+	}
+}
+
+func TestCachingClientInvalidate_GetPrinters(t *testing.T) {
+	stub := &stubClient{printers: []printago.Printer{{ID: "p1"}}}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetPrinters(context.Background()); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetPrinters(context.Background()); err != nil {
+		t.Fatalf("after invalidate: %v", err)
+	}
+
+	if stub.printerCalls != 2 {
+		t.Errorf("underlying client called %d times, want 2", stub.printerCalls)
+	}
+}
+
+func TestCachingClientInvalidate_GetPrinterSlots(t *testing.T) {
+	stub := &stubClient{printerSlots: []printago.PrinterSlot{{ID: "s1"}}}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetPrinterSlots(context.Background()); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetPrinterSlots(context.Background()); err != nil {
+		t.Fatalf("after invalidate: %v", err)
+	}
+
+	if stub.printerSlotCalls != 2 {
+		t.Errorf("underlying client called %d times, want 2", stub.printerSlotCalls)
+	}
+}
+
+func TestCachingClientInvalidate_GetMaterials(t *testing.T) {
+	stub := &stubClient{materials: []printago.Material{{ID: "m1"}}}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetMaterials(context.Background()); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetMaterials(context.Background()); err != nil {
+		t.Fatalf("after invalidate: %v", err)
+	}
+
+	if stub.materialCalls != 2 {
+		t.Errorf("underlying client called %d times, want 2", stub.materialCalls)
+	}
+}
+
+func TestCachingClientInvalidate_GetMaterialVariants(t *testing.T) {
+	stub := &stubClient{materialVariants: []printago.MaterialVariant{{ID: "v1"}}}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetMaterialVariants(context.Background()); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetMaterialVariants(context.Background()); err != nil {
+		t.Fatalf("after invalidate: %v", err)
+	}
+
+	if stub.materialVariantCalls != 2 {
+		t.Errorf("underlying client called %d times, want 2", stub.materialVariantCalls)
+	}
+}
+
+func TestCachingClientInvalidate_GetPartMaterialAssignments(t *testing.T) {
+	stub := &stubClient{
+		partAssignments: map[string][]printago.PartMaterialAssignment{
+			"part1": {{ID: "a1", PartID: "part1"}},
+			"part2": {{ID: "a2", PartID: "part2"}},
+		},
+	}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetPartMaterialAssignments(context.Background(), "part1"); err != nil {
+		t.Fatalf("part1 cache: %v", err)
+	}
+	if _, err := c.GetPartMaterialAssignments(context.Background(), "part2"); err != nil {
+		t.Fatalf("part2 cache: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetPartMaterialAssignments(context.Background(), "part1"); err != nil {
+		t.Fatalf("part1 after invalidate: %v", err)
+	}
+	if _, err := c.GetPartMaterialAssignments(context.Background(), "part2"); err != nil {
+		t.Fatalf("part2 after invalidate: %v", err)
+	}
+
+	if stub.partAssignmentCalls["part1"] != 2 {
+		t.Errorf("part1: underlying client called %d times, want 2", stub.partAssignmentCalls["part1"])
+	}
+	if stub.partAssignmentCalls["part2"] != 2 {
+		t.Errorf("part2: underlying client called %d times, want 2", stub.partAssignmentCalls["part2"])
+	}
+}
+
+func TestCachingClientInvalidate_GetPrintJobsAlwaysForwards(t *testing.T) {
+	stub := &stubClient{}
+	c := printago.NewCachingClientWithTTL(stub, time.Minute)
+
+	if _, err := c.GetPrintJobs(context.Background()); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	if _, err := c.GetPrintJobs(context.Background()); err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	c.Invalidate()
+	if _, err := c.GetPrintJobs(context.Background()); err != nil {
+		t.Fatalf("after invalidate: %v", err)
+	}
+
+	if stub.printJobCalls != 3 {
+		t.Errorf("underlying client called %d times, want 3", stub.printJobCalls)
 	}
 }

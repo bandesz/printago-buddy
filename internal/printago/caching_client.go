@@ -205,3 +205,16 @@ func (c *CachingClient) GetPartMaterialAssignments(ctx context.Context, partID s
 	c.partAssignments[partID] = &cacheEntry[[]PartMaterialAssignment]{value: result, expiresAt: time.Now().Add(c.shortTTL)}
 	return result, nil
 }
+
+// Invalidate drops cached printers, slots, materials, variants, and part
+// assignments so the next read of each calls the inner client.
+func (c *CachingClient) Invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.printers = nil
+	c.printerSlots = nil
+	c.materials = nil
+	c.materialVariants = nil
+	clear(c.partAssignments)
+}
