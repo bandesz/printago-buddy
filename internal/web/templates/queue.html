@@ -264,3 +264,95 @@
     }, 10000);
 </script>
 {{end}}
+
+{{define "queue-live"}}<div id="queue-live">
+{{if .Banner}}<div class="error">{{.Banner}}</div>{{end}}
+{{if .SmartQueueOn}}
+<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn off smart queue? This removes printer assignments and park tags and turns Printago automatic matching back on.')">
+    <input type="hidden" name="enabled" value="off">
+    <button type="submit" class="btn-smart-queue">Smart queue: On</button>
+</form>
+{{else}}
+<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn on smart queue? Printago will stop automatic matching, and Buddy will choose which job each printer runs.')">
+    <input type="hidden" name="enabled" value="on">
+    <button type="submit" class="btn-smart-queue">Smart queue: Off</button>
+</form>
+{{end}}
+{{if .ShowTable}}
+<table>
+    <thead>
+        <tr>
+            <th>Job</th>
+            <th>Materials</th>
+            <th>Assignment</th>
+            {{if not .SmartQueueOn}}<th>Best Matching Printers</th>{{end}}
+            <th class="col-actions"></th>
+        </tr>
+    </thead>
+    <tbody>
+        {{range .NormalRows}}{{.}}{{end}}
+        {{if .LowRows}}
+        <tr class="section-divider">
+            <td colspan="{{if .SmartQueueOn}}4{{else}}5{{end}}">Low priority</td>
+        </tr>
+        {{end}}
+        {{range .LowRows}}{{.}}{{end}}
+    </tbody>
+</table>
+{{else if not .Banner}}
+<p class="empty">No pending print jobs.</p>
+{{end}}
+</div>{{end}}
+
+{{define "queue-job-row"}}<tr id="job-{{.Job.ID}}">
+    <td>
+        <div class="job-cell">
+            {{if .Job.PreviewURI}}
+            <img class="job-thumbnail" src="{{.Job.PreviewURI}}" alt="preview">
+            {{else}}
+            <div class="job-thumbnail-placeholder"></div>
+            {{end}}
+            <div>
+                <div class="job-name">
+                    <span>{{.Job.PartName}}</span>
+                </div>
+                <div class="job-label">{{.Job.Label}}</div>
+            </div>
+        </div>
+    </td>
+    <td>{{template "materials" .JobMaterials}}</td>
+    <td class="assignment">{{.Assignment}}</td>
+    {{if not .SmartQueueOn}}
+    <td>
+        <div class="printer-list">
+            {{if .Printers}}
+                {{range .Printers}}
+                <div class="printer-entry">
+                    {{if .IsFull}}
+                    <span class="icon-full">✓</span>
+                    {{else}}
+                    <span class="icon-partial">✓</span>
+                    {{end}}
+                    <span>{{.Printer.Name}}</span>
+                    {{range .MatchedFilaments}}
+                    <span class="filament-chip" style="background: {{.ColorCSS}};" data-tooltip="{{.Tooltip}}"></span>
+                    {{end}}
+                </div>
+                {{end}}
+            {{else}}
+            <span class="no-match">No matching printers</span>
+            {{end}}
+        </div>
+    </td>
+    {{end}}
+    <td class="col-actions">
+        <form method="POST" action="/prioritize-job">
+            <input type="hidden" name="id" value="{{.Job.ID}}">
+            <button type="submit" class="btn-prioritize">Prioritize</button>
+        </form>
+        <form method="POST" action="/cancel-job" onsubmit="return confirm('Cancel this job?')">
+            <input type="hidden" name="id" value="{{.Job.ID}}">
+            <button type="submit" class="btn-cancel">Cancel</button>
+        </form>
+    </td>
+</tr>{{end}}

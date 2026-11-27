@@ -1,0 +1,587 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
+)
+
+func TestBuildQueueView(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		api := richViewClient()
+		plan := &smartqueue.Plan{Rows: map[string]smartqueue.Row{
+			"normal-b": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned},
+			"low-a":    {Status: smartqueue.StatusWaiting},
+		}}
+		srv := newViewServer(t, api, plan)
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "" || view.SmartQueueOn || view.TableAbsent || !view.Divider {
+			t.Fatalf("view = %+v, want no banner, smart queue off, table present, divider present", view)
+		}
+		wantIDs := []string{"normal-b", "normal-c", "parented", "from-part", "low-a"}
+		wantSections := []string{"normal", "normal", "normal", "normal", "low"}
+		if len(view.Rows) != len(wantIDs) {
+			t.Fatalf("rows = %d, want %d", len(view.Rows), len(wantIDs))
+		}
+		for i, row := range view.Rows {
+			if row.ID != wantIDs[i] || row.Section != wantSections[i] {
+				t.Fatalf("row %d = %s/%s, want %s/%s", i, row.ID, row.Section, wantIDs[i], wantSections[i])
+			}
+		}
+		if strings.Index(view.SnapshotHTML, `id="smart-queue-toggle"`) > strings.Index(view.SnapshotHTML, "<table>") {
+			t.Fatalf("toggle is not before the table:\n%s", view.SnapshotHTML)
+		}
+		got := assignmentCells(t, view.SnapshotHTML)
+		want := []string{"Alpha", "Calculating…", "Calculating…", "Calculating…", "Waiting for a printer"}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("assignment cells = %#v, want %#v", got, want)
+		}
+		normal := rowByID(t, view, "normal-b")
+		plain := rowByID(t, view, "normal-c")
+		fromPart := rowByID(t, view, "from-part")
+		if !strings.Contains(normal.HTML, "filament-chip") || !strings.Contains(normal.HTML, "Crimson") {
+			t.Fatalf("sku filament chip missing:\n%s", normal.HTML)
+		}
+		if !strings.Contains(fromPart.HTML, "filament-chip") || !strings.Contains(fromPart.HTML, "Crimson") {
+			t.Fatalf("part-assignment filament chip missing:\n%s", fromPart.HTML)
+		}
+		if strings.Contains(plain.HTML, "filament-chip") {
+			t.Fatalf("job without filaments rendered a chip:\n%s", plain.HTML)
+		}
+		if strings.Contains(normal.HTML, "Zulu") || !strings.Contains(plain.HTML, "Zulu") {
+			t.Fatalf("best match = normal %q, plain %q", normal.HTML, plain.HTML)
+		}
+		if !strings.Contains(view.SnapshotHTML, "Best Matching Printers") || !strings.Contains(normal.HTML, `class="printer-list"`) {
+			t.Fatalf("best-matching cell missing while smart queue is off:\n%s", view.SnapshotHTML)
+		}
+		if !strings.Contains(normal.HTML, ">Prioritize<") || !strings.Contains(normal.HTML, ">Cancel<") {
+			t.Fatalf("row actions missing:\n%s", normal.HTML)
+		}
+		normalAt := strings.Index(view.SnapshotHTML, `id="job-normal-b"`)
+		dividerAt := strings.Index(view.SnapshotHTML, ">Low priority<")
+		lowAt := strings.Index(view.SnapshotHTML, `id="job-low-a"`)
+		if normalAt < 0 || dividerAt < 0 || lowAt < 0 || normalAt >= dividerAt || dividerAt >= lowAt {
+			t.Fatalf("divider is not between normal and low rows:\n%s", view.SnapshotHTML)
+		}
+		if strings.Contains(view.SnapshotHTML, "No pending print jobs.") {
+			t.Fatalf("empty copy shown with jobs:\n%s", view.SnapshotHTML)
+		}
+		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants", "get-part-assignments")
+	})
+
+	t.Run("smart queue on hides best match", func(t *testing.T) {
+		api := richViewClient()
+		plan := &smartqueue.Plan{
+			Enabled: true,
+			Rows: map[string]smartqueue.Row{
+				"normal-b": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned},
+			},
+		}
+		srv := newViewServer(t, api, plan)
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if !view.SmartQueueOn {
+			t.Fatal("SmartQueueOn = false, want true")
+		}
+		if strings.Contains(view.SnapshotHTML, "Best Matching Printers") ||
+			strings.Contains(view.SnapshotHTML, `class="printer-list"`) ||
+			strings.Contains(view.SnapshotHTML, "Zulu") {
+			t.Fatalf("best-matching cell present while smart queue is on:\n%s", view.SnapshotHTML)
+		}
+		if !strings.Contains(rowByID(t, view, "normal-b").HTML, "Alpha") {
+			t.Fatalf("assignment missing while smart queue is on:\n%s", view.SnapshotHTML)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		api := &viewClient{}
+		srv := newViewServer(t, api, nil)
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "" || view.SmartQueueOn || !view.TableAbsent || view.Divider || len(view.Rows) != 0 {
+			t.Fatalf("view = %+v, want an empty table-absent view", view)
+		}
+		if !strings.Contains(view.SnapshotHTML, "No pending print jobs.") || strings.Contains(view.SnapshotHTML, "<table>") {
+			t.Fatalf("empty queue = %s", view.SnapshotHTML)
+		}
+		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants")
+	})
+
+	t.Run("plan error", func(t *testing.T) {
+		api := richViewClient()
+		plan := &smartqueue.Plan{
+			Err: "poll failed",
+			Rows: map[string]smartqueue.Row{
+				"normal-b": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned},
+			},
+		}
+		srv := newViewServer(t, api, plan)
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "poll failed" || view.TableAbsent || len(view.Rows) == 0 {
+			t.Fatalf("view banner = %q tableAbsent = %v rows = %d", view.Banner, view.TableAbsent, len(view.Rows))
+		}
+		if !strings.Contains(view.SnapshotHTML, "<table>") || !strings.Contains(rowByID(t, view, "normal-b").HTML, "Alpha") {
+			t.Fatalf("plan error dropped the table or assignment:\n%s", view.SnapshotHTML)
+		}
+	})
+
+	t.Run("plan error with no jobs", func(t *testing.T) {
+		api := &viewClient{}
+		srv := newViewServer(t, api, &smartqueue.Plan{Err: "poll failed"})
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "poll failed" || !view.TableAbsent || len(view.Rows) != 0 {
+			t.Fatalf("view = %+v, want banner and no table", view)
+		}
+		if strings.Contains(view.SnapshotHTML, "No pending print jobs.") || strings.Contains(view.SnapshotHTML, "<table>") {
+			t.Fatalf("empty copy or table shown with plan error:\n%s", view.SnapshotHTML)
+		}
+	})
+
+	t.Run("part assignment error", func(t *testing.T) {
+		api := richViewClient()
+		api.partErr = errors.New("disk full")
+		logs := captureLogs(t)
+		srv := newViewServer(t, api, &smartqueue.Plan{})
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "" || strings.Contains(view.SnapshotHTML, "disk full") {
+			t.Fatalf("part-assignment error became a banner:\n%s", view.SnapshotHTML)
+		}
+		fromPart := rowByID(t, view, "from-part")
+		if strings.Contains(fromPart.HTML, "filament-chip") || strings.Contains(fromPart.HTML, "Crimson") {
+			t.Fatalf("failed part assignment still rendered filaments:\n%s", fromPart.HTML)
+		}
+		sku := rowByID(t, view, "normal-b")
+		if !strings.Contains(sku.HTML, "filament-chip") || !strings.Contains(sku.HTML, "Crimson") {
+			t.Fatalf("sku filaments were cleared:\n%s", sku.HTML)
+		}
+		logged := logs.String()
+		if !strings.Contains(logged, "failed to fetch part material assignments") ||
+			!strings.Contains(logged, "from-part") ||
+			!strings.Contains(logged, "disk full") {
+			t.Fatalf("warning log = %q", logged)
+		}
+	})
+
+	t.Run("load error", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			set    func(*viewClient)
+			banner string
+			calls  []string
+		}{
+			{
+				name:   "jobs",
+				set:    func(c *viewClient) { c.jobsErr = errors.New("disk full") },
+				banner: "Failed to load print jobs: disk full",
+				calls:  []string{"get-jobs"},
+			},
+			{
+				name:   "printers",
+				set:    func(c *viewClient) { c.printersErr = errors.New("disk full") },
+				banner: "Failed to load printers: disk full",
+				calls:  []string{"get-jobs", "get-printers"},
+			},
+			{
+				name:   "slots",
+				set:    func(c *viewClient) { c.slotsErr = errors.New("disk full") },
+				banner: "Failed to load printer slots: disk full",
+				calls:  []string{"get-jobs", "get-printers", "get-slots"},
+			},
+			{
+				name:   "materials",
+				set:    func(c *viewClient) { c.materialsErr = errors.New("disk full") },
+				banner: "Failed to load materials: disk full",
+				calls:  []string{"get-jobs", "get-printers", "get-slots", "get-materials"},
+			},
+			{
+				name:   "variants",
+				set:    func(c *viewClient) { c.variantsErr = errors.New("disk full") },
+				banner: "Failed to load material variants: disk full",
+				calls:  []string{"get-jobs", "get-printers", "get-slots", "get-materials", "get-variants"},
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				api := richViewClient()
+				test.set(api)
+				srv := newViewServer(t, api, &smartqueue.Plan{Enabled: true, Err: "poll failed"})
+
+				view := srv.BuildQueueView(context.Background(), nil)
+
+				assertQueueViewShape(t, view)
+				if view.Banner != test.banner || !view.TableAbsent || len(view.Rows) != 0 || !view.SmartQueueOn {
+					t.Fatalf("view banner = %q tableAbsent = %v rows = %d smart = %v, want %q and no table",
+						view.Banner, view.TableAbsent, len(view.Rows), view.SmartQueueOn, test.banner)
+				}
+				if strings.Contains(view.SnapshotHTML, "<table>") ||
+					strings.Contains(view.SnapshotHTML, "No pending print jobs.") ||
+					strings.Contains(view.SnapshotHTML, "poll failed") ||
+					strings.Contains(view.SnapshotHTML, `id="job-`) {
+					t.Fatalf("load error rendered a table, empty copy, or the plan error:\n%s", view.SnapshotHTML)
+				}
+				assertViewCalls(t, api, test.calls...)
+			})
+		}
+	})
+
+	t.Run("load error keeps previous rows", func(t *testing.T) {
+		api := richViewClient()
+		api.printersErr = errors.New("disk full")
+		srv := newViewServer(t, api, &smartqueue.Plan{Err: "poll failed"})
+		previous := &QueueView{
+			Banner:       "poll failed",
+			SmartQueueOn: true,
+			Divider:      true,
+			SnapshotHTML: `<div id="queue-live">stale-snapshot</div>`,
+			Rows: []QueueRow{
+				{ID: "keep-me", Section: "normal", HTML: `<tr id="job-keep-me"><td>kept-row</td></tr>`},
+				{ID: "low-keep", Section: "low", HTML: `<tr id="job-low-keep"><td>low-kept</td></tr>`},
+			},
+		}
+
+		view := srv.BuildQueueView(context.Background(), previous)
+
+		assertQueueViewShape(t, view)
+		if previous.Banner != "poll failed" || strings.Contains(previous.SnapshotHTML, "disk full") {
+			t.Fatal("previous view was mutated")
+		}
+		if view.Banner != "Failed to load printers: disk full" || view.TableAbsent || !view.SmartQueueOn || !view.Divider {
+			t.Fatalf("view = %+v, want the load error with the previous table", view)
+		}
+		if len(view.Rows) != 2 || view.Rows[0] != previous.Rows[0] || view.Rows[1] != previous.Rows[1] {
+			t.Fatalf("rows = %+v, want the previous rows", view.Rows)
+		}
+		if strings.Contains(view.SnapshotHTML, "stale-snapshot") || strings.Contains(view.SnapshotHTML, "poll failed") {
+			t.Fatalf("snapshot kept the old banner:\n%s", view.SnapshotHTML)
+		}
+		keepAt := strings.Index(view.SnapshotHTML, `id="job-keep-me"`)
+		dividerAt := strings.Index(view.SnapshotHTML, ">Low priority<")
+		lowAt := strings.Index(view.SnapshotHTML, `id="job-low-keep"`)
+		if keepAt < 0 || dividerAt < 0 || lowAt < 0 || keepAt >= dividerAt || dividerAt >= lowAt {
+			t.Fatalf("previous rows were not kept in order:\n%s", view.SnapshotHTML)
+		}
+		assertViewCalls(t, api, "get-jobs", "get-printers")
+	})
+
+	t.Run("load error replaces empty previous", func(t *testing.T) {
+		api := &viewClient{jobsErr: errors.New("disk full")}
+		srv := newViewServer(t, api, nil)
+		previous := &QueueView{
+			TableAbsent:  true,
+			SnapshotHTML: `<div id="queue-live"><p class="empty">No pending print jobs.</p></div>`,
+		}
+
+		view := srv.BuildQueueView(context.Background(), previous)
+
+		assertQueueViewShape(t, view)
+		if view.Banner != "Failed to load print jobs: disk full" || !view.TableAbsent || len(view.Rows) != 0 {
+			t.Fatalf("view = %+v, want the load error and no table", view)
+		}
+		if strings.Contains(view.SnapshotHTML, "No pending print jobs.") {
+			t.Fatalf("empty copy stayed beside the load error:\n%s", view.SnapshotHTML)
+		}
+	})
+
+	t.Run("only normal jobs omit the divider", func(t *testing.T) {
+		api := &viewClient{jobs: []printago.PrintJob{{ID: "mid", PartName: "Mid", Priority: 999}}}
+		srv := newViewServer(t, api, &smartqueue.Plan{})
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if view.Divider || len(view.Rows) != 1 || view.Rows[0].Section != "normal" {
+			t.Fatalf("view divider = %v rows = %+v, want one normal row", view.Divider, view.Rows)
+		}
+		if strings.Contains(view.SnapshotHTML, "Low priority") {
+			t.Fatalf("divider rendered for a normal job:\n%s", view.SnapshotHTML)
+		}
+	})
+
+	t.Run("only low jobs include the divider", func(t *testing.T) {
+		api := &viewClient{jobs: []printago.PrintJob{{ID: "bottom", PartName: "Bottom", Priority: 1000}}}
+		srv := newViewServer(t, api, &smartqueue.Plan{})
+
+		view := srv.BuildQueueView(context.Background(), nil)
+
+		assertQueueViewShape(t, view)
+		if !view.Divider || len(view.Rows) != 1 || view.Rows[0].Section != "low" {
+			t.Fatalf("view divider = %v rows = %+v, want one low row", view.Divider, view.Rows)
+		}
+		if strings.Index(view.SnapshotHTML, ">Low priority<") > strings.Index(view.SnapshotHTML, `id="job-bottom"`) {
+			t.Fatalf("divider is not before the low row:\n%s", view.SnapshotHTML)
+		}
+	})
+}
+
+func assertQueueViewShape(t *testing.T, view *QueueView) {
+	t.Helper()
+	if view == nil {
+		t.Fatal("view = nil")
+	}
+	html := view.SnapshotHTML
+	if !strings.HasPrefix(html, `<div id="queue-live">`) || !strings.HasSuffix(html, "</div>") {
+		t.Fatalf("snapshot is not the outer #queue-live element:\n%s", html)
+	}
+	if strings.Contains(html, "half-life-input") || strings.Contains(html, "last-refresh") || strings.Contains(html, "location.reload") {
+		t.Fatalf("snapshot includes page chrome that stays outside #queue-live:\n%s", html)
+	}
+	hasTable := strings.Contains(html, "<table>")
+	if view.TableAbsent == hasTable {
+		t.Fatalf("TableAbsent = %v, table present = %v\n%s", view.TableAbsent, hasTable, html)
+	}
+	hasDivider := strings.Contains(html, ">Low priority<")
+	if view.Divider != hasDivider {
+		t.Fatalf("Divider = %v, html divider = %v\n%s", view.Divider, hasDivider, html)
+	}
+	hasError := strings.Contains(html, `<div class="error">`)
+	if (view.Banner == "") == hasError {
+		t.Fatalf("Banner = %q, error element present = %v\n%s", view.Banner, hasError, html)
+	}
+	if view.Banner != "" && !strings.Contains(errorBanner(t, html), view.Banner) {
+		t.Fatalf("banner element = %q, want %q", errorBanner(t, html), view.Banner)
+	}
+	if view.SmartQueueOn {
+		assertSmartQueueToggle(t, html, "Smart queue: On", "off", confirmTurnOff)
+	} else {
+		assertSmartQueueToggle(t, html, "Smart queue: Off", "on", confirmTurnOn)
+	}
+	for _, row := range view.Rows {
+		if row.Section != "normal" && row.Section != "low" {
+			t.Fatalf("row %s section = %q", row.ID, row.Section)
+		}
+		open := `<tr id="job-` + row.ID + `">`
+		if !strings.HasPrefix(row.HTML, open) || !strings.HasSuffix(row.HTML, "</tr>") {
+			t.Fatalf("row %s HTML is not the outer tr: %s", row.ID, row.HTML)
+		}
+		if !strings.Contains(html, row.HTML) {
+			t.Fatalf("snapshot missing row %s HTML:\n%s", row.ID, html)
+		}
+	}
+	if view.TableAbsent && strings.Contains(html, `<tr id="job-`) {
+		t.Fatalf("table is absent but a job row is present:\n%s", html)
+	}
+}
+
+func assertViewCalls(t *testing.T, api *viewClient, want ...string) {
+	t.Helper()
+	got := api.callList()
+	if !slices.Equal(got, want) {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+}
+
+func rowByID(t *testing.T, view *QueueView, id string) QueueRow {
+	t.Helper()
+	for _, row := range view.Rows {
+		if row.ID == id {
+			return row
+		}
+	}
+	t.Fatalf("row %s missing", id)
+	return QueueRow{}
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func newViewServer(t *testing.T, api *viewClient, plan *smartqueue.Plan) *Server {
+	t.Helper()
+	return newSwitchServer(t, api, &stubScheduler{plan: plan})
+}
+
+func richViewClient() *viewClient {
+	color := "#CC0000FF"
+	partID := "part-1"
+	parent := "parent-plate"
+	variantID := "var-crimson"
+	return &viewClient{
+		jobs: []printago.PrintJob{
+			{ID: "low-a", PartName: "Filler", Priority: 1000},
+			{
+				ID:       "normal-b",
+				PartName: "Widget",
+				Label:    "Plate 1",
+				Priority: 100,
+				MaterialAssignments: printago.MaterialAssignments{
+					"0": {{VariantID: "var-crimson", MaterialID: "mat-pla"}},
+				},
+			},
+			{ID: "normal-c", PartName: "Other", Priority: 0},
+			{ID: "parented", PartName: "Child", Priority: 50, ParentJobID: &parent},
+			{ID: "from-part", PartName: "From part", Priority: 40, PartID: &partID},
+		},
+		printers: []printago.Printer{
+			{ID: "p-zulu", Name: "Zulu"},
+			{ID: "p-alpha", Name: "Alpha"},
+		},
+		slots: []printago.PrinterSlot{{
+			ID:        "slot-1",
+			PrinterID: "p-alpha",
+			VariantID: &variantID,
+		}},
+		materials: []printago.Material{{
+			ID: "mat-pla", Name: "PLA Basic", Brand: "Bambu", Type: "PLA",
+		}},
+		variants: []printago.MaterialVariant{{
+			ID: "var-crimson", MaterialID: "mat-pla", Name: "Crimson", Color: &color,
+		}},
+		partAssignments: []printago.PartMaterialAssignment{{
+			ID: "a1", PartID: "part-1", MaterialID: "mat-pla", VariantID: "var-crimson", Index: 0,
+		}},
+	}
+}
+
+// viewClient is a Printago client that serves one queue fixture and can fail a read.
+type viewClient struct {
+	mu              sync.Mutex
+	calls           []string
+	jobs            []printago.PrintJob
+	printers        []printago.Printer
+	slots           []printago.PrinterSlot
+	materials       []printago.Material
+	variants        []printago.MaterialVariant
+	partAssignments []printago.PartMaterialAssignment
+	jobsErr         error
+	printersErr     error
+	slotsErr        error
+	materialsErr    error
+	variantsErr     error
+	partErr         error
+}
+
+func (c *viewClient) callList() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.calls))
+	copy(out, c.calls)
+	return out
+}
+
+func (c *viewClient) record(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, name)
+}
+
+func (c *viewClient) GetPrinters(context.Context) ([]printago.Printer, error) {
+	c.record("get-printers")
+	if c.printersErr != nil {
+		return nil, c.printersErr
+	}
+	return c.printers, nil
+}
+
+func (c *viewClient) GetPrinterSlots(context.Context) ([]printago.PrinterSlot, error) {
+	c.record("get-slots")
+	if c.slotsErr != nil {
+		return nil, c.slotsErr
+	}
+	return c.slots, nil
+}
+
+func (c *viewClient) GetMaterials(context.Context) ([]printago.Material, error) {
+	c.record("get-materials")
+	if c.materialsErr != nil {
+		return nil, c.materialsErr
+	}
+	return c.materials, nil
+}
+
+func (c *viewClient) GetMaterialVariants(context.Context) ([]printago.MaterialVariant, error) {
+	c.record("get-variants")
+	if c.variantsErr != nil {
+		return nil, c.variantsErr
+	}
+	return c.variants, nil
+}
+
+func (c *viewClient) UpdatePrinterTags(context.Context, string, []string) error {
+	c.record("update-printer-tags")
+	return nil
+}
+
+func (c *viewClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
+	c.record("get-jobs")
+	if c.jobsErr != nil {
+		return nil, c.jobsErr
+	}
+	return c.jobs, nil
+}
+
+func (c *viewClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
+	c.record("get-part-assignments")
+	if c.partErr != nil {
+		return nil, c.partErr
+	}
+	return c.partAssignments, nil
+}
+
+func (c *viewClient) CancelPrintJob(context.Context, string) error {
+	c.record("cancel")
+	return nil
+}
+
+func (c *viewClient) PrioritizePrintJob(context.Context, string) error {
+	c.record("prioritize")
+	return nil
+}
+
+func (c *viewClient) UpdatePrintJobTags(context.Context, string, map[string]string) error {
+	c.record("update-tags")
+	return nil
+}
+
+func (c *viewClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
+	c.record("get-settings")
+	return printago.StoreSettings{}, nil
+}
+
+func (c *viewClient) UpdateStoreSettings(context.Context, printago.StoreSettingsUpdate) error {
+	c.record("patch-settings")
+	return nil
+}
+
+func (c *viewClient) GroupMatching(context.Context, []string) (printago.GroupMatchingResult, error) {
+	c.record("group-matching")
+	return printago.GroupMatchingResult{}, nil
+}
+
+func (c *viewClient) MatchingTroubleshoot(context.Context, string) (printago.MatchingTroubleshootResult, error) {
+	c.record("troubleshoot")
+	return printago.MatchingTroubleshootResult{}, nil
+}
+
+func (c *viewClient) RunQueue(context.Context) error {
+	c.record("run-queue")
+	return nil
+}
