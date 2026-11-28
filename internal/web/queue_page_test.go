@@ -1575,6 +1575,25 @@ func TestHalfLifeInline(t *testing.T) {
 	rec = postInline(t, bare, "/half-life", url.Values{"halfLife": {"45m"}})
 	assertUnprocessable(t, rec, "Failed to save half-life: smart queue is not running")
 
+	t.Run("save failure", func(t *testing.T) {
+		api := &recordingClient{}
+		parent := filepath.Join(t.TempDir(), "not-a-directory")
+		if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(parent, "smart-queue.json")
+		sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Hour, StateFile: path})
+		srv, err := NewServer(api, sched, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := postInline(t, srv, "/half-life", url.Values{"halfLife": {"30m"}})
+		assertUnprocessablePrefix(t, rec, "Failed to save half-life: ")
+		if sched.HalfLife() != "1h" {
+			t.Fatalf("HalfLife() = %q, want 1h", sched.HalfLife())
+		}
+	})
+
 	t.Run("transport", func(t *testing.T) {
 		page, _ := newQueuePage(t, &recordingClient{})
 		for _, path := range []string{"/smart-queue", "/prioritize-job", "/cancel-job", "/half-life"} {
