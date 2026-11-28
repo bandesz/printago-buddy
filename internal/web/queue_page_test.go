@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,106 @@ import (
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
+
+func TestQueuePageGoesLive(t *testing.T) {
+	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy("copy-old", time.Hour)}}
+	srv, sched := newQueuePage(t, api)
+	if sched.Snapshot() != nil {
+		t.Fatalf("Snapshot() = %+v, want nil", sched.Snapshot())
+	}
+
+	html := renderQueue(t, srv)
+	if !strings.Contains(html, ">Print Queue<") {
+		t.Fatalf("heading missing:\n%s", html)
+	}
+	assertConnecting(t, html)
+	if !strings.Contains(html, `id="job-copy-old"`) {
+		t.Fatalf("#job-copy-old missing:\n%s", html)
+	}
+	live := outerElementByID(t, html, "queue-live")
+	if strings.Count(html, `id="smart-queue-toggle"`) != 1 || !strings.Contains(live, `id="smart-queue-toggle"`) {
+		t.Fatalf("#smart-queue-toggle count = %d, want the one inside #queue-live:\n%s", strings.Count(html, `id="smart-queue-toggle"`), html)
+	}
+	if strings.Contains(live, `id="half-life-input"`) || strings.Contains(live, `id="live-status"`) {
+		t.Fatalf("#half-life-input or #live-status is inside #queue-live:\n%s", live)
+	}
+	if !strings.Contains(html, `id="half-life-input"`) {
+		t.Fatalf("#half-life-input missing:\n%s", html)
+	}
+	if strings.Contains(html, `id="last-refresh"`) || strings.Contains(html, "location.reload") {
+		t.Fatalf("reload chrome still present:\n%s", html)
+	}
+	form := elementByID(t, html, "smart-queue-toggle")
+	if !strings.Contains(form, "confirm('"+confirmTurnOn+"')") {
+		t.Fatalf("smart queue confirm = %s, want the turn-on question", form)
+	}
+	if !strings.Contains(html, "confirm('Cancel this job?')") {
+		t.Fatalf("cancel confirm missing:\n%s", html)
+	}
+	view := srv.BuildQueueView(context.Background(), nil)
+	if live != view.SnapshotHTML {
+		t.Fatalf("#queue-live =\n%s\nwant BuildQueueView HTML\n%s", live, view.SnapshotHTML)
+	}
+
+	t.Run("query error", func(t *testing.T) {
+		page := newBannerServer(t, api, &smartqueue.Plan{})
+		const query = "disk full"
+		html := renderQueueURL(t, page, "/queue?error="+url.QueryEscape(query))
+		view := page.BuildQueueView(context.Background(), nil)
+		if strings.Contains(view.SnapshotHTML, query) {
+			t.Fatalf("BuildQueueView includes the query:\n%s", view.SnapshotHTML)
+		}
+		assertQueueLivePlusQuery(t, html, view.SnapshotHTML, query)
+		assertBannerTexts(t, html, query)
+	})
+
+	t.Run("query and plan error", func(t *testing.T) {
+		page := newBannerServer(t, api, &smartqueue.Plan{Err: "poll failed"})
+		html := renderQueueURL(t, page, "/queue?error="+url.QueryEscape("disk full"))
+		view := page.BuildQueueView(context.Background(), nil)
+		if strings.Contains(view.SnapshotHTML, "disk full") {
+			t.Fatalf("BuildQueueView includes the query:\n%s", view.SnapshotHTML)
+		}
+		assertQueueLivePlusQuery(t, html, view.SnapshotHTML, "disk full")
+		assertBannerTexts(t, html, "disk full", "poll failed")
+	})
+
+	t.Run("escaped query", func(t *testing.T) {
+		page := newBannerServer(t, api, &smartqueue.Plan{})
+		const query = `a<b&c`
+		html := renderQueueURL(t, page, "/queue?error="+url.QueryEscape(query))
+		view := page.BuildQueueView(context.Background(), nil)
+		assertQueueLivePlusQuery(t, html, view.SnapshotHTML, query)
+		banner := errorBanner(t, html)
+		if strings.Contains(banner, query) || banner != "a&lt;b&amp;c" {
+			t.Fatalf("banner = %q, want escaped query", banner)
+		}
+	})
+
+	t.Run("smart queue on", func(t *testing.T) {
+		page := newBannerServer(t, api, &smartqueue.Plan{Enabled: true})
+		html := renderQueue(t, page)
+		form := elementByID(t, html, "smart-queue-toggle")
+		if !strings.Contains(form, "confirm('"+confirmTurnOff+"')") {
+			t.Fatalf("smart queue confirm = %s, want the turn-off question", form)
+		}
+		live := outerElementByID(t, html, "queue-live")
+		if !strings.Contains(live, `id="smart-queue-toggle"`) || strings.Contains(live, `id="half-life-input"`) {
+			t.Fatalf("toggle or half-life is in the wrong place:\n%s", html)
+		}
+	})
+}
+
+func TestQueuePageJobLoadError(t *testing.T) {
+	api := &viewClient{jobsErr: errors.New("disk full")}
+	srv := newViewServer(t, api, nil)
+	html := renderQueue(t, srv)
+	assertConnecting(t, html)
+	assertBannerTexts(t, html, "Failed to load print jobs: disk full")
+	if strings.Contains(html, `id="job-`) || strings.Contains(html, "<table>") {
+		t.Fatalf("load error rendered a job table:\n%s", html)
+	}
+}
 
 func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	api := queueFixture()
@@ -52,8 +153,8 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	if !strings.Contains(html, ">Prioritize<") || !strings.Contains(html, ">Cancel<") {
 		t.Fatalf("Prioritize or Cancel missing:\n%s", html)
 	}
-	if !strings.Contains(html, "10000") {
-		t.Fatalf("10 second reload missing:\n%s", html)
+	if strings.Contains(html, "location.reload") || strings.Contains(html, `id="last-refresh"`) {
+		t.Fatalf("queue page still reloads itself:\n%s", html)
 	}
 
 	got := assignmentCells(t, html)
@@ -481,6 +582,81 @@ func newQueuePage(t *testing.T, api *recordingClient) (*Server, *smartqueue.Sche
 		t.Fatal(err)
 	}
 	return srv, sched
+}
+
+func assertConnecting(t *testing.T, html string) {
+	t.Helper()
+	const open = `<span id="live-status">`
+	i := strings.Index(html, open)
+	if i < 0 {
+		t.Fatalf("#live-status missing:\n%s", html)
+	}
+	rest := html[i+len(open):]
+	end := strings.Index(rest, "</span>")
+	if end < 0 || rest[:end] != "Connecting…" {
+		got := rest
+		if end >= 0 {
+			got = rest[:end]
+		}
+		t.Fatalf("#live-status = %q, want Connecting…", got)
+	}
+	live := outerElementByID(t, html, "queue-live")
+	if strings.Contains(live, `id="live-status"`) {
+		t.Fatalf("#live-status is inside #queue-live:\n%s", live)
+	}
+}
+
+func assertQueueLivePlusQuery(t *testing.T, pageHTML, snapshot, query string) {
+	t.Helper()
+	live := outerElementByID(t, pageHTML, "queue-live")
+	escaped := html.EscapeString(query)
+	withBreak := `<div class="error">` + escaped + `<br>`
+	var without string
+	if strings.Contains(live, withBreak) {
+		without = strings.Replace(live, withBreak, `<div class="error">`, 1)
+	} else {
+		without = strings.Replace(live, `<div class="error">`+escaped+`</div>`, "", 1)
+	}
+	if without != snapshot {
+		t.Fatalf("#queue-live without the query =\n%s\nwant BuildQueueView HTML\n%s", without, snapshot)
+	}
+	if !strings.Contains(errorBanner(t, live), escaped) {
+		t.Fatalf("banner = %q, want %q", errorBanner(t, live), escaped)
+	}
+}
+
+func outerElementByID(t *testing.T, html, id string) string {
+	t.Helper()
+	marker := `id="` + id + `"`
+	i := strings.Index(html, marker)
+	if i < 0 {
+		t.Fatalf("%s missing:\n%s", marker, html)
+	}
+	start := strings.LastIndex(html[:i], "<div")
+	if start < 0 {
+		t.Fatalf("%s is not on a div:\n%s", marker, html)
+	}
+	rest := html[start:]
+	depth := 0
+	for pos := 0; pos < len(rest); {
+		nextOpen := strings.Index(rest[pos:], "<div")
+		nextClose := strings.Index(rest[pos:], "</div>")
+		if nextClose < 0 {
+			t.Fatalf("%s is not closed:\n%s", marker, html)
+		}
+		if nextOpen >= 0 && nextOpen < nextClose {
+			depth++
+			pos += nextOpen + len("<div")
+			continue
+		}
+		depth--
+		pos += nextClose + len("</div>")
+		if depth == 0 {
+			return rest[:pos]
+		}
+	}
+	t.Fatalf("%s is not closed:\n%s", marker, html)
+	return ""
 }
 
 func renderQueue(t *testing.T, srv *Server) string {

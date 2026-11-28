@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -29,6 +30,7 @@ type queuePageData struct {
 	Err           []string
 	SmartQueueOn  bool
 	HalfLife      string
+	QueueLive     template.HTML
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -43,85 +45,43 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	data := queuePageData{Page: "queue", HalfLife: s.halfLifeText()}
-	flash := r.URL.Query().Get("error")
-	plan := s.currentPlan()
-	data.SmartQueueOn = plan != nil && plan.Enabled
-
-	jobs, err := s.client.GetPrintJobs(ctx)
-	if err != nil {
-		slog.Error("web: failed to fetch print jobs", "error", err)
-		data.Err = []string{"Failed to load print jobs: " + err.Error()}
-		s.render(w, s.queueTmpl, data)
-		return
+	view := s.BuildQueueView(ctx, nil)
+	data := queuePageData{
+		Page:      "queue",
+		HalfLife:  s.halfLifeText(),
+		QueueLive: template.HTML(applyQueryError(view.SnapshotHTML, r.URL.Query().Get("error"), view.Banner)), //nolint:gosec // query is escaped in applyQueryError; the rest is escaped template output
 	}
-
-	printers, err := s.client.GetPrinters(ctx)
-	if err != nil {
-		slog.Error("web: failed to fetch printers", "error", err)
-		data.Err = []string{"Failed to load printers: " + err.Error()}
-		s.render(w, s.queueTmpl, data)
-		return
-	}
-
-	slots, err := s.client.GetPrinterSlots(ctx)
-	if err != nil {
-		slog.Error("web: failed to fetch printer slots", "error", err)
-		data.Err = []string{"Failed to load printer slots: " + err.Error()}
-		s.render(w, s.queueTmpl, data)
-		return
-	}
-	slotsByPrinter := groupSlotsByPrinter(slots)
-
-	materials, err := s.client.GetMaterials(ctx)
-	if err != nil {
-		slog.Error("web: failed to fetch materials", "error", err)
-		data.Err = []string{"Failed to load materials: " + err.Error()}
-		s.render(w, s.queueTmpl, data)
-		return
-	}
-	materialsByID := make(map[string]printago.Material, len(materials))
-	for _, m := range materials {
-		materialsByID[m.ID] = m
-	}
-
-	variants, err := s.client.GetMaterialVariants(ctx)
-	if err != nil {
-		slog.Error("web: failed to fetch material variants", "error", err)
-		data.Err = []string{"Failed to load material variants: " + err.Error()}
-		s.render(w, s.queueTmpl, data)
-		return
-	}
-	variantsByID := make(map[string]printago.MaterialVariant, len(variants))
-	for _, v := range variants {
-		variantsByID[v.ID] = v
-	}
-
-	// Fetch part material assignments for all jobs concurrently.
-	assignmentsMap := fetchAllPartAssignments(ctx, s.client, jobs)
-	plan = s.currentPlan()
-	data.SmartQueueOn = plan != nil && plan.Enabled
-	data.Err = queueBanner(flash, plan)
-
-	normalEntries := make([]queueEntry, 0, len(jobs))
-	lowEntries := make([]queueEntry, 0)
-	for _, job := range jobs {
-		jobAssignments := assignmentsMap[job.ID]
-		entry := queueEntry{
-			Job:          job,
-			JobMaterials: JobFilaments(job, jobAssignments, variantsByID, materialsByID),
-			Printers:     RankJobPrinters(job, jobAssignments, printers, slotsByPrinter, variantsByID, materialsByID),
-			Assignment:   assignmentLabel(plan, job.ID),
-		}
-		if job.Priority == 1000 {
-			lowEntries = append(lowEntries, entry)
-		} else {
-			normalEntries = append(normalEntries, entry)
-		}
-	}
-	data.NormalEntries = normalEntries
-	data.LowEntries = lowEntries
 	s.render(w, s.queueTmpl, data)
+}
+
+// applyQueryError adds a non-empty error query to the first-response fragment.
+// BuildQueueView's snapshot stays free of that query. The query is escaped as template text.
+func applyQueryError(snapshot, query, banner string) string {
+	if query == "" {
+		return snapshot
+	}
+	var b strings.Builder
+	for i, msg := range queueBanner(query, &smartqueue.Plan{Err: banner}) {
+		if i > 0 {
+			b.WriteString("<br>")
+		}
+		b.WriteString(template.HTMLEscapeString(msg))
+	}
+	combined := b.String()
+	const open = `<div class="error">`
+	if i := strings.Index(snapshot, open); i >= 0 {
+		rest := snapshot[i+len(open):]
+		end := strings.Index(rest, "</div>")
+		if end >= 0 {
+			return snapshot[:i+len(open)] + combined + rest[end:]
+		}
+	}
+	const live = `<div id="queue-live">`
+	if i := strings.Index(snapshot, live); i >= 0 {
+		at := i + len(live)
+		return snapshot[:at] + `<div class="error">` + combined + `</div>` + snapshot[at:]
+	}
+	return snapshot
 }
 
 func queueBanner(query string, plan *smartqueue.Plan) []string {

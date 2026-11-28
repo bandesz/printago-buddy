@@ -100,26 +100,18 @@
 <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:20px;">
     <div style="display:flex; align-items:center; gap:16px;">
         <h1 style="margin-bottom:0;">Print Queue</h1>
-        {{if .SmartQueueOn}}
-        <form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn off smart queue? This removes printer assignments and park tags and turns Printago automatic matching back on.')">
-            <input type="hidden" name="enabled" value="off">
-            <button type="submit" class="btn-smart-queue">Smart queue: On</button>
-        </form>
-        {{else}}
-        <form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn on smart queue? Printago will stop automatic matching, and Buddy will choose which job each printer runs.')">
-            <input type="hidden" name="enabled" value="on">
-            <button type="submit" class="btn-smart-queue">Smart queue: Off</button>
-        </form>
-        {{end}}
         <form id="half-life" method="POST" action="/half-life" style="display:flex; align-items:center; gap:8px;">
             <label for="half-life-input" style="font-size:13px; color:#64748b;">Half-life</label>
             <input id="half-life-input" name="halfLife" value="{{.HalfLife}}" size="6" autocomplete="off" style="font-size:13px; padding:4px 8px; border:1px solid #e2e8f0; border-radius:6px;">
             <button type="submit" class="btn-smart-queue">Save</button>
         </form>
     </div>
-    <span id="last-refresh" style="font-size:12px; color:#94a3b8;"></span>
+    <span id="live-status">Connecting…</span>
 </div>
 
+{{if .QueueLive}}
+{{.QueueLive}}
+{{else}}
 {{if .Err}}<div class="error">{{range $i, $msg := .Err}}{{if $i}}<br>{{end}}{{$msg}}{{end}}</div>{{end}}
 
 {{if or .NormalEntries .LowEntries}}
@@ -252,17 +244,7 @@
 {{else}}{{if not .Err}}
 <p class="empty">No pending print jobs.</p>
 {{end}}{{end}}
-<script>
-    function updateTimestamp() {
-        const now = new Date();
-        document.getElementById('last-refresh').textContent =
-            'Last refreshed: ' + now.toLocaleTimeString();
-    }
-    updateTimestamp();
-    setTimeout(function tick() {
-        location.reload();
-    }, 10000);
-</script>
+{{end}}
 {{end}}
 
 {{define "queue-live"}}<div id="queue-live">
