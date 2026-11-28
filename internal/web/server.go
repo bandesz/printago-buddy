@@ -52,6 +52,14 @@ func NewServer(client printago.ClientInterface, scheduler *smartqueue.Scheduler,
 	if err != nil {
 		return nil, fmt.Errorf("parse queue template: %w", err)
 	}
+	liveJS, err := templateFS.ReadFile("templates/live.js")
+	if err != nil {
+		return nil, fmt.Errorf("read live script: %w", err)
+	}
+	_, err = queueTmpl.New("live-script").Parse("<script>\n" + string(liveJS) + "\n</script>")
+	if err != nil {
+		return nil, fmt.Errorf("parse live script: %w", err)
+	}
 
 	var stored queueScheduler
 	if scheduler != nil {

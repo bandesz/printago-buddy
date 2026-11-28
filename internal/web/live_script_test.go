@@ -1,0 +1,734 @@
+package web
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dop251/goja"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+)
+
+const liveQueueHTML = `<form id="half-life" action="/half-life" method="POST"><input id="half-life-input" name="halfLife" value="2h"><button type="submit">Save</button></form>` +
+	`<span id="live-status">Connecting…</span>` +
+	`<div id="queue-live"><table><tbody>` +
+	`<tr id="job-aaa"><td>old</td></tr>` +
+	`<tr class="section-divider"><td>Low priority</td></tr>` +
+	`<tr id="job-bbb"><td>low</td></tr>` +
+	`</tbody></table></div>`
+
+const liveQueryErrorHTML = `<form id="half-life" action="/half-life" method="POST"><input id="half-life-input" name="halfLife" value="2h"></form>` +
+	`<span id="live-status">Connecting…</span>` +
+	`<div id="queue-live"><div class="error">disk full</div><table><tbody>` +
+	`<tr id="job-aaa"><td>old</td></tr>` +
+	`</tbody></table></div>`
+
+func TestLiveScript(t *testing.T) {
+	t.Run("socket url", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
+		jsEqual(t, vm, "socketCount()", "1")
+		jsEqual(t, vm, "socketURL(0)", "ws://buddy.local:8889/live?page=queue")
+
+		secure := newLiveVM(t, "https:", "buddy.example", liveQueueHTML)
+		jsEqual(t, secure, "socketURL(0)", "wss://buddy.example/live?page=queue")
+	})
+
+	t.Run("page includes script", func(t *testing.T) {
+		src := liveScriptSource(t)
+		if strings.Contains(src, "location.reload") {
+			t.Fatal("live.js contains location.reload")
+		}
+		api := &recordingClient{jobs: []printago.PrintJob{sharedCopy("copy-old", time.Hour)}}
+		srv, _ := newQueuePage(t, api)
+		html := renderQueue(t, srv)
+		if !strings.Contains(html, "function liveApplySnapshot") || !strings.Contains(html, "/live?page=queue") {
+			t.Fatal("GET /queue does not include the live script")
+		}
+		script := html[strings.LastIndex(html, "<script>"):]
+		if strings.Contains(script, "location.reload") {
+			t.Fatal("inlined script contains location.reload")
+		}
+		if !strings.Contains(script, "replace(/</g") {
+			t.Fatal("inlined script was escaped")
+		}
+		assertConnecting(t, html)
+	})
+
+	t.Run("submit", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsRun(t, vm, `var sentForm = {action: '/prioritize-job', elements: [{name: 'id', value: 'aaa', type: 'hidden'}]};`)
+		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
+		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchMethod()", "POST")
+		jsEqual(t, vm, "fetchType()", "application/x-www-form-urlencoded")
+		jsEqual(t, vm, "fetchBody()", "id=aaa")
+		jsEqual(t, vm, "fetchURL()", "/prioritize-job")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+
+		jsRun(t, vm, `document.onsubmit({target: sentForm, defaultPrevented: true, preventDefault: function() { this.defaultPrevented = false; }})`)
+		jsEqual(t, vm, "fetchCount()", "1")
+
+		jsRun(t, vm, `resolveFetch(422, 'invalid job id')`)
+		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+
+		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
+		jsEqual(t, vm, "fetchCount()", "2")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+
+		jsRun(t, vm, `liveSetActionError('invalid job id')`)
+		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
+		jsRun(t, vm, `resolveFetch(400, 'bad request')`)
+		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+	})
+
+	t.Run("snapshot keeps half-life", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `document.getElementById('half-life-input').value = 'draft'`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
+		jsEqual(t, vm, "halfLifeValue()", "draft")
+		jsEqual(t, vm, "hasJob('aaa')", "no")
+		jsEqual(t, vm, "queueText()", "No pending print jobs.")
+		jsEqual(t, vm, "document.getElementById('half-life-input') !== null ? 'yes' : 'no'", "yes")
+	})
+
+	t.Run("half-life save", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `document.getElementById('half-life-input').value = ' 1h '`)
+		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchBody()", "halfLife=%201h%20")
+		jsEqual(t, vm, "fetchURL()", "/half-life")
+		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "halfLifeValue()", "1h")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsEqual(t, vm, "errorText()", "")
+
+		jsRun(t, vm, `document.getElementById('half-life-input').value = 'abc'`)
+		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
+		jsRun(t, vm, `resolveFetch(422, 'Invalid half-life: abc')`)
+		jsEqual(t, vm, "errorText()", "Invalid half-life: abc")
+		jsEqual(t, vm, "halfLifeValue()", "abc")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+	})
+
+	t.Run("upsert", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `document.getElementById('half-life-input').value = ' 9h '`)
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
+		jsRun(t, vm, `liveApplyUpsert({id: 'ddd', section: 'normal', before: '', html: '<tr id="job-ddd"><td>d</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,job-ddd,divider,job-bbb")
+		jsRun(t, vm, `liveApplyUpsert({id: 'eee', section: 'low', before: 'bbb', html: '<tr id="job-eee"><td>e</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,job-ddd,divider,job-eee,job-bbb")
+		jsRun(t, vm, `liveApplyUpsert({id: 'fff', section: 'low', before: '', html: '<tr id="job-fff"><td>f</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,job-ddd,divider,job-eee,job-bbb,job-fff")
+		jsEqual(t, vm, "halfLifeValue()", " 9h ")
+
+		jsRun(t, vm, `liveApplyUpsert({id: 'aaa', section: 'low', before: '', html: '<tr id="job-aaa"><td>moved</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-ddd,divider,job-eee,job-bbb,job-fff,job-aaa")
+		jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "moved")
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `liveApplyRemove('aaa')`)
+		jsEqual(t, vm, "hasJob('aaa')", "no")
+		jsEqual(t, vm, "tbodyMarks()", "divider,job-bbb")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+	})
+
+	t.Run("action error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `liveSetActionError('invalid job id')`)
+		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
+		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>')`)
+		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+		jsRun(t, vm, `liveSetActionError('')`)
+		jsEqual(t, vm, "errorText()", "")
+
+		jsRun(t, vm, `liveSetActionError('invalid job id')`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><div class="error">poll failed</div><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>')`)
+		jsEqual(t, vm, "errorText()", "poll failed")
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>')`)
+		jsEqual(t, vm, "errorText()", "")
+
+		jsRun(t, vm, `liveSetActionError('a<b')`)
+		jsEqual(t, vm, "errorText()", "a<b")
+	})
+
+	t.Run("query error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueryErrorHTML)
+		jsEqual(t, vm, "errorText()", "disk full")
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "queueText().indexOf('disk full') < 0 ? 'gone' : queueText()", "gone")
+
+		again := newLiveVM(t, "http:", "buddy.local", liveQueryErrorHTML)
+		jsRun(t, again, `liveApplySnapshot('<div id="queue-live"><div class="error">poll failed</div><p class="empty">No pending print jobs.</p></div>')`)
+		jsEqual(t, again, "errorText()", "poll failed")
+		jsEqual(t, again, "queueText().indexOf('disk full') < 0 ? 'gone' : queueText()", "gone")
+	})
+
+	t.Run("status", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsEqual(t, vm, "liveStatus()", "Connecting…")
+		jsEqual(t, vm, "statusText()", "Connecting…")
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsEqual(t, vm, "liveStatus()", "Connecting…")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><p class="empty">No pending print jobs.</p></div>'})})`)
+		jsEqual(t, vm, "liveStatus()", "Live")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsEqual(t, vm, "queueText()", "No pending print jobs.")
+	})
+
+	t.Run("bad frame", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: '{'})`)
+		jsEqual(t, vm, "socketCount()", "1")
+		jsEqual(t, vm, "String(sockets[0].readyState)", "1")
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'remove', id: 'aaa'})})`)
+		jsEqual(t, vm, "hasJob('aaa')", "no")
+		jsEqual(t, vm, "socketCount()", "1")
+	})
+
+	t.Run("schedule delay", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsEqual(t, vm, "[liveScheduleDelay(1), liveScheduleDelay(2), liveScheduleDelay(3), liveScheduleDelay(4), liveScheduleDelay(5)].join(',')", "1000,2000,4000,15000,15000")
+	})
+}
+
+func TestLiveScriptStaysConnecting(t *testing.T) {
+	vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+	jsEqual(t, vm, "liveStatus()", "Connecting…")
+	jsEqual(t, vm, "statusText()", "Connecting…")
+	jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+	jsRun(t, vm, "sockets[0].onclose()")
+	jsEqual(t, vm, "liveStatus()", "Connecting…")
+	jsEqual(t, vm, "statusText()", "Connecting…")
+	jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+	jsEqual(t, vm, "pendingDelay()", "1000")
+}
+
+func TestLiveScriptReconnect(t *testing.T) {
+	vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
+	jsRun(t, vm, `document.getElementById('half-life-input').value = 'unsaved'`)
+	jsRun(t, vm, "sockets[0].onopen()")
+	jsEqual(t, vm, "liveStatus()", "Connecting…")
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>'})})`)
+	jsEqual(t, vm, "liveStatus()", "Live")
+	jsRun(t, vm, "sockets[0].onclose()")
+	jsEqual(t, vm, "liveStatus()", "Reconnecting…")
+	jsEqual(t, vm, "statusText()", "Reconnecting…")
+	jsEqual(t, vm, "halfLifeValue()", "unsaved")
+	jsEqual(t, vm, "hasJob('aaa')", "yes")
+	jsEqual(t, vm, "pendingDelay()", "1000")
+
+	jsEqual(t, vm, "fireNextTimer()", "1000")
+	jsEqual(t, vm, "socketCount()", "2")
+	jsRun(t, vm, "sockets[1].onclose()")
+	jsEqual(t, vm, "pendingDelay()", "2000")
+	jsEqual(t, vm, "fireNextTimer()", "2000")
+	jsRun(t, vm, "sockets[2].onclose()")
+	jsEqual(t, vm, "pendingDelay()", "4000")
+	jsEqual(t, vm, "fireNextTimer()", "4000")
+	jsRun(t, vm, "sockets[3].onclose()")
+	jsEqual(t, vm, "pendingDelay()", "15000")
+	jsEqual(t, vm, "fireNextTimer()", "15000")
+	jsRun(t, vm, "sockets[4].onclose()")
+	jsEqual(t, vm, "pendingDelay()", "15000")
+
+	jsEqual(t, vm, "fireNextTimer()", "15000")
+	jsRun(t, vm, "sockets[5].onopen()")
+	jsRun(t, vm, "sockets[5].onclose()")
+	jsEqual(t, vm, "pendingDelay()", "1000")
+
+	fresh := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
+	jsRun(t, fresh, "sockets[0].onopen()")
+	jsRun(t, fresh, "sockets[0].onclose()")
+	jsEqual(t, fresh, "pendingDelay()", "1000")
+	jsRun(t, fresh, "liveOnVisible()")
+	jsEqual(t, fresh, "socketCount()", "2")
+	jsEqual(t, fresh, "socketURL(1)", "ws://buddy.local:8889/live?page=queue")
+	jsEqual(t, fresh, "pendingDelay()", "")
+	jsEqual(t, fresh, "fireNextTimer()", "")
+	jsEqual(t, fresh, "socketCount()", "2")
+	jsEqual(t, fresh, "liveStatus()", "Reconnecting…")
+
+	jsRun(t, fresh, "sockets[1].onopen()")
+	jsRun(t, fresh, "liveOnVisible()")
+	jsEqual(t, fresh, "socketCount()", "2")
+
+	shown := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
+	jsRun(t, shown, "sockets[0].onopen()")
+	jsRun(t, shown, "sockets[0].onclose()")
+	jsRun(t, shown, "window.onpageshow()")
+	jsEqual(t, shown, "socketCount()", "2")
+	jsEqual(t, shown, "pendingDelay()", "")
+
+	hidden := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
+	jsRun(t, hidden, "sockets[0].onopen()")
+	jsRun(t, hidden, "sockets[0].onclose()")
+	jsRun(t, hidden, `document.visibilityState = 'hidden'; document.onvisibilitychange()`)
+	jsEqual(t, hidden, "socketCount()", "1")
+	jsRun(t, hidden, `document.visibilityState = 'visible'; document.onvisibilitychange()`)
+	jsEqual(t, hidden, "socketCount()", "2")
+
+	connecting := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+	jsRun(t, connecting, "liveOnVisible()")
+	jsEqual(t, connecting, "socketCount()", "1")
+
+	again := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+	jsRun(t, again, `document.getElementById('half-life-input').value = 'unsaved'`)
+	jsRun(t, again, "sockets[0].onopen()")
+	jsRun(t, again, "sockets[0].onclose()")
+	jsEqual(t, again, "fireNextTimer()", "1000")
+	jsRun(t, again, "sockets[1].onopen()")
+	jsEqual(t, again, "liveStatus()", "Reconnecting…")
+	jsRun(t, again, `sockets[1].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><p class="empty">No pending print jobs.</p></div>'})})`)
+	jsEqual(t, again, "liveStatus()", "Live")
+	jsEqual(t, again, "statusText()", "Live")
+	jsEqual(t, again, "halfLifeValue()", "unsaved")
+	jsEqual(t, again, "queueText()", "No pending print jobs.")
+}
+
+func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
+	t.Helper()
+	vm := goja.New()
+	if _, err := vm.RunString(liveHarness); err != nil {
+		t.Fatalf("harness: %v", err)
+	}
+	if err := vm.Set("pageProtocol", protocol); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Set("pageHost", host); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Set("pageHTML", html); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`
+		location.protocol = pageProtocol;
+		location.host = pageHost;
+		setDocumentHTML(pageHTML);
+	`); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if _, err := vm.RunString(liveScriptSource(t)); err != nil {
+		t.Fatalf("live.js: %v", err)
+	}
+	return vm
+}
+
+func liveScriptSource(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("templates/live.js")
+	if err != nil {
+		t.Fatalf("read live.js: %v", err)
+	}
+	return string(b)
+}
+
+func jsRun(t *testing.T, vm *goja.Runtime, src string) {
+	t.Helper()
+	if _, err := vm.RunString(src); err != nil {
+		t.Fatalf("%s: %v", src, err)
+	}
+}
+
+func jsEqual(t *testing.T, vm *goja.Runtime, expr, want string) {
+	t.Helper()
+	v, err := vm.RunString(expr)
+	if err != nil {
+		t.Fatalf("%s: %v", expr, err)
+	}
+	got := ""
+	if v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+		got = v.String()
+	}
+	if got != want {
+		t.Fatalf("%s = %q, want %q", expr, got, want)
+	}
+}
+
+const liveHarness = `
+var location = {protocol: 'http:', host: 'buddy.local'};
+var window = {};
+var sockets = [];
+var fetches = [];
+var timers = [];
+var nextTimerID = 1;
+var root = new El('body');
+
+function El(tag) {
+  this.tag = tag || '';
+  this.id = '';
+  this.className = '';
+  this.attrs = {};
+  this.children = [];
+  this.parent = null;
+  this.value = '';
+  this.name = '';
+  this.type = '';
+  this.action = '';
+  this.text = '';
+}
+
+Object.defineProperty(El.prototype, 'textContent', {
+  get: function() {
+    if (this.tag === '#text') return this.text;
+    if (!this.children.length) return this.text || '';
+    var s = '';
+    for (var i = 0; i < this.children.length; i++) s += this.children[i].textContent;
+    return s;
+  },
+  set: function(v) {
+    this.children = [];
+    this.text = String(v);
+  }
+});
+
+Object.defineProperty(El.prototype, 'elements', {
+  get: function() {
+    if (this.tag !== 'form') return undefined;
+    var list = [];
+    function walk(node) {
+      for (var i = 0; i < node.children.length; i++) {
+        var child = node.children[i];
+        if (child.tag === 'input' || child.tag === 'select' || child.tag === 'textarea') list.push(child);
+        if (child.children) walk(child);
+      }
+    }
+    walk(this);
+    return list;
+  }
+});
+
+El.prototype.matches = function(sel) {
+  if (this.tag === '#text') return false;
+  if (sel.charAt(0) === '.') return classHas(this, sel.slice(1));
+  if (sel.charAt(0) === '#') return this.id === sel.slice(1);
+  return this.tag === sel;
+};
+
+El.prototype.querySelector = function(sel) {
+  return findMatch(this, sel);
+};
+
+El.prototype.getElementById = function(id) {
+  if (this.id === id) return this;
+  for (var i = 0; i < this.children.length; i++) {
+    var child = this.children[i];
+    if (!child.getElementById) continue;
+    var found = child.getElementById(id);
+    if (found) return found;
+  }
+  return null;
+};
+
+El.prototype.insertAdjacentHTML = function(position, html) {
+  var nodes = parseHTML(html);
+  if (position === 'beforebegin' || position === 'afterend') {
+    var parent = this.parent;
+    var idx = childIndex(parent, this);
+    if (position === 'afterend') idx++;
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].parent = parent;
+      parent.children.splice(idx + i, 0, nodes[i]);
+    }
+    return;
+  }
+  if (position === 'afterbegin') {
+    for (var j = nodes.length - 1; j >= 0; j--) {
+      nodes[j].parent = this;
+      this.children.unshift(nodes[j]);
+    }
+    return;
+  }
+  for (var k = 0; k < nodes.length; k++) {
+    nodes[k].parent = this;
+    this.children.push(nodes[k]);
+  }
+};
+
+El.prototype.remove = function() {
+  if (!this.parent) return;
+  var idx = childIndex(this.parent, this);
+  if (idx >= 0) this.parent.children.splice(idx, 1);
+  this.parent = null;
+};
+
+El.prototype.prepend = function(node) {
+  if (typeof node === 'string') {
+    var text = new El('#text');
+    text.text = node;
+    text.parent = this;
+    this.children.unshift(text);
+    return;
+  }
+  if (node.parent) node.remove();
+  node.parent = this;
+  this.children.unshift(node);
+};
+
+function classHas(el, name) {
+  var parts = String(el.className || '').split(/\s+/);
+  for (var i = 0; i < parts.length; i++) if (parts[i] === name) return true;
+  return false;
+}
+
+function findMatch(node, sel) {
+  var kids = node.children || [];
+  for (var i = 0; i < kids.length; i++) {
+    var child = kids[i];
+    if (child.matches && child.matches(sel)) return child;
+    var found = findMatch(child, sel);
+    if (found) return found;
+  }
+  return null;
+}
+
+function childIndex(parent, child) {
+  for (var i = 0; i < parent.children.length; i++) if (parent.children[i] === child) return i;
+  return -1;
+}
+
+function isVoid(name) {
+  return name === 'input' || name === 'img' || name === 'br' || name === 'hr' || name === 'meta' || name === 'link';
+}
+
+function decodeEntities(s) {
+  return String(s).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, function(all, ent) {
+    if (ent === 'amp') return '&';
+    if (ent === 'lt') return '<';
+    if (ent === 'gt') return '>';
+    if (ent === 'quot') return '"';
+    if (ent === 'apos') return "'";
+    if (ent.charAt(0) === '#') {
+      var hex = ent.charAt(1) === 'x' || ent.charAt(1) === 'X';
+      var n = parseInt(ent.slice(hex ? 2 : 1), hex ? 16 : 10);
+      if (!isNaN(n)) return String.fromCharCode(n);
+    }
+    return all;
+  });
+}
+
+function readTag(html, i) {
+  var j = html.indexOf('>', i);
+  if (j < 0) j = html.length - 1;
+  var raw = html.slice(i + 1, j);
+  var selfClose = false;
+  if (raw.length && raw.charAt(raw.length - 1) === '/') {
+    selfClose = true;
+    raw = raw.slice(0, -1);
+  }
+  var closing = false;
+  if (raw.charAt(0) === '/') {
+    closing = true;
+    raw = raw.slice(1);
+  }
+  raw = raw.replace(/^\s+|\s+$/g, '');
+  var nameEnd = 0;
+  while (nameEnd < raw.length && raw.charAt(nameEnd) !== ' ' && raw.charAt(nameEnd) !== '\n' && raw.charAt(nameEnd) !== '\t') nameEnd++;
+  var name = raw.slice(0, nameEnd).toLowerCase();
+  var attrs = {};
+  var rest = raw.slice(nameEnd);
+  var re = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  var m;
+  while ((m = re.exec(rest))) attrs[m[1].toLowerCase()] = m[3] != null ? m[3] : m[4];
+  return {name: name, attrs: attrs, end: j + 1, selfClose: selfClose, closing: closing};
+}
+
+function applyAttrs(el, attrs) {
+  var keys = Object.keys(attrs);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    var v = decodeEntities(attrs[k]);
+    el.attrs[k] = v;
+    if (k === 'id') el.id = v;
+    else if (k === 'class') el.className = v;
+    else if (k === 'name') el.name = v;
+    else if (k === 'value') el.value = v;
+    else if (k === 'type') el.type = v;
+    else if (k === 'action') el.action = v;
+  }
+}
+
+function parseAt(html, i, stopTag) {
+  var nodes = [];
+  while (i < html.length) {
+    if (html.charAt(i) === '<') {
+      if (html.substr(i, 4) === '<!--') {
+        var comment = html.indexOf('-->', i);
+        i = comment < 0 ? html.length : comment + 3;
+        continue;
+      }
+      var tag = readTag(html, i);
+      if (tag.closing) {
+        if (stopTag && tag.name === stopTag) return {nodes: nodes, i: tag.end};
+        return {nodes: nodes, i: i};
+      }
+      var el = new El(tag.name);
+      applyAttrs(el, tag.attrs);
+      i = tag.end;
+      if (!tag.selfClose && !isVoid(tag.name)) {
+        var inner = parseAt(html, i, tag.name);
+        for (var c = 0; c < inner.nodes.length; c++) {
+          inner.nodes[c].parent = el;
+          el.children.push(inner.nodes[c]);
+        }
+        i = inner.i;
+      }
+      nodes.push(el);
+      continue;
+    }
+    var next = html.indexOf('<', i);
+    if (next < 0) next = html.length;
+    var text = decodeEntities(html.slice(i, next));
+    if (text) {
+      var node = new El('#text');
+      node.text = text;
+      nodes.push(node);
+    }
+    i = next;
+  }
+  return {nodes: nodes, i: i};
+}
+
+function parseHTML(html) {
+  return parseAt(html, 0, '').nodes;
+}
+
+function setDocumentHTML(html) {
+  root.children = [];
+  var nodes = parseHTML(html);
+  for (var i = 0; i < nodes.length; i++) {
+    nodes[i].parent = root;
+    root.children.push(nodes[i]);
+  }
+}
+
+var document = {
+  getElementById: function(id) { return root.getElementById(id); },
+  querySelector: function(sel) { return findMatch(root, sel); },
+  onsubmit: null,
+  onvisibilitychange: null,
+  visibilityState: 'visible'
+};
+
+function WebSocket(url) {
+  this.url = url;
+  this.readyState = 0;
+  this.onopen = function() {};
+  this.onmessage = function() {};
+  this.onclose = function() {};
+  sockets.push(this);
+}
+
+function fetch(url, opts) {
+  var slot = {url: url, opts: opts};
+  slot.promise = new Promise(function(resolve, reject) {
+    slot.resolve = resolve;
+    slot.reject = reject;
+  });
+  fetches.push(slot);
+  return slot.promise;
+}
+
+function setTimeout(fn, delay) {
+  var id = nextTimerID++;
+  timers.push({id: id, fn: fn, delay: delay, cleared: false, fired: false});
+  return id;
+}
+
+function clearTimeout(id) {
+  for (var i = 0; i < timers.length; i++) if (timers[i].id === id) timers[i].cleared = true;
+}
+
+function socketCount() { return sockets.length; }
+function socketURL(i) { return sockets[i].url; }
+function fetchCount() { return fetches.length; }
+function inlineHeader() { return fetches[fetches.length - 1].opts.headers['X-Buddy-Inline']; }
+function fetchBody() { return fetches[fetches.length - 1].opts.body; }
+function fetchMethod() { return fetches[fetches.length - 1].opts.method; }
+function fetchType() { return fetches[fetches.length - 1].opts.headers['Content-Type']; }
+function fetchURL() { return fetches[fetches.length - 1].url; }
+
+function resolveFetch(status, body) {
+  fetches[fetches.length - 1].resolve({
+    status: status,
+    text: function() { return Promise.resolve(body); }
+  });
+}
+
+function pendingDelay() {
+  for (var i = 0; i < timers.length; i++) {
+    if (!timers[i].cleared && !timers[i].fired) return String(timers[i].delay);
+  }
+  return '';
+}
+
+function fireNextTimer() {
+  for (var i = 0; i < timers.length; i++) {
+    var timer = timers[i];
+    if (!timer.cleared && !timer.fired) {
+      timer.fired = true;
+      timer.fn();
+      return String(timer.delay);
+    }
+  }
+  return '';
+}
+
+function submitForm(form) {
+  var ev = {target: form, defaultPrevented: false};
+  ev.preventDefault = function() { ev.defaultPrevented = true; };
+  document.onsubmit(ev);
+  return ev.defaultPrevented ? 'prevented' : 'open';
+}
+
+function tbodyMarks() {
+  var tbody = document.getElementById('queue-live').querySelector('tbody');
+  if (!tbody) return '';
+  var marks = [];
+  for (var i = 0; i < tbody.children.length; i++) {
+    var el = tbody.children[i];
+    if (el.tag === '#text') continue;
+    if (el.id) marks.push(el.id);
+    else if (el.matches('.section-divider')) marks.push('divider');
+  }
+  return marks.join(',');
+}
+
+function errorText() {
+  var live = document.getElementById('queue-live');
+  if (!live) return '';
+  var el = live.querySelector('.error');
+  if (!el) return '';
+  return el.textContent;
+}
+
+function halfLifeValue() { return document.getElementById('half-life-input').value; }
+function statusText() { return document.getElementById('live-status').textContent; }
+function queueText() { return document.getElementById('queue-live').textContent; }
+function hasJob(id) { return document.getElementById('job-' + id) ? 'yes' : 'no'; }
+`

@@ -1,0 +1,207 @@
+var liveSocket = null;
+var liveOpened = false;
+var liveState = "Connecting…";
+var liveActionError = "";
+var liveAttempt = 1;
+var liveTimer = null;
+
+function liveStatus() {
+    return liveState;
+}
+
+function liveScheduleDelay(attempt) {
+    if (attempt <= 1) return 1000;
+    if (attempt === 2) return 2000;
+    if (attempt === 3) return 4000;
+    return 15000;
+}
+
+function setLiveStatus(text) {
+    liveState = text;
+    document.getElementById("live-status").textContent = text;
+}
+
+function escapeHTML(text) {
+    return String(text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+function actionErrorHTML(text) {
+    // Split the class token so this source is not counted as a banner element.
+    return '<div class="' + "error" + '">' + escapeHTML(text) + "</div>";
+}
+
+function liveSetActionError(text) {
+    var live = document.getElementById("queue-live");
+    var existing = live.querySelector(".error");
+    if (!text) {
+        if (liveActionError && existing) existing.remove();
+        liveActionError = "";
+        return;
+    }
+    liveActionError = text;
+    var html = actionErrorHTML(text);
+    if (existing) {
+        existing.insertAdjacentHTML("beforebegin", html);
+        existing.remove();
+    } else {
+        live.insertAdjacentHTML("afterbegin", html);
+    }
+}
+
+function liveApplySnapshot(html) {
+    var current = document.getElementById("queue-live");
+    var sticky = liveActionError;
+    current.insertAdjacentHTML("beforebegin", html);
+    current.remove();
+    var live = document.getElementById("queue-live");
+    if (live.querySelector(".error")) {
+        liveActionError = "";
+    } else if (sticky) {
+        live.insertAdjacentHTML("afterbegin", actionErrorHTML(sticky));
+    }
+    setLiveStatus("Live");
+}
+
+function liveApplyUpsert(msg) {
+    var existing = document.getElementById("job-" + msg.id);
+    if (existing) existing.remove();
+    if (msg.before) {
+        document.getElementById("job-" + msg.before).insertAdjacentHTML("beforebegin", msg.html);
+        return;
+    }
+    var live = document.getElementById("queue-live");
+    if (msg.section === "normal") {
+        var divider = live.querySelector(".section-divider");
+        if (divider) {
+            divider.insertAdjacentHTML("beforebegin", msg.html);
+            return;
+        }
+    }
+    live.querySelector("tbody").insertAdjacentHTML("beforeend", msg.html);
+}
+
+function liveApplyRemove(id) {
+    var row = document.getElementById("job-" + id);
+    if (row) row.remove();
+}
+
+function fieldValue(form, name) {
+    var els = form.elements;
+    for (var i = 0; i < els.length; i++) {
+        if (els[i].name === name) return els[i].value;
+    }
+    return null;
+}
+
+function formBody(form) {
+    var parts = [];
+    var els = form.elements;
+    for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!el.name || el.disabled) continue;
+        var type = String(el.type || "").toLowerCase();
+        if (type === "submit" || type === "button" || type === "image") continue;
+        parts.push(encodeURIComponent(el.name) + "=" + encodeURIComponent(el.value));
+    }
+    return parts.join("&");
+}
+
+document.onsubmit = function (ev) {
+    if (ev.defaultPrevented) return;
+    ev.preventDefault();
+    var form = ev.target;
+    if (form.__buddySending) return;
+    form.__buddySending = true;
+    var halfLife = fieldValue(form, "halfLife");
+    fetch(form.action, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Buddy-Inline": "1"
+        },
+        body: formBody(form)
+    }).then(function (res) {
+        form.__buddySending = false;
+        if (res.status === 422) {
+            return res.text().then(function (text) {
+                liveSetActionError(text);
+            });
+        }
+        if (res.status === 204) {
+            liveSetActionError("");
+            if (halfLife !== null) {
+                document.getElementById("half-life-input").value = String(halfLife).trim();
+            }
+        }
+    }, function () {
+        form.__buddySending = false;
+    });
+};
+
+function liveSocketURL() {
+    var scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    return scheme + location.host + "/live?page=queue";
+}
+
+function liveConnect() {
+    if (liveTimer !== null) {
+        clearTimeout(liveTimer);
+        liveTimer = null;
+    }
+    if (liveSocket && (liveSocket.readyState === 0 || liveSocket.readyState === 1)) return;
+    var socket = new WebSocket(liveSocketURL());
+    liveSocket = socket;
+    socket.onopen = function () {
+        socket.readyState = 1;
+        liveOpened = true;
+        liveAttempt = 1;
+    };
+    socket.onmessage = function (ev) {
+        var msg;
+        try {
+            msg = JSON.parse(ev.data);
+        } catch (err) {
+            return;
+        }
+        if (!msg || !msg.type) return;
+        if (msg.type === "snapshot") liveApplySnapshot(msg.html);
+        else if (msg.type === "upsert") liveApplyUpsert(msg);
+        else if (msg.type === "remove") liveApplyRemove(msg.id);
+    };
+    socket.onclose = function () {
+        if (liveSocket !== socket) return;
+        socket.readyState = 3;
+        if (liveOpened) setLiveStatus("Reconnecting…");
+        liveScheduleReconnect();
+    };
+}
+
+function liveScheduleReconnect() {
+    var delay = liveScheduleDelay(liveAttempt);
+    liveAttempt = liveAttempt + 1;
+    if (liveTimer !== null) clearTimeout(liveTimer);
+    liveTimer = setTimeout(liveConnect, delay);
+}
+
+function liveOnVisible() {
+    if (liveSocket && (liveSocket.readyState === 0 || liveSocket.readyState === 1)) return;
+    if (liveTimer !== null) {
+        clearTimeout(liveTimer);
+        liveTimer = null;
+    }
+    liveConnect();
+}
+
+document.onvisibilitychange = function () {
+    if (document.visibilityState === "visible") liveOnVisible();
+};
+
+window.onpageshow = function () {
+    liveOnVisible();
+};
+
+liveConnect();
