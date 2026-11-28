@@ -89,7 +89,7 @@ The process exits immediately on startup if either required variable is missing.
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI
   - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`
-  - `handlers.go` — request handlers; fetches jobs/printers/slots/materials concurrently and renders the queue page
+  - `handlers.go` — request handlers; `BuildQueueView` reads jobs, printers, slots, materials, and variants in order and stops at the first error (part assignments stay concurrent), then renders the queue page
   - `matcher.go` — `RankPrinters`; ranks printers by filament compatibility for a given job's `PartMaterialAssignment` list
   - `templates/` — embedded HTML templates
 - `docs/printago-api-swagger.json` — Printago OpenAPI 3.1 spec (do not edit manually)

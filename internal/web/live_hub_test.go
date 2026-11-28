@@ -361,6 +361,208 @@ func TestLiveHubStalledWriteDoesNotBlockRefresh(t *testing.T) {
 	}
 }
 
+func TestLiveHubOverlappingRefreshWritesInCommitOrder(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}
+	fx := newLiveFixture(t, api, nil)
+	_, frames := fx.dial(t)
+	awaitLive(t, frames)
+
+	entered, release := pauseNextLiveWrite(t, fx.hub)
+	api.jobs = []printago.PrintJob{liveJob("job-a", "Alpha"), liveJob("job-b", "Beta")}
+	firstDone := make(chan struct{})
+	go func() {
+		fx.hub.Refresh(context.Background())
+		close(firstDone)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("older refresh did not reach the socket write")
+	}
+
+	api.jobs = []printago.PrintJob{liveJob("job-a", "Alpha"), liveJob("job-c", "Gamma")}
+	secondDone := make(chan struct{})
+	go func() {
+		fx.hub.Refresh(context.Background())
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("newer refresh blocked behind the older socket write")
+	}
+	release()
+	select {
+	case <-firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("older refresh did not finish")
+	}
+
+	got := awaitFrames(t, frames)
+	bAt, cAt := -1, -1
+	for i, msg := range got {
+		if msg.Type == "upsert" && msg.ID == "job-b" {
+			bAt = i
+		}
+		if msg.Type == "upsert" && msg.ID == "job-c" {
+			cAt = i
+		}
+	}
+	if bAt < 0 || cAt < 0 || bAt > cAt {
+		t.Fatalf("frames = %#v, want job-b upsert before job-c upsert", got)
+	}
+}
+
+func TestLiveHubSnapshotQueuedBeforeDiff(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}
+	fx := newLiveFixture(t, api, nil)
+	entered, release := pauseNextLiveWrite(t, fx.hub)
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	t.Cleanup(dialCancel)
+	dialed := make(chan *websocket.Conn, 1)
+	go func() {
+		conn, resp, err := websocket.Dial(dialCtx, fx.srv.URL+"/live?page=queue", nil)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			dialed <- nil
+			return
+		}
+		dialed <- conn
+	}()
+	var conn *websocket.Conn
+	select {
+	case conn = <-dialed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial blocked before the snapshot write")
+	}
+	if conn == nil {
+		t.Fatal("dial failed")
+	}
+	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+	frames := collectLive(t, conn)
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("snapshot was not written through the ordered queue")
+	}
+
+	api.jobs = []printago.PrintJob{liveJob("job-a", "Alpha"), liveJob("job-b", "Beta")}
+	refreshed := make(chan struct{})
+	go func() {
+		fx.hub.Refresh(context.Background())
+		close(refreshed)
+	}()
+	select {
+	case <-refreshed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh blocked behind the snapshot write")
+	}
+	release()
+
+	first := awaitLive(t, frames)
+	assertSnapshotContains(t, first, `id="job-job-a"`)
+	if strings.Contains(first.HTML, `id="job-job-b"`) {
+		t.Fatalf("snapshot already contains the later job:\n%s", first.HTML)
+	}
+	got := awaitFrames(t, frames)
+	if _, ok := liveFrame(got, "upsert", "job-b"); !ok {
+		t.Fatalf("frames = %#v, want upsert job-b after the snapshot", got)
+	}
+}
+
+func TestLiveHubStalledWriteDoesNotBlockNextDiff(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-keep", "Kept")}}
+	srv := newViewServer(t, api, nil)
+	hub := NewHub(srv)
+	hub.SetWriteTimeout(5 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Start(ctx)
+
+	ts := httptest.NewUnstartedServer(srv.routes())
+	stall := &stallListener{Listener: ts.Listener}
+	ts.Listener = stall
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
+	reader, _, err := websocket.Dial(dialCtx, ts.URL+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(websocket.StatusNormalClosure, "")
+	frames := collectLive(t, reader)
+	awaitLive(t, frames)
+
+	stalledCtx, stalledCancel := context.WithCancel(context.Background())
+	defer stalledCancel()
+	stalled, _, err := websocket.Dial(stalledCtx, ts.URL+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close(websocket.StatusGoingAway, "")
+	snapTimer := time.AfterFunc(2*time.Second, func() {
+		_ = stalled.Close(websocket.StatusGoingAway, "")
+	})
+	if _, _, err := stalled.Read(context.Background()); err != nil {
+		t.Fatalf("stalled snapshot: %v", err)
+	}
+	snapTimer.Stop()
+
+	entered := make(chan struct{})
+	var once sync.Once
+	stall.onLastStall(func() {
+		once.Do(func() {
+			if !hub.mu.TryLock() {
+				t.Errorf("Hub.mu held during a socket write")
+			} else {
+				hub.mu.Unlock()
+			}
+			close(entered)
+		})
+	})
+	stall.stallLast(t)
+
+	api.jobs = []printago.PrintJob{liveJob("job-keep", "Kept"), liveJob("job-later", "Later")}
+	firstDone := make(chan struct{})
+	go func() {
+		hub.Refresh(context.Background())
+		close(firstDone)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled write did not start")
+	}
+	if _, ok := liveFrame(awaitFrames(t, frames), "upsert", "job-later"); !ok {
+		t.Fatal("reader missed job-later while the other peer was stalled")
+	}
+
+	api.jobs = []printago.PrintJob{
+		liveJob("job-keep", "Kept"),
+		liveJob("job-later", "Later"),
+		liveJob("job-third", "Third"),
+	}
+	secondDone := make(chan struct{})
+	go func() {
+		hub.Refresh(context.Background())
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("next refresh blocked behind a stalled socket write")
+	}
+	if _, ok := liveFrame(awaitFrames(t, frames), "upsert", "job-third"); !ok {
+		t.Fatal("reader missed job-third while the other peer was still stalled")
+	}
+}
+
 // stallListener blocks a later write on one accepted socket.
 // A peer that stops reading fills the kernel buffer; this stands in for that
 // block so the test does not depend on the host's socket buffer size.
@@ -392,15 +594,25 @@ func (l *stallListener) stallLast(t *testing.T) {
 	l.conns[1].stall.Store(true)
 }
 
+func (l *stallListener) onLastStall(fn func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.conns[len(l.conns)-1].onStall = fn
+}
+
 type stallConn struct {
 	net.Conn
-	stall  atomic.Bool
-	closed chan struct{}
-	once   sync.Once
+	stall   atomic.Bool
+	closed  chan struct{}
+	once    sync.Once
+	onStall func()
 }
 
 func (c *stallConn) Write(p []byte) (int, error) {
 	if c.stall.Load() {
+		if c.onStall != nil {
+			c.onStall()
+		}
 		<-c.closed
 		return 0, net.ErrClosed
 	}
@@ -724,4 +936,31 @@ func liveFrame(frames []LiveMessage, kind, id string) (LiveMessage, bool) {
 
 func liveJob(id, name string) printago.PrintJob {
 	return printago.PrintJob{ID: id, PartName: name, Priority: 100}
+}
+
+// pauseNextLiveWrite blocks the next writeMsgs before it takes the connection lock.
+func pauseNextLiveWrite(t *testing.T, hub *Hub) (<-chan struct{}, func()) {
+	t.Helper()
+	entered := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var paused atomic.Bool
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	liveBeforeWrite = func() {
+		if !paused.CompareAndSwap(false, true) {
+			return
+		}
+		if !hub.mu.TryLock() {
+			t.Errorf("Hub.mu held during a socket write")
+		} else {
+			hub.mu.Unlock()
+		}
+		close(entered)
+		<-releaseCh
+	}
+	t.Cleanup(func() {
+		liveBeforeWrite = nil
+		release()
+	})
+	return entered, release
 }

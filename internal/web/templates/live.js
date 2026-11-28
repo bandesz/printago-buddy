@@ -69,8 +69,12 @@ function liveApplySnapshot(html) {
 function liveApplyUpsert(msg) {
     var existing = document.getElementById("job-" + msg.id);
     if (existing) existing.remove();
+    var anchor = null;
     if (msg.before) {
-        document.getElementById("job-" + msg.before).insertAdjacentHTML("beforebegin", msg.html);
+        anchor = document.getElementById("job-" + msg.before);
+    }
+    if (anchor) {
+        anchor.insertAdjacentHTML("beforebegin", msg.html);
         return;
     }
     var live = document.getElementById("queue-live");

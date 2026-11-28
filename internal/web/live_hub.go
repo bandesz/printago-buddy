@@ -34,7 +34,13 @@ type Hub struct {
 
 type liveConn struct {
 	conn *websocket.Conn
-	mu   sync.Mutex
+	// mu guards Conn.Write and Conn.Ping. It is never held while Hub.mu is held.
+	mu sync.Mutex
+
+	// pending, writing, and closed are guarded by Hub.mu.
+	pending []LiveMessage
+	writing bool
+	closed  bool
 }
 
 // NewHub attaches a hub to server. The ping interval is 30 seconds.
@@ -64,13 +70,15 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 	h.writeTimeout = d
 }
 
-// Refresh rebuilds the queue view and broadcasts the diff before returning.
+// Refresh rebuilds the queue view, queues each client's diff, and waits for writers it starts.
+// A socket that is already writing keeps the new diff behind bytes already in flight.
 func (h *Hub) Refresh(ctx context.Context) {
 	h.mu.Lock()
 	clients, msgs := h.swapView(ctx)
 	timeout := h.writeTimeout
+	starters := h.enqueue(clients, msgs)
 	h.mu.Unlock()
-	h.drop(broadcast(ctx, clients, msgs, timeout))
+	h.drop(h.writeClients(ctx, starters, timeout))
 }
 
 // PlanListener is installed on the scheduler. It wakes the hub and does not read REST.
@@ -122,31 +130,24 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	h.mu.Lock()
-	var peers []*liveConn
-	var prior []LiveMessage
+	var starters []*liveConn
 	if !h.succeeded {
-		peers, prior = h.swapView(ctx)
+		peers, prior := h.swapView(ctx)
+		starters = h.enqueue(peers, prior)
 	}
 	timeout := h.writeTimeout
 	h.mu.Unlock()
-	h.drop(broadcast(ctx, peers, prior, timeout))
+	h.drop(h.writeClients(ctx, starters, timeout))
 
 	client := &liveConn{conn: conn}
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
-	msg := snapshotMessage(h.view)
+	starters = h.enqueue([]*liveConn{client}, []LiveMessage{snapshotMessage(h.view)})
 	timeout = h.writeTimeout
 	pingEvery := h.pingEvery
-	client.mu.Lock()
 	h.mu.Unlock()
-
-	writeErr := client.writeLocked(ctx, []LiveMessage{msg}, timeout)
-	client.mu.Unlock()
-	if writeErr != nil {
-		h.mu.Lock()
-		delete(h.clients, client)
-		h.mu.Unlock()
-		_ = conn.Close(websocket.StatusGoingAway, "")
+	if dead := h.writeClients(ctx, starters, timeout); len(dead) > 0 {
+		h.drop(dead)
 		return
 	}
 
@@ -173,8 +174,29 @@ func (h *Hub) clientSlice() []*liveConn {
 	return clients
 }
 
-func broadcast(ctx context.Context, clients []*liveConn, msgs []LiveMessage, timeout time.Duration) []*liveConn {
-	if len(msgs) == 0 || len(clients) == 0 {
+// enqueue appends msgs to each open client. The caller holds h.mu.
+// Clients that were not already writing are returned so the caller can start them.
+func (h *Hub) enqueue(clients []*liveConn, msgs []LiveMessage) []*liveConn {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var starters []*liveConn
+	for _, client := range clients {
+		if client.closed {
+			continue
+		}
+		client.pending = append(client.pending, msgs...)
+		if !client.writing {
+			client.writing = true
+			starters = append(starters, client)
+		}
+	}
+	return starters
+}
+
+// writeClients drains starters. Each starter has writing set. h.mu is not held.
+func (h *Hub) writeClients(ctx context.Context, clients []*liveConn, timeout time.Duration) []*liveConn {
+	if len(clients) == 0 {
 		return nil
 	}
 	var wg sync.WaitGroup
@@ -184,7 +206,7 @@ func broadcast(ctx context.Context, clients []*liveConn, msgs []LiveMessage, tim
 		wg.Add(1)
 		go func(client *liveConn) {
 			defer wg.Done()
-			if err := client.writeMsgs(ctx, msgs, timeout); err != nil {
+			if err := h.drain(ctx, client, timeout); err != nil {
 				mu.Lock()
 				dead = append(dead, client)
 				mu.Unlock()
@@ -195,12 +217,44 @@ func broadcast(ctx context.Context, clients []*liveConn, msgs []LiveMessage, tim
 	return dead
 }
 
+// drain writes the client's queued frames in order. It releases h.mu before any socket write.
+func (h *Hub) drain(ctx context.Context, client *liveConn, timeout time.Duration) error {
+	for {
+		h.mu.Lock()
+		if client.closed {
+			client.writing = false
+			client.pending = nil
+			h.mu.Unlock()
+			return nil
+		}
+		batch := client.pending
+		client.pending = nil
+		if len(batch) == 0 {
+			client.writing = false
+			h.mu.Unlock()
+			return nil
+		}
+		h.mu.Unlock()
+
+		if err := client.writeMsgs(ctx, batch, timeout); err != nil {
+			h.mu.Lock()
+			client.closed = true
+			client.pending = nil
+			client.writing = false
+			h.mu.Unlock()
+			return err
+		}
+	}
+}
+
 func (h *Hub) drop(clients []*liveConn) {
 	if len(clients) == 0 {
 		return
 	}
 	h.mu.Lock()
 	for _, client := range clients {
+		client.closed = true
+		client.pending = nil
 		delete(h.clients, client)
 	}
 	h.mu.Unlock()
@@ -210,6 +264,8 @@ func (h *Hub) drop(clients []*liveConn) {
 func (h *Hub) readLoop(ctx context.Context, client *liveConn) {
 	defer func() {
 		h.mu.Lock()
+		client.closed = true
+		client.pending = nil
 		delete(h.clients, client)
 		h.mu.Unlock()
 		_ = client.conn.Close(websocket.StatusNormalClosure, "")
@@ -244,7 +300,14 @@ func (h *Hub) ping(ctx context.Context, client *liveConn, every time.Duration) {
 	}
 }
 
+// liveBeforeWrite, when set by tests, runs before the connection lock so a
+// refresh can commit while an older socket write has not started.
+var liveBeforeWrite func()
+
 func (c *liveConn) writeMsgs(ctx context.Context, msgs []LiveMessage, timeout time.Duration) error {
+	if liveBeforeWrite != nil {
+		liveBeforeWrite()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.writeLocked(ctx, msgs, timeout)

@@ -143,6 +143,21 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "moved")
 	})
 
+	t.Run("missing before", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `liveApplyUpsert({id: 'aaa', section: 'normal', before: 'missing', html: '<tr id="job-aaa"><td>kept</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+		jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
+
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'low', before: 'missing', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb,job-ccc")
+
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>')`)
+		jsRun(t, vm, `liveApplyUpsert({id: 'ddd', section: 'normal', before: 'missing', html: '<tr id="job-ddd"><td>d</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-aaa,job-ddd")
+		jsEqual(t, vm, "document.getElementById('job-ddd').textContent", "d")
+	})
+
 	t.Run("remove", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
 		jsRun(t, vm, `liveApplyRemove('aaa')`)
