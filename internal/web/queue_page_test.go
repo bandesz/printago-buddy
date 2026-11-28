@@ -1217,6 +1217,33 @@ func (c contextJobsClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJo
 	return c.recordingClient.GetPrintJobs(ctx)
 }
 
+// refreshDeadlineClient reports the context of the first GetPrintJobs after arm.
+type refreshDeadlineClient struct {
+	*recordingClient
+	mu    sync.Mutex
+	armed bool
+	got   chan context.Context
+}
+
+func (c *refreshDeadlineClient) arm() {
+	c.mu.Lock()
+	c.armed = true
+	c.mu.Unlock()
+}
+
+func (c *refreshDeadlineClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	c.mu.Lock()
+	armed := c.armed
+	if armed {
+		c.armed = false
+	}
+	c.mu.Unlock()
+	if armed {
+		c.got <- ctx
+	}
+	return c.recordingClient.GetPrintJobs(ctx)
+}
+
 func newContextJobServer(t *testing.T, api *recordingClient) *Server {
 	t.Helper()
 	srv, err := NewServer(contextJobsClient{recordingClient: api}, nil, 0)
@@ -1307,6 +1334,54 @@ func TestCancelRefreshIgnoresAbortedRequest(t *testing.T) {
 		assertNoLoadError(t, got)
 		assertEmptySnapshot(t, got)
 	})
+}
+
+func TestCancelRefreshUsesDetachedDeadline(t *testing.T) {
+	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy(inlineOldID, time.Hour)}}
+	client := &refreshDeadlineClient{recordingClient: api, got: make(chan context.Context)}
+	srv, err := NewServer(client, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := serveQueue(t, srv, nil)
+	frames := dialQueue(t, ts)
+	awaitLive(t, frames)
+	client.arm()
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	t.Cleanup(reqCancel)
+	form := url.Values{"id": {inlineOldID}}
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/cancel-job", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Buddy-Inline", "1")
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(&cancelOnHeader{ResponseWriter: rec, cancel: reqCancel}, req)
+	assertNoContent(t, rec)
+	if err := reqCtx.Err(); err == nil {
+		t.Fatal("request context still live")
+	}
+
+	var refreshCtx context.Context
+	select {
+	case refreshCtx = <-client.got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel refresh did not read")
+	}
+	deadline, ok := refreshCtx.Deadline()
+	if !ok {
+		t.Fatal("refresh context has no deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining < 9*time.Second || remaining > 10*time.Second {
+		t.Fatalf("refresh deadline remaining = %s, want 10s", remaining)
+	}
+	if err := refreshCtx.Err(); err != nil {
+		t.Fatalf("refresh context = %v, want a live context detached from the aborted request", err)
+	}
+
+	got := awaitSettled(t, frames)
+	assertNoLoadError(t, got)
+	assertEmptySnapshot(t, got)
 }
 
 func TestCancelReturnsBeforeSocketWrite(t *testing.T) {
