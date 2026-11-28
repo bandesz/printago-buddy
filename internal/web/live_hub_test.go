@@ -519,6 +519,110 @@ func TestLiveHubOverlappingRefreshWritesInCommitOrder(t *testing.T) {
 	}
 }
 
+// blockingThenStale blocks the second GetPrintJobs and returns the old job list.
+// Later calls return the job list that includes job-b.
+type blockingThenStale struct {
+	*viewClient
+	mu      sync.Mutex
+	n       int
+	entered chan struct{}
+	release chan struct{}
+	signal  sync.Once
+}
+
+func (c *blockingThenStale) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	c.mu.Lock()
+	c.n++
+	n := c.n
+	c.mu.Unlock()
+	switch n {
+	case 1:
+		return []printago.PrintJob{liveJob("job-a", "Alpha")}, nil
+	case 2:
+		c.signal.Do(func() { close(c.entered) })
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.release:
+		}
+		return []printago.PrintJob{liveJob("job-a", "Alpha")}, nil
+	default:
+		return []printago.PrintJob{liveJob("job-a", "Alpha"), liveJob("job-b", "Beta")}, nil
+	}
+}
+
+func TestLiveHubReadDoesNotHoldLock(t *testing.T) {
+	api := &viewClient{}
+	gate := &blockingThenStale{
+		viewClient: api,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+	})
+	srv := newSwitchServer(t, gate, &stubScheduler{})
+	hub := NewHub(srv)
+	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(runCancel)
+	go hub.Start(runCtx)
+	ts := newLiveHTTP(t, srv)
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	t.Cleanup(dialCancel)
+	conn, _, err := websocket.Dial(dialCtx, ts.URL+"/live?page=queue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+	frames := collectLive(t, conn)
+	awaitLive(t, frames)
+
+	staleDone := make(chan struct{})
+	go func() {
+		hub.Refresh(context.Background())
+		close(staleDone)
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not start reading")
+	}
+	if !hub.mu.TryLock() {
+		t.Fatal("Hub.mu held during GetPrintJobs")
+	}
+	hub.mu.Unlock()
+
+	hub.Refresh(context.Background())
+	got := awaitFrames(t, frames)
+	if _, ok := liveFrame(got, "upsert", "job-b"); !ok {
+		if len(got) != 1 || !strings.Contains(got[0].HTML, `id="job-job-b"`) {
+			t.Fatalf("frames = %#v, want job-b published while the older read is still in flight", got)
+		}
+	}
+
+	close(gate.release)
+	select {
+	case <-staleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("older refresh did not finish")
+	}
+	hub.mu.Lock()
+	html := ""
+	if hub.view != nil {
+		html = hub.view.SnapshotHTML
+	}
+	hub.mu.Unlock()
+	if !strings.Contains(html, `id="job-job-b"`) {
+		t.Fatalf("older read overwrote the newer view:\n%s", html)
+	}
+	expectQuiet(t, frames)
+}
+
 func TestLiveHubSnapshotQueuedBeforeDiff(t *testing.T) {
 	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}
 	fx := newLiveFixture(t, api, nil)

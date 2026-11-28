@@ -30,6 +30,10 @@ type Hub struct {
 	clients      map[*liveConn]struct{}
 	view         *QueueView
 	succeeded    bool
+	// seq is the next read's start order. applied is the newest start order
+	// whose view was committed. Both are guarded by mu.
+	seq     uint64
+	applied uint64
 }
 
 type liveConn struct {
@@ -71,16 +75,37 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 }
 
 // Refresh rebuilds the queue view, queues each client's diff, and waits for writers it starts.
-// A socket that is already writing keeps the new diff behind bytes already in flight.
-// A canceled ctx leaves the current view in place and broadcasts nothing.
+// The Printago read runs without Hub.mu. A read that started earlier does not replace a view
+// committed by a read that started later. A socket that is already writing keeps the new diff
+// behind bytes already in flight. A canceled ctx leaves the current view in place and broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
 	h.mu.Lock()
-	clients, msgs := h.swapView(ctx)
+	h.seq++
+	seq := h.seq
+	previous := h.view
+	h.mu.Unlock()
+
+	next := h.server.BuildQueueView(ctx, previous)
+	if ctx.Err() != nil {
+		return
+	}
+
+	h.mu.Lock()
+	if seq < h.applied {
+		h.mu.Unlock()
+		return
+	}
+	msgs := Diff(h.view, next)
+	if !loadFailed(next) {
+		h.succeeded = true
+	}
+	h.view = next
+	h.applied = seq
 	timeout := h.writeTimeout
-	starters := h.enqueue(clients, msgs)
+	starters := h.enqueue(h.clientSlice(), msgs)
 	h.mu.Unlock()
 	h.drop(h.writeClients(ctx, starters, timeout))
 }
@@ -134,20 +159,17 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	h.mu.Lock()
-	var starters []*liveConn
-	if !h.succeeded {
-		peers, prior := h.swapView(ctx)
-		starters = h.enqueue(peers, prior)
-	}
-	timeout := h.writeTimeout
+	needRead := !h.succeeded
 	h.mu.Unlock()
-	h.drop(h.writeClients(ctx, starters, timeout))
+	if needRead {
+		h.Refresh(ctx)
+	}
 
 	client := &liveConn{conn: conn}
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
-	starters = h.enqueue([]*liveConn{client}, []LiveMessage{snapshotMessage(h.view)})
-	timeout = h.writeTimeout
+	starters := h.enqueue([]*liveConn{client}, []LiveMessage{snapshotMessage(h.view)})
+	timeout := h.writeTimeout
 	pingEvery := h.pingEvery
 	h.mu.Unlock()
 	if dead := h.writeClients(ctx, starters, timeout); len(dead) > 0 {
@@ -157,24 +179,6 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 
 	go h.ping(ctx, client, pingEvery)
 	h.readLoop(ctx, client)
-}
-
-// swapView replaces the queue view. The caller holds h.mu.
-// A ctx that is already canceled, or canceled during the read, leaves h.view unchanged.
-func (h *Hub) swapView(ctx context.Context) ([]*liveConn, []LiveMessage) {
-	if ctx.Err() != nil {
-		return nil, nil
-	}
-	next := h.server.BuildQueueView(ctx, h.view)
-	if ctx.Err() != nil {
-		return nil, nil
-	}
-	msgs := Diff(h.view, next)
-	if !loadFailed(next) {
-		h.succeeded = true
-	}
-	h.view = next
-	return h.clientSlice(), msgs
 }
 
 func (h *Hub) clientSlice() []*liveConn {
