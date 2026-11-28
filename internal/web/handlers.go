@@ -16,21 +16,10 @@ import (
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
-type queueEntry struct {
-	Job          printago.PrintJob
-	JobMaterials []JobMaterial
-	Printers     []PrinterCandidate
-	Assignment   string
-}
-
 type queuePageData struct {
-	Page          string
-	NormalEntries []queueEntry
-	LowEntries    []queueEntry
-	Err           []string
-	SmartQueueOn  bool
-	HalfLife      string
-	QueueLive     template.HTML
+	Page      string
+	HalfLife  string
+	QueueLive template.HTML
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
