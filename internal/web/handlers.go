@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"html/template"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -164,12 +165,42 @@ func (s *Server) handleSmartQueue(w http.ResponseWriter, r *http.Request) {
 	redirectQueue(w, r, "")
 }
 
+func inlinePost(r *http.Request) bool {
+	return r.Header.Get("X-Buddy-Inline") == "1"
+}
+
+func writeInline(w http.ResponseWriter, errorText string) {
+	if errorText == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusUnprocessableEntity)
+	if _, err := io.WriteString(w, errorText); err != nil { //nolint:gosec // G705: text/plain action error, not HTML
+		slog.Error("web: inline response", "error", err)
+	}
+}
+
 func redirectQueue(w http.ResponseWriter, r *http.Request, errorText string) {
+	if inlinePost(r) {
+		writeInline(w, errorText)
+		return
+	}
 	loc := "/queue"
 	if errorText != "" {
 		loc += "?error=" + strings.ReplaceAll(url.QueryEscape(errorText), "+", "%20")
 	}
 	http.Redirect(w, r, loc, http.StatusSeeOther)
+}
+
+func rejectInvalidJobID(w http.ResponseWriter, r *http.Request) {
+	const msg = "invalid job id"
+	if inlinePost(r) {
+		writeInline(w, msg)
+		return
+	}
+	http.Redirect(w, r, "/queue?error="+url.QueryEscape(msg), http.StatusSeeOther)
 }
 
 // assignmentLabel is the assignment cell for one visible pending job.
@@ -216,7 +247,7 @@ func (s *Server) handlePrioritizeJob(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID := r.FormValue("id")
 	if !validJobID.MatchString(jobID) {
-		http.Redirect(w, r, "/queue?error="+url.QueryEscape("invalid job id"), http.StatusSeeOther)
+		rejectInvalidJobID(w, r)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -241,17 +272,29 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID := r.FormValue("id")
 	if !validJobID.MatchString(jobID) {
-		http.Redirect(w, r, "/queue?error="+url.QueryEscape("invalid job id"), http.StatusSeeOther)
+		rejectInvalidJobID(w, r)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if err := s.client.CancelPrintJob(ctx, jobID); err != nil {
 		slog.Error("web: failed to cancel print job", "job", jobID, "error", err) //nolint:gosec // jobID is validated against ^[a-z0-9]{24}$ above
-		http.Redirect(w, r, "/queue?error="+url.QueryEscape("Failed to cancel job: "+err.Error()), http.StatusSeeOther)
+		msg := "Failed to cancel job: " + err.Error()
+		if inlinePost(r) {
+			writeInline(w, msg)
+			return
+		}
+		http.Redirect(w, r, "/queue?error="+url.QueryEscape(msg), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/queue", http.StatusSeeOther)
+	if inlinePost(r) {
+		w.WriteHeader(http.StatusNoContent)
+	} else {
+		http.Redirect(w, r, "/queue", http.StatusSeeOther)
+	}
+	if s.hub != nil {
+		s.hub.Refresh(ctx)
+	}
 }
 
 // groupSlotsByPrinter indexes printer slots by printer ID.
