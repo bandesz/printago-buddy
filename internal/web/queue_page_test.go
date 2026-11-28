@@ -1205,6 +1205,150 @@ func TestCancelInline(t *testing.T) {
 	})
 }
 
+// contextJobsClient fails GetPrintJobs when ctx is already done, as the Printago client does.
+type contextJobsClient struct {
+	*recordingClient
+}
+
+func (c contextJobsClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.recordingClient.GetPrintJobs(ctx)
+}
+
+func newContextJobServer(t *testing.T, api *recordingClient) *Server {
+	t.Helper()
+	srv, err := NewServer(contextJobsClient{recordingClient: api}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// cancelOnHeader cancels the request after CancelPrintJob has returned and the
+// handler is writing the status, before Hub.Refresh reads.
+type cancelOnHeader struct {
+	http.ResponseWriter
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelOnHeader) WriteHeader(status int) {
+	c.once.Do(c.cancel)
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func postCancelThenAbort(t *testing.T, srv *Server, form url.Values, inline bool) *httptest.ResponseRecorder {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/cancel-job", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if inline {
+		req.Header.Set("X-Buddy-Inline", "1")
+	}
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(&cancelOnHeader{ResponseWriter: rec, cancel: cancel}, req)
+	return rec
+}
+
+func assertNoLoadError(t *testing.T, frames []LiveMessage) {
+	t.Helper()
+	for _, msg := range frames {
+		if strings.Contains(msg.HTML, "Failed to load") {
+			t.Fatalf("load-error snapshot:\n%s", msg.HTML)
+		}
+	}
+}
+
+func TestCancelRefreshIgnoresAbortedRequest(t *testing.T) {
+	t.Run("inline remove", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{
+			sharedCopy(inlineOldID, 2*time.Hour),
+			sharedCopy(inlineYoungID, time.Hour),
+		}}
+		srv := newContextJobServer(t, api)
+		ts := serveQueue(t, srv, nil)
+		frames := dialQueue(t, ts)
+		awaitLive(t, frames)
+
+		rec := postCancelThenAbort(t, srv, url.Values{"id": {inlineYoungID}}, true)
+		assertNoContent(t, rec)
+		got := awaitSettled(t, frames)
+		assertNoLoadError(t, got)
+		assertRemoved(t, got, inlineYoungID)
+	})
+
+	t.Run("inline last row", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{sharedCopy(inlineOldID, time.Hour)}}
+		srv := newContextJobServer(t, api)
+		ts := serveQueue(t, srv, nil)
+		frames := dialQueue(t, ts)
+		awaitLive(t, frames)
+
+		rec := postCancelThenAbort(t, srv, url.Values{"id": {inlineOldID}}, true)
+		assertNoContent(t, rec)
+		got := awaitSettled(t, frames)
+		assertNoLoadError(t, got)
+		assertEmptySnapshot(t, got)
+	})
+
+	t.Run("redirect", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{sharedCopy(inlineOldID, time.Hour)}}
+		srv := newContextJobServer(t, api)
+		ts := serveQueue(t, srv, nil)
+		frames := dialQueue(t, ts)
+		awaitLive(t, frames)
+
+		rec := postCancelThenAbort(t, srv, url.Values{"id": {inlineOldID}}, false)
+		assertSeeOther(t, rec, "/queue")
+		got := awaitSettled(t, frames)
+		assertNoLoadError(t, got)
+		assertEmptySnapshot(t, got)
+	})
+}
+
+func TestCancelReturnsBeforeSocketWrite(t *testing.T) {
+	t.Run("inline", func(t *testing.T) {
+		assertCancelReturnsBeforeWrite(t, true)
+	})
+	t.Run("redirect", func(t *testing.T) {
+		assertCancelReturnsBeforeWrite(t, false)
+	})
+}
+
+func assertCancelReturnsBeforeWrite(t *testing.T, inline bool) {
+	t.Helper()
+	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy(inlineOldID, time.Hour)}}
+	srv, _ := newQueuePage(t, api)
+	ts := serveQueue(t, srv, nil)
+	frames := dialQueue(t, ts)
+	awaitLive(t, frames)
+
+	_, release := pauseNextLiveWrite(t, srv.hub)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		if inline {
+			done <- postInline(t, srv, "/cancel-job", url.Values{"id": {inlineOldID}})
+			return
+		}
+		done <- postForm(t, srv, "/cancel-job", url.Values{"id": {inlineOldID}})
+	}()
+	select {
+	case rec := <-done:
+		if inline {
+			assertNoContent(t, rec)
+		} else {
+			assertSeeOther(t, rec, "/queue")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("cancel handler waited for the socket write")
+	}
+	release()
+	assertEmptySnapshot(t, awaitSettled(t, frames))
+}
+
 func TestCancelInlineRejected(t *testing.T) {
 	t.Run("printago error", func(t *testing.T) {
 		api := &recordingClient{

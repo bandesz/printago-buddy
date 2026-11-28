@@ -293,7 +293,8 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/queue", http.StatusSeeOther)
 	}
 	if s.hub != nil {
-		s.hub.Refresh(ctx)
+		refreshCtx := context.Background()
+		go s.hub.Refresh(refreshCtx) //nolint:gosec // G118: the request is already done; using it stores a false load error and drops open sockets
 	}
 }
 

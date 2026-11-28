@@ -207,6 +207,112 @@ func TestLiveHubLoadErrorKeepsRows(t *testing.T) {
 	}
 }
 
+func TestRefreshCancelledContextKeepsView(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-keep", "Kept")}}
+	fx := newLiveFixture(t, api, nil)
+	_, frames := fx.dial(t)
+	opening := awaitLive(t, frames)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	api.jobs = nil
+	api.jobsErr = errors.New("disk full")
+	fx.hub.Refresh(ctx)
+
+	assertViewUnchanged(t, fx.hub, opening)
+	expectQuiet(t, frames)
+}
+
+// gateJobs blocks the second GetPrintJobs until ctx is canceled, then returns ctx.Err().
+type gateJobs struct {
+	*viewClient
+	mu      sync.Mutex
+	n       int
+	entered chan struct{}
+	release chan struct{}
+	signal  sync.Once
+}
+
+func (c *gateJobs) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	c.mu.Lock()
+	c.n++
+	n := c.n
+	c.mu.Unlock()
+	if n >= 2 {
+		c.signal.Do(func() { close(c.entered) })
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.release:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return c.viewClient.GetPrintJobs(ctx)
+}
+
+func TestRefreshCancelDuringReadKeepsView(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-keep", "Kept")}}
+	gate := &gateJobs{
+		viewClient: api,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+	})
+	srv := newSwitchServer(t, gate, &stubScheduler{})
+	hub := NewHub(srv)
+	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(runCancel)
+	go hub.Start(runCtx)
+	ts := newLiveHTTP(t, srv)
+	frames := dialQueue(t, ts)
+	opening := awaitLive(t, frames)
+
+	refreshCtx, refreshCancel := context.WithCancel(context.Background())
+	defer refreshCancel()
+	done := make(chan struct{})
+	go func() {
+		hub.Refresh(refreshCtx)
+		close(done)
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not start reading")
+	}
+	refreshCancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not return after cancel")
+	}
+
+	assertViewUnchanged(t, hub, opening)
+	expectQuiet(t, frames)
+}
+
+func assertViewUnchanged(t *testing.T, hub *Hub, opening LiveMessage) {
+	t.Helper()
+	hub.mu.Lock()
+	view := hub.view
+	hub.mu.Unlock()
+	if view == nil || view.SnapshotHTML != opening.HTML || strings.Contains(view.Banner, "Failed to load") {
+		banner, html := "", ""
+		if view != nil {
+			banner = view.Banner
+			html = view.SnapshotHTML
+		}
+		t.Fatalf("view banner %q html %s", banner, html)
+	}
+}
+
 func TestLiveSocketSurvivesWriteTimeout(t *testing.T) {
 	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-slow", "Slow")}}
 	srv := newViewServer(t, api, nil)

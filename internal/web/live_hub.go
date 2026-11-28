@@ -72,7 +72,11 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 
 // Refresh rebuilds the queue view, queues each client's diff, and waits for writers it starts.
 // A socket that is already writing keeps the new diff behind bytes already in flight.
+// A canceled ctx leaves the current view in place and broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	h.mu.Lock()
 	clients, msgs := h.swapView(ctx)
 	timeout := h.writeTimeout
@@ -156,8 +160,15 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 // swapView replaces the queue view. The caller holds h.mu.
+// A ctx that is already canceled, or canceled during the read, leaves h.view unchanged.
 func (h *Hub) swapView(ctx context.Context) ([]*liveConn, []LiveMessage) {
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	next := h.server.BuildQueueView(ctx, h.view)
+	if ctx.Err() != nil {
+		return nil, nil
+	}
 	msgs := Diff(h.view, next)
 	if !loadFailed(next) {
 		h.succeeded = true
