@@ -226,6 +226,15 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "socketCount()", "1")
 	})
 
+	t.Run("upsert frame", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'upsert', id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
+		jsEqual(t, vm, "socketCount()", "1")
+		jsEqual(t, vm, "String(sockets[0].readyState)", "1")
+	})
+
 	t.Run("schedule delay", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
 		jsEqual(t, vm, "[liveScheduleDelay(1), liveScheduleDelay(2), liveScheduleDelay(3), liveScheduleDelay(4), liveScheduleDelay(5)].join(',')", "1000,2000,4000,15000,15000")
