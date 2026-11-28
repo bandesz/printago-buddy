@@ -1,7 +1,9 @@
 package web
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -217,6 +219,46 @@ func TestDiffQueueBlockMove(t *testing.T) {
 	assertLiveMessages(t, got, want)
 	if applied := applyQueueMessages([]string{"a", "b", "c", "d"}, got); !slices.Equal(applied, []string{"c", "d", "a", "b"}) {
 		t.Fatalf("applied = %v, want [c d a b]", applied)
+	}
+}
+
+func TestLiveMessageJSON(t *testing.T) {
+	upsert, err := json.Marshal(LiveMessage{
+		Type:    "upsert",
+		ID:      "job-c",
+		Section: "normal",
+		Before:  "",
+		HTML:    `<tr>c</tr>`,
+	})
+	if err != nil {
+		t.Fatalf("marshal upsert: %v", err)
+	}
+	if !strings.Contains(string(upsert), `"before":""`) {
+		t.Fatalf("upsert JSON = %s, want \"before\":\"\"", upsert)
+	}
+
+	remove, err := json.Marshal(LiveMessage{Type: "remove", ID: "job-b"})
+	if err != nil {
+		t.Fatalf("marshal remove: %v", err)
+	}
+	removeJSON := string(remove)
+	if !strings.Contains(removeJSON, `"type":"remove"`) || !strings.Contains(removeJSON, `"id":"job-b"`) {
+		t.Fatalf("remove JSON = %s, want type and id", remove)
+	}
+	if strings.Contains(removeJSON, "html") {
+		t.Fatalf("remove JSON = %s, want no html", remove)
+	}
+
+	snapshot, err := json.Marshal(LiveMessage{Type: "snapshot", HTML: `<div>snap</div>`})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	snapshotJSON := string(snapshot)
+	if !strings.Contains(snapshotJSON, `"type":"snapshot"`) || !strings.Contains(snapshotJSON, `"html"`) {
+		t.Fatalf("snapshot JSON = %s, want type and html", snapshot)
+	}
+	if strings.Contains(snapshotJSON, `"id"`) || strings.Contains(snapshotJSON, `"before"`) {
+		t.Fatalf("snapshot JSON = %s, want no id or before", snapshot)
 	}
 }
 
