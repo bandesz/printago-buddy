@@ -103,6 +103,30 @@ func TestDiffQueueHTMLChange(t *testing.T) {
 	assertLiveMessages(t, got, want)
 }
 
+func TestDiffQueueLastNormalRowHTML(t *testing.T) {
+	previous := &QueueView{Rows: []QueueRow{
+		{ID: "a", Section: "normal", HTML: `<tr id="job-a">a</tr>`},
+		{ID: "b", Section: "normal", HTML: `<tr id="job-b">old</tr>`},
+		{ID: "c", Section: "low", HTML: `<tr id="job-c">c</tr>`},
+	}}
+	next := &QueueView{Rows: []QueueRow{
+		{ID: "a", Section: "normal", HTML: `<tr id="job-a">a</tr>`},
+		{ID: "b", Section: "normal", HTML: `<tr id="job-b">new</tr>`},
+		{ID: "c", Section: "low", HTML: `<tr id="job-c">c</tr>`},
+	}}
+
+	got := Diff(previous, next)
+
+	want := []LiveMessage{{
+		Type:    "upsert",
+		ID:      "b",
+		Section: "normal",
+		Before:  "",
+		HTML:    `<tr id="job-b">new</tr>`,
+	}}
+	assertLiveMessages(t, got, want)
+}
+
 func TestDiffQueueRemove(t *testing.T) {
 	previous := &QueueView{Rows: []QueueRow{
 		{ID: "a", Section: "normal", HTML: `<tr id="job-a">a</tr>`},
