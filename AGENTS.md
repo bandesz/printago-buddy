@@ -77,8 +77,9 @@ The process exits immediately on startup if either required variable is missing.
 
 ## Code Structure
 
-- `cmd/printago-buddy/main.go` — entry point; loads config, wraps the API client with `CachingClient`, starts the smart queue scheduler, registers cron jobs, passes the scheduler to the web server, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler without turning smart queue off, and stops cron
+- `cmd/printago-buddy/main.go` — entry point; loads config, wraps the API client with `CachingClient`, starts the smart queue scheduler and the MQTT session, registers cron jobs, passes the scheduler to the web server, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
 - `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, and `SMART_QUEUE_STATE_FILE`)
+- `internal/realtime/` — Printago MQTT session; `Session.Run` stays connected to the store topics and refetches the queue view when entity messages arrive
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`
 - `internal/printago/` — Printago REST API client and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
@@ -87,7 +88,7 @@ The process exits immediately on startup if either required variable is missing.
 - `internal/jobs/` — cron job implementations
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI
-  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`), and serves on `WEB_PORT`
+  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`
   - `handlers.go` — request handlers; fetches jobs/printers/slots/materials concurrently and renders the queue page
   - `matcher.go` — `RankPrinters`; ranks printers by filament compatibility for a given job's `PartMaterialAssignment` list
   - `templates/` — embedded HTML templates

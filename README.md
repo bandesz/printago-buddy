@@ -25,7 +25,7 @@ A lightweight web server runs alongside the cron jobs and exposes a read/write q
 - **Printer matching** — for every queued job the UI shows up to three best-matching printers, ranked by how many of the job's filament requirements they satisfy.
 - **Cancel** — removes a job from the queue.
 - **Prioritise** — moves a job to the front of the queue.
-- **Auto-refresh** — the page refreshes itself every 10 seconds and displays a last-refreshed timestamp.
+- **Live updates** — `/queue` opens a WebSocket to `/live?page=queue`. Row updates arrive as fragments and the page updates those rows in place. `#live-status` shows `Connecting…`, then `Live`, or `Reconnecting…` if the socket drops.
 
 ## Requirements
 
