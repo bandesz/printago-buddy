@@ -1,6 +1,7 @@
 package web
 
 import (
+	"html/template"
 	"strings"
 	"testing"
 
@@ -17,20 +18,28 @@ func TestQueueTemplate_rendersEachJobRow(t *testing.T) {
 	}
 	red := filament("Red", "#ff0000")
 	blue := filament("Blue", "#0000ff")
+	rows := []queueJobRowData{
+		{
+			Job:          job("job-a", "Trains", "Trains - Plate 1"),
+			JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
+			Assignment:   "Alpha",
+		},
+		{
+			Job:          job("job-c", "Trains", "Trains - Plate 1"),
+			JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
+			Assignment:   "Waiting for a printer",
+		},
+	}
+	normal := make([]template.HTML, len(rows))
+	for i, row := range rows {
+		normal[i] = renderedHTML(srv.renderTemplate("queue-job-row", row))
+	}
 	data := queuePageData{
 		Page: "queue",
-		NormalEntries: []queueEntry{
-			{
-				Job:          job("job-a", "Trains", "Trains - Plate 1"),
-				JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
-				Assignment:   "Alpha",
-			},
-			{
-				Job:          job("job-c", "Trains", "Trains - Plate 1"),
-				JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
-				Assignment:   "Waiting for a printer",
-			},
-		},
+		QueueLive: renderedHTML(srv.renderTemplate("queue-live", liveSnapshotData{
+			ShowTable:  true,
+			NormalRows: normal,
+		})),
 	}
 	var buf strings.Builder
 	if err := srv.queueTmpl.ExecuteTemplate(&buf, "base", data); err != nil {
