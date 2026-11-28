@@ -18,7 +18,7 @@ Package `internal/realtime`.
 
 `OnConnect` subscribes again. A dial or broker error is logged. `Run` returns when `ctx` is cancelled. It does not call `os.Exit`.
 
-`main` starts `Run` on a goroutine with the process context and cancels that context on SIGINT and SIGTERM, alongside the scheduler.
+`main` starts `Run` on a goroutine with the process context and cancels that context on SIGINT and SIGTERM, alongside the scheduler. The refetch function `main` passes is `Hub.Refresh`. `Invalidate` still runs inside the session, before that function.
 
 ## Messages
 
@@ -50,7 +50,7 @@ A successful load with `plan.Err` non-empty shows that plan error as the server 
 ## When the view rebuilds
 
 - A coalesced entity signal.
-- `PlanCache.Publish`. The listener is invoked after `PlanCache`'s mutex is released, with a clone of the stored plan. The listener does a non-blocking send on a buffer of one. The hub goroutine does the REST read. The listener does not call `Poll`, `Enable`, `Disable`, or `Prioritize`.
+- `PlanCache.Publish`. The listener is invoked after `PlanCache`'s mutex is released, with a clone of the stored plan. The listener does a non-blocking send on a buffer of one. The hub goroutine does the REST read. The listener does not call `Poll`, `Enable`, `Disable`, or `Prioritize`. The cache field on `Scheduler` is unexported, so `Scheduler.SetPlanListener` installs that listener. `main` installs it before `scheduler.Run` starts.
 - A new socket, when the hub has no successful view yet. That connect performs one refetch and then sends the snapshot.
 
 A poll that does not publish does not rebuild the view.

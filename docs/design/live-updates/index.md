@@ -5,8 +5,8 @@ The queue page stops reloading itself. Buddy keeps one MQTT session to Printago,
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.
 
 ## Implementation status
-**Status:** ready
-**Progress:** not started
+**Status:** complete
+**Review fixes:** `a6545b7`, `b71b90b`, `7d43111`, `efbdae0`
 
 ## Read this first
 
