@@ -123,7 +123,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 **Scope:** In-place refresh, the stale clock, and removal of the old cache. Excludes: the HTML element and the socket frame.
 
 ### Task 2.1: Refresh merge
-**Status:** in progress
+**Status:** done — `be9cf39`
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4
@@ -138,7 +138,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 2.2: Refresh loops and stale text
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`, `cmd/printago-buddy/main.go`
 - TDD: yes
 - UI flow: Flow 4
