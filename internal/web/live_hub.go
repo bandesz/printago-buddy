@@ -31,9 +31,11 @@ type Hub struct {
 	view         *QueueView
 	succeeded    bool
 	// seq is the next read's start order. applied is the newest start order
-	// whose view was committed. Both are guarded by mu.
-	seq     uint64
-	applied uint64
+	// whose view was committed. dataStatus is the text of the last
+	// data-status frame queued. All three are guarded by mu.
+	seq        uint64
+	applied    uint64
+	dataStatus string
 }
 
 type liveConn struct {
@@ -104,6 +106,11 @@ func (h *Hub) Refresh(ctx context.Context) {
 	}
 	h.view = next
 	h.applied = seq
+	text := h.server.dataStatusText()
+	if text != h.dataStatus {
+		msgs = append(msgs, LiveMessage{Type: "data-status", Text: text})
+		h.dataStatus = text
+	}
 	timeout := h.writeTimeout
 	starters := h.enqueue(h.clientSlice(), msgs)
 	h.mu.Unlock()
@@ -168,7 +175,12 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	client := &liveConn{conn: conn}
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
-	starters := h.enqueue([]*liveConn{client}, []LiveMessage{snapshotMessage(h.view)})
+	text := h.server.dataStatusText()
+	h.dataStatus = text
+	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
+		snapshotMessage(h.view),
+		{Type: "data-status", Text: text},
+	})
 	timeout := h.writeTimeout
 	pingEvery := h.pingEvery
 	h.mu.Unlock()

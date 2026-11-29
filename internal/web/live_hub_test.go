@@ -70,6 +70,132 @@ func TestLivePageQuery(t *testing.T) {
 	})
 }
 
+func TestLiveHubDataStatus(t *testing.T) {
+	t.Run("opening empty", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{}, nil)
+		frames := dialLiveRaw(t, fx)
+
+		got := awaitRawFrames(t, frames)
+		assertOpeningStatus(t, got, `{"type":"data-status","text":""}`)
+	})
+
+	t.Run("opening stale", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{}, nil)
+		fx.hub.server.SetDataStatus(func() string { return "Data is stale" })
+		frames := dialLiveRaw(t, fx)
+
+		got := awaitRawFrames(t, frames)
+		assertOpeningStatus(t, got, `{"type":"data-status","text":"Data is stale"}`)
+	})
+
+	t.Run("text change", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}, nil)
+		text := ""
+		fx.hub.server.SetDataStatus(func() string { return text })
+		frames := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		text = "Data is stale"
+		fx.hub.Refresh(context.Background())
+		got := awaitRawFrames(t, frames)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
+			t.Fatalf("frames = %q, want one stale data-status", got)
+		}
+
+		fx.hub.Refresh(context.Background())
+		expectRawQuiet(t, frames)
+
+		text = ""
+		fx.hub.Refresh(context.Background())
+		got = awaitRawFrames(t, frames)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":""}` {
+			t.Fatalf("frames = %q, want one empty data-status", got)
+		}
+	})
+
+	t.Run("row and text", func(t *testing.T) {
+		api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}
+		fx := newLiveFixture(t, api, nil)
+		text := ""
+		fx.hub.server.SetDataStatus(func() string { return text })
+		frames := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		text = "Data is stale"
+		api.jobs = append(api.jobs, liveJob("job-b", "Beta"))
+		fx.hub.Refresh(context.Background())
+
+		got := awaitRawFrames(t, frames)
+		var status int
+		var upsert int
+		for _, raw := range got {
+			var msg LiveMessage
+			if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+				t.Fatalf("frame %s: %v", raw, err)
+			}
+			switch msg.Type {
+			case "data-status":
+				status++
+				if raw != `{"type":"data-status","text":"Data is stale"}` {
+					t.Fatalf("data-status = %s", raw)
+				}
+			case "upsert":
+				if msg.ID != "job-b" {
+					t.Fatalf("upsert id = %s, want job-b", msg.ID)
+				}
+				upsert++
+			default:
+				t.Fatalf("frame type %q in %q, want row frames and one data-status", msg.Type, got)
+			}
+		}
+		if status != 1 || upsert != 1 {
+			t.Fatalf("frames = %q, want one job-b upsert and one data-status", got)
+		}
+	})
+
+	t.Run("unknown page", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=printers", nil)
+		if err == nil {
+			conn.Close(websocket.StatusNormalClosure, "")
+			t.Fatal("page=printers upgraded")
+		}
+		if resp == nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.TrimSpace(string(body)) != "unknown page" {
+			t.Fatalf("body = %q, want unknown page", body)
+		}
+	})
+}
+
+func assertOpeningStatus(t *testing.T, frames []string, status string) {
+	t.Helper()
+	if len(frames) != 2 {
+		t.Fatalf("frames = %q, want snapshot then %s", frames, status)
+	}
+	var msg LiveMessage
+	if err := json.Unmarshal([]byte(frames[0]), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Type != "snapshot" {
+		t.Fatalf("first frame = %s, want snapshot", frames[0])
+	}
+	if frames[1] != status {
+		t.Fatalf("second frame = %s, want %s", frames[1], status)
+	}
+}
+
 func TestLiveHubEmptySnapshot(t *testing.T) {
 	api := &viewClient{}
 	fx := newLiveFixture(t, api, nil)
@@ -432,6 +558,9 @@ func TestLiveHubStalledWriteDoesNotBlockRefresh(t *testing.T) {
 	if _, _, err := stalled.Read(context.Background()); err != nil {
 		t.Fatalf("stalled snapshot: %v", err)
 	}
+	if _, _, err := stalled.Read(context.Background()); err != nil {
+		t.Fatalf("stalled data-status: %v", err)
+	}
 	snapTimer.Stop()
 	stall.stallLast(t)
 
@@ -721,6 +850,9 @@ func TestLiveHubStalledWriteDoesNotBlockNextDiff(t *testing.T) {
 	})
 	if _, _, err := stalled.Read(context.Background()); err != nil {
 		t.Fatalf("stalled snapshot: %v", err)
+	}
+	if _, _, err := stalled.Read(context.Background()); err != nil {
+		t.Fatalf("stalled data-status: %v", err)
 	}
 	snapTimer.Stop()
 
@@ -1156,12 +1288,96 @@ func collectLive(t *testing.T, conn *websocket.Conn) <-chan LiveMessage {
 	return out
 }
 
+func dialLiveRaw(t *testing.T, fx *liveFixture) <-chan string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=queue", nil)
+	if err != nil {
+		body := ""
+		if resp != nil && resp.Body != nil {
+			b, _ := io.ReadAll(resp.Body)
+			body = string(b)
+			resp.Body.Close()
+		}
+		t.Fatalf("dial: %v body %s", err, body)
+	}
+	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+	out := make(chan string, 8)
+	go func() {
+		defer close(out)
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case out <- string(data):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func awaitRawFrames(t *testing.T, frames <-chan string) []string {
+	t.Helper()
+	var msgs []string
+	select {
+	case msg, ok := <-frames:
+		if !ok {
+			t.Fatal("socket closed")
+		}
+		msgs = append(msgs, msg)
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+	for {
+		select {
+		case msg, ok := <-frames:
+			if !ok {
+				t.Fatal("socket closed")
+			}
+			msgs = append(msgs, msg)
+		case <-time.After(50 * time.Millisecond):
+			return msgs
+		}
+	}
+}
+
+func expectRawQuiet(t *testing.T, frames <-chan string) {
+	t.Helper()
+	select {
+	case msg, ok := <-frames:
+		if !ok {
+			t.Fatal("socket closed")
+		}
+		t.Fatalf("unexpected frame: %s", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func awaitLive(t *testing.T, frames <-chan LiveMessage) LiveMessage {
 	t.Helper()
 	select {
 	case msg, ok := <-frames:
 		if !ok {
 			t.Fatal("socket closed")
+		}
+		// Opening sockets queue data-status immediately after the snapshot.
+		// A later snapshot is not followed by that frame when the text is unchanged.
+		if msg.Type == "snapshot" {
+			select {
+			case next, ok := <-frames:
+				if !ok {
+					t.Fatal("socket closed")
+				}
+				if next.Type != "data-status" {
+					t.Fatalf("frame after snapshot = %+v, want data-status", next)
+				}
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 		return msg
 	case <-time.After(3 * time.Second):
