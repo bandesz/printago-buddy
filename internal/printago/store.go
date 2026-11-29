@@ -17,6 +17,7 @@ const (
 	materialsEntity        = "materials"
 	materialVariantsEntity = "material_variants"
 	partAssignmentsEntity  = "part_material_assignments"
+	applyIdleWait          = 200 * time.Millisecond
 )
 
 // Store holds rows applied from entity messages.
@@ -32,9 +33,18 @@ type Store struct {
 	partBuildAt time.Time
 	paused      bool
 	generation  uint64
+	queue       []queuedMessage
+	idleWait    time.Duration
+	onChange    func()
+	wake        chan struct{}
 	inner       ClientInterface
 	now         func() time.Time
 	mu          sync.Mutex
+}
+
+type queuedMessage struct {
+	topic   string
+	payload []byte
 }
 
 type fieldChange struct {
@@ -49,8 +59,9 @@ type entityMessage struct {
 }
 
 // NewStore returns an empty store that reads snapshots from inner.
+// The apply loop stays paused until Connected stores a snapshot.
 func NewStore(inner ClientInterface) *Store {
-	return &Store{
+	s := &Store{
 		jobs:        map[string]PrintJob{},
 		printers:    map[string]Printer{},
 		slots:       map[string]PrinterSlot{},
@@ -59,9 +70,14 @@ func NewStore(inner ClientInterface) *Store {
 		assignments: map[string]PartMaterialAssignment{},
 		mqttAt:      map[string]time.Time{},
 		restAt:      map[string]time.Time{},
+		paused:      true,
+		idleWait:    applyIdleWait,
+		wake:        make(chan struct{}, 1),
 		inner:       inner,
 		now:         time.Now,
 	}
+	go s.runApply()
+	return s
 }
 
 // Connected pauses apply, reads each collection outside the lock, and stores
@@ -71,6 +87,7 @@ func (s *Store) Connected(ctx context.Context) {
 	s.paused = true
 	s.generation++
 	gen := s.generation
+	s.signal()
 	s.mu.Unlock()
 
 	printers, printersErr := s.inner.GetPrinters(ctx)
@@ -119,6 +136,7 @@ func (s *Store) Connected(ctx context.Context) {
 		s.restAt[partAssignmentsEntity] = now
 	}
 	s.paused = false
+	s.signal()
 }
 
 // ConnectionLost pauses apply and discards an in-flight snapshot.
@@ -127,6 +145,103 @@ func (s *Store) ConnectionLost() {
 	defer s.mu.Unlock()
 	s.paused = true
 	s.generation++
+	s.signal()
+}
+
+// Enqueue appends one entity message. It does not apply it.
+func (s *Store) Enqueue(topic string, payload []byte) {
+	s.mu.Lock()
+	s.queue = append(s.queue, queuedMessage{topic: topic, payload: payload})
+	s.mu.Unlock()
+	s.signal()
+}
+
+// SetIdleWait sets how long the apply loop stays idle before OnChange.
+func (s *Store) SetIdleWait(d time.Duration) {
+	s.mu.Lock()
+	s.idleWait = d
+	s.mu.Unlock()
+}
+
+// SetOnChange sets the function called once an apply burst has been idle.
+func (s *Store) SetOnChange(fn func()) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) runApply() {
+	for {
+		s.applyQueued(s.waitBatch())
+		if s.coalesce() {
+			s.fireOnChange()
+		}
+	}
+}
+
+func (s *Store) waitBatch() []queuedMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.paused || len(s.queue) == 0 {
+		s.mu.Unlock()
+		<-s.wake
+		s.mu.Lock()
+	}
+	batch := s.queue
+	s.queue = nil
+	return batch
+}
+
+func (s *Store) applyQueued(batch []queuedMessage) {
+	for _, item := range batch {
+		_ = s.Apply(item.topic, item.payload)
+	}
+}
+
+// coalesce reports whether this burst stayed unpaused and quiet for idleWait.
+// More queued messages make it return false so the caller applies them first.
+func (s *Store) coalesce() bool {
+	s.mu.Lock()
+	deadline := time.Now().Add(s.idleWait)
+	s.mu.Unlock()
+	for {
+		s.mu.Lock()
+		paused := s.paused
+		pending := len(s.queue) > 0
+		remaining := time.Until(deadline)
+		s.mu.Unlock()
+		if paused || pending {
+			return false
+		}
+		if remaining <= 0 {
+			return true
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-timer.C:
+		case <-s.wake:
+		}
+		timer.Stop()
+	}
+}
+
+func (s *Store) fireOnChange() {
+	s.mu.Lock()
+	fn := s.onChange
+	paused := s.paused
+	pending := len(s.queue) > 0
+	s.mu.Unlock()
+	if paused || pending || fn == nil {
+		return
+	}
+	fn()
+}
+
+func (s *Store) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 // RESTAt returns the last time that collection was stored from REST.

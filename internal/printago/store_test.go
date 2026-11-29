@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1179,6 +1180,185 @@ func TestStoreSnapshotApplyWritesWhilePaused(t *testing.T) {
 	}
 	if !store.ApplyPaused() {
 		t.Fatal("apply cleared the pause")
+	}
+}
+
+func TestStoreConnectedAppliesBufferAfterSnapshot(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	buildURI := "https://cdn.example/snapshot-build.png"
+	partURI := "https://cdn.example/snapshot-part.png"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releasedAt := make(chan time.Time, 1)
+	var once sync.Once
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{snapshotPrintJob("from-rest", "rest-label", "build-rest", buildURI, partURI)},
+		blockGetPrinters: func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+				releasedAt <- time.Now()
+			})
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetIdleWait(idle)
+	calls, changed := watchOnChange(store)
+
+	store.Enqueue(printJobTopic, []byte(printJobUpdate(`{"partName":"before","status":"queued"}`)))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.Connected(context.Background())
+	}()
+	waitSnapshot(t, entered)
+	store.Enqueue(printJobTopic, []byte(`{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {},
+		"changes": {"job1": {"label": {"old": "rest-label", "new": "from-during"}}}
+	}`))
+	if _, ok := store.PrintJobs()["job1"]; ok {
+		t.Fatal("queued print job was visible during the snapshot read")
+	}
+	assertNoOnChange(t, changed, 3*idle)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d while apply was paused, want 0", got)
+	}
+
+	close(release)
+	started := <-releasedAt
+	waitFor(t, changed, "OnChange")
+	waitFor(t, done, "Connected to finish")
+	if got := time.Since(started); got < idle-15*time.Millisecond {
+		t.Fatalf("OnChange after %s, want the idle wait of %s", got, idle)
+	}
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d, want 1 for the burst", got)
+	}
+	assertNoOnChange(t, changed, 2*idle)
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d after the burst, want 1", got)
+	}
+
+	job := storedPrintJob(t, store, "job1")
+	if job.PartName != "before" || job.Status != "queued" || job.Label != "from-during" {
+		t.Fatalf("job = partName %q status %q label %q, want before, queued, from-during", job.PartName, job.Status, job.Label)
+	}
+	assertSnapshotFieldsKept(t, job, "build-rest", buildURI, partURI)
+}
+
+func TestStoreConnectionLost(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	firstBuild := "https://cdn.example/first-build.png"
+	firstPart := "https://cdn.example/first-part.png"
+	secondBuild := "https://cdn.example/second-build.png"
+	secondPart := "https://cdn.example/second-part.png"
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{snapshotPrintJob("from-rest", "rest-label", "build-1", firstBuild, firstPart)},
+	}
+	store := printago.NewStore(client)
+	store.SetIdleWait(idle)
+	store.Connected(context.Background())
+	if store.ApplyPaused() {
+		t.Fatal("Connected left apply paused")
+	}
+
+	store.ConnectionLost()
+	if !store.ApplyPaused() {
+		t.Fatal("connection loss left apply running")
+	}
+	calls, changed := watchOnChange(store)
+	store.Enqueue(printJobTopic, []byte(printJobUpdate(`{"partName":"after-loss"}`)))
+	job := storedPrintJob(t, store, "job1")
+	if job.PartName != "from-rest" {
+		t.Fatalf("partName = %q, want the snapshot until the next Connected finishes", job.PartName)
+	}
+	assertNoOnChange(t, changed, 3*idle)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d while apply was paused, want 0", got)
+	}
+	if got := storedPrintJob(t, store, "job1").PartName; got != "from-rest" {
+		t.Fatalf("partName = %q after waiting, want the snapshot while apply is paused", got)
+	}
+
+	client.jobs = []printago.PrintJob{snapshotPrintJob("from-second", "second-label", "build-2", secondBuild, secondPart)}
+	started := time.Now()
+	store.Connected(context.Background())
+	waitFor(t, changed, "OnChange")
+	if got := time.Since(started); got < idle-15*time.Millisecond {
+		t.Fatalf("OnChange after %s, want the idle wait of %s", got, idle)
+	}
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d, want 1", got)
+	}
+	if store.ApplyPaused() {
+		t.Fatal("Connected left apply paused")
+	}
+	job = storedPrintJob(t, store, "job1")
+	if job.PartName != "after-loss" {
+		t.Fatalf("partName = %q, want the buffered field", job.PartName)
+	}
+	if job.Label != "" {
+		t.Errorf("label = %q, want the buffered message to replace the snapshot label", job.Label)
+	}
+	assertSnapshotFieldsKept(t, job, "build-2", secondBuild, secondPart)
+}
+
+func snapshotPrintJob(partName, label, buildID, buildURI, partURI string) printago.PrintJob {
+	return printago.PrintJob{
+		ID:                "job1",
+		PartName:          partName,
+		Label:             label,
+		PartBuild:         &printago.PartBuild{ID: buildID},
+		BuildThumbnailURI: &buildURI,
+		ThumbnailURI:      &partURI,
+	}
+}
+
+func printJobUpdate(object string) string {
+	return fmt.Sprintf(`{"action":"UPDATE","entityType":"print_jobs","entities":{"job1":%s},"changes":{}}`, object)
+}
+
+func watchOnChange(store *printago.Store) (func() int, <-chan struct{}) {
+	var calls atomic.Int32
+	changed := make(chan struct{}, 4)
+	store.SetOnChange(func() {
+		calls.Add(1)
+		changed <- struct{}{}
+	})
+	return func() int { return int(calls.Load()) }, changed
+}
+
+func assertNoOnChange(t *testing.T, changed <-chan struct{}, d time.Duration) {
+	t.Helper()
+	select {
+	case <-changed:
+		t.Fatal("unexpected OnChange")
+	case <-time.After(d):
+	}
+}
+
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func assertSnapshotFieldsKept(t *testing.T, job printago.PrintJob, buildID, buildURI, partURI string) {
+	t.Helper()
+	if job.PartBuild == nil || job.PartBuild.ID != buildID {
+		t.Errorf("partBuild = %+v, want %s", job.PartBuild, buildID)
+	}
+	if got := uriString(t, job.BuildThumbnailURI); got != buildURI {
+		t.Errorf("buildThumbnailUri = %q, want %q", got, buildURI)
+	}
+	if got := uriString(t, job.ThumbnailURI); got != partURI {
+		t.Errorf("thumbnailUri = %q, want %q", got, partURI)
 	}
 }
 
