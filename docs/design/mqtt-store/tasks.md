@@ -5,7 +5,7 @@ Batches run in order. Tasks inside a batch run in order. `user-flows.md` wins if
 Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `testing-strategy.md` describes.
 
 ## Batch 1: Store and apply
-**Status:** in progress
+**Status:** done
 **Scope:** The store, MQTT apply, the snapshot, and a queue row update from an applied job. Excludes: the background refresh loops, `#data-status`, and deleting `CachingClient`.
 
 ### Task 1.1: Apply print-job messages
@@ -104,7 +104,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.7: Wire the store into the process and the queue row
-**Status:** in progress
+**Status:** done — `5a67539`
 - Files: Modify `cmd/printago-buddy/main.go`, `internal/web/live_hub_test.go`
 - TDD: no
 - UI flow: Flow 2
@@ -119,11 +119,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ## Batch 2: Background refresh
-**Status:** pending
+**Status:** in progress
 **Scope:** In-place refresh, the stale clock, and removal of the old cache. Excludes: the HTML element and the socket frame.
 
 ### Task 2.1: Refresh merge
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4
