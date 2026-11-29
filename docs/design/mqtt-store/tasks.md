@@ -25,7 +25,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.2: Apply the other collections and drop bad messages
-**Status:** in progress
+**Status:** done — `a41efb6`
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -42,7 +42,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.3: REST snapshot while apply is paused
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
