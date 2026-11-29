@@ -88,7 +88,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.6: Session feeds the store
-**Status:** in progress
+**Status:** done — `61d75ac`
 - Files: Modify `internal/realtime/session.go`, `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -104,7 +104,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.7: Wire the store into the process and the queue row
-**Status:** pending
+**Status:** in progress
 - Files: Modify `cmd/printago-buddy/main.go`, `internal/web/live_hub_test.go`
 - TDD: no
 - UI flow: Flow 2
