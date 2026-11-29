@@ -77,18 +77,18 @@ The process exits immediately on startup if either required variable is missing.
 
 ## Code Structure
 
-- `cmd/printago-buddy/main.go` — entry point; loads config, wraps the API client with `CachingClient`, starts the smart queue scheduler and the MQTT session, registers cron jobs, passes the scheduler to the web server, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
+- `cmd/printago-buddy/main.go` — entry point; loads config, builds `printago.NewStore` around the REST client, passes that store to the MQTT session, the smart queue scheduler, the filament tagger, and the web server, and calls `store.Run`. It registers cron jobs, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
 - `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, and `SMART_QUEUE_STATE_FILE`)
-- `internal/realtime/` — Printago MQTT session; `Session.Run` stays connected to the store topics and refetches the queue view when entity messages arrive
+- `internal/realtime/` — Printago MQTT session; `Session.Run` stays connected to the store topics and entity MQTT messages update `printago.Store`. The MQTT dial skips certificate verification until the `realtime.printago.io` certificate is renewed
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`
-- `internal/printago/` — Printago REST API client and type definitions
+- `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
   - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)
-  - `caching_client.go` — `CachingClient` wraps `ClientInterface`; caches materials/variants for 5 minutes and printers/slots/part-assignments for 1 minute; write and action methods (`UpdatePrinterTags`, `GetPrintJobs`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`) are always forwarded uncached
+  - `store.go` — `printago.Store` is the reader for printers, slots, materials, variants, part assignments, and print jobs. Entity MQTT messages update that store. A failed refresh keeps the last copy. Write and action methods (`UpdatePrinterTags`, `PrioritizePrintJob`, `UpdatePrintJobTags`, `GetStoreSettings`, `UpdateStoreSettings`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`) are forwarded to the REST client. `CancelPrintJob` calls the REST client and drops that job from the store when the call succeeds
 - `internal/jobs/` — cron job implementations
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI
-  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`
+  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`. `/queue` shows `Data is stale` in `#data-status` when a clock is past its interval
   - `handlers.go` — request handlers; `BuildQueueView` reads jobs, printers, slots, materials, and variants in order and stops at the first error (part assignments stay concurrent), then renders the queue page
   - `matcher.go` — `RankPrinters`; ranks printers by filament compatibility for a given job's `PartMaterialAssignment` list
   - `templates/` — embedded HTML templates
