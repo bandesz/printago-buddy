@@ -1725,6 +1725,557 @@ func TestStoreGetRunQueueForwards(t *testing.T) {
 	}
 }
 
+func TestStoreRefreshPrintJobsReplacesWhenQuiet(t *testing.T) {
+	partKeep := "part-keep"
+	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
+	appliedAt := now.Add(-time.Minute)
+	current := appliedAt
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{
+				ID:        "job-keep",
+				PartID:    &partKeep,
+				PartName:  "from-rest",
+				Label:     "rest-label",
+				PartBuild: &printago.PartBuild{ID: "build-rest"},
+			},
+			{ID: "job-new", PartName: "new"},
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	insertPrintJob(t, store, "job-old", seededPrintJobJSON("job-old"))
+	insertPrintJob(t, store, "job-keep", `{"id":"job-keep","partName":"from-mqtt","partBuild":{"id":"build-old"}}`)
+	mqttAt := store.MQTTAt("print_jobs")
+	current = now
+
+	store.RefreshPrintJobs(context.Background())
+
+	if _, ok := store.PrintJobs()["job-old"]; ok {
+		t.Fatal("job-old was kept")
+	}
+	got := storedPrintJob(t, store, "job-keep")
+	if got.PartName != "from-rest" || got.Label != "rest-label" || got.PartID == nil || *got.PartID != partKeep {
+		t.Errorf("job-keep = %+v, want the REST job", got)
+	}
+	if got.PartBuild == nil || got.PartBuild.ID != "build-rest" {
+		t.Errorf("job-keep partBuild = %+v, want build-rest", got.PartBuild)
+	}
+	if store.PrintJobs()["job-new"].PartName != "new" {
+		t.Fatalf("job-new = %+v, want the REST job", store.PrintJobs()["job-new"])
+	}
+	if got := store.RESTAt("print_jobs"); !got.Equal(now) {
+		t.Errorf("RESTAt(print_jobs) = %s, want %s", got, now)
+	}
+	if got := store.PartBuildAt(); !got.Equal(now) {
+		t.Errorf("partBuildAt = %s, want %s", got, now)
+	}
+	if got := store.MQTTAt("print_jobs"); !got.Equal(mqttAt) {
+		t.Errorf("MQTTAt(print_jobs) = %s, want unchanged %s", got, mqttAt)
+	}
+}
+
+func TestStoreRefreshPrintJobsKeepsFieldsTouchedDuringFetch(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 5, 0, 0, time.UTC)
+	restThumb := "https://cdn.example/rest-part.png"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{
+				ID:                  "job-touch",
+				PartName:            "from-rest",
+				Label:               "rest-label",
+				Status:              "printing",
+				QueueOrder:          1,
+				PartBuild:           &printago.PartBuild{ID: "build-rest"},
+				ThumbnailURI:        &restThumb,
+				MaterialAssignments: printago.MaterialAssignments{"1": {{VariantID: "rest-sku"}}},
+			},
+			{
+				ID:        "job-quiet",
+				PartName:  "quiet-rest",
+				PartBuild: &printago.PartBuild{ID: "build-quiet"},
+			},
+			{ID: "job-plain", PartName: "plain-rest", PartBuild: &printago.PartBuild{ID: "build-plain-rest"}},
+			{ID: "job-added", PartName: "added"},
+		},
+		blockGetPrintJobs: func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return now })
+	insertPrintJob(t, store, "job-touch", seededPrintJobJSON("job-touch"))
+	insertPrintJob(t, store, "job-drop", seededPrintJobJSON("job-drop"))
+	insertPrintJob(t, store, "job-quiet", `{"id":"job-quiet","partName":"quiet-old","partBuild":{"id":"build-quiet-old"}}`)
+	insertPrintJob(t, store, "job-plain", seededPrintJobJSON("job-plain"))
+
+	done := startRefresh(t, entered, func() { store.RefreshPrintJobs(context.Background()) })
+	applyPrintJobs(t, store, `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {"job-touch": {"partName": "from-mqtt", "queueOrder": 4}},
+		"changes": {}
+	}`)
+	insertPrintJob(t, store, "job-live", `{"id":"job-live","partName":"live","label":"mqtt"}`)
+	applyPrintJobs(t, store, `{
+		"action": "DELETE",
+		"entityType": "print_jobs",
+		"entities": {"job-plain": {}},
+		"changes": {}
+	}`)
+	close(release)
+	waitSnapshot(t, done)
+
+	touched := storedPrintJob(t, store, "job-touch")
+	if touched.PartName != "from-mqtt" || touched.QueueOrder != 4 {
+		t.Errorf("job-touch = partName %q queueOrder %d, want from-mqtt and 4", touched.PartName, touched.QueueOrder)
+	}
+	if touched.Label != "" || touched.Status != "" {
+		t.Errorf("job-touch label %q status %q, want the MQTT values", touched.Label, touched.Status)
+	}
+	if len(touched.MaterialAssignments) != 0 {
+		t.Errorf("job-touch materialAssignments = %#v, want the MQTT value", touched.MaterialAssignments)
+	}
+	if touched.PartBuild == nil || touched.PartBuild.ID != "build-rest" {
+		t.Errorf("job-touch partBuild = %+v, want build-rest", touched.PartBuild)
+	}
+	if touched.BuildThumbnailURI != nil {
+		t.Errorf("job-touch buildThumbnailUri = %q, want nil from REST", *touched.BuildThumbnailURI)
+	}
+	if got := uriString(t, touched.ThumbnailURI); got != restThumb {
+		t.Errorf("job-touch thumbnailUri = %q, want %q", got, restThumb)
+	}
+	quiet := storedPrintJob(t, store, "job-quiet")
+	if quiet.PartName != "quiet-rest" || quiet.PartBuild == nil || quiet.PartBuild.ID != "build-quiet" {
+		t.Errorf("job-quiet = %+v, want the REST job", quiet)
+	}
+	if _, ok := store.PrintJobs()["job-drop"]; ok {
+		t.Fatal("job-drop was kept")
+	}
+	if _, ok := store.PrintJobs()["job-plain"]; ok {
+		t.Fatal("job-plain deleted during the fetch was restored")
+	}
+	if store.PrintJobs()["job-live"].PartName != "live" || store.PrintJobs()["job-live"].Label != "mqtt" {
+		t.Fatalf("job-live = %+v, want the MQTT job", store.PrintJobs()["job-live"])
+	}
+	if store.PrintJobs()["job-added"].PartName != "added" {
+		t.Fatalf("job-added = %+v, want the REST job", store.PrintJobs()["job-added"])
+	}
+	if got := store.RESTAt("print_jobs"); !got.Equal(now) {
+		t.Errorf("RESTAt(print_jobs) = %s, want %s", got, now)
+	}
+	if got := store.PartBuildAt(); !got.Equal(now) {
+		t.Errorf("partBuildAt = %s, want %s", got, now)
+	}
+}
+
+func TestStoreRefreshReplacesUntouchedCollections(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 10, 0, 0, time.UTC)
+	t.Run("printers", func(t *testing.T) {
+		client := &snapshotClient{printers: []printago.Printer{{ID: "p-new", Name: "New", Tags: []string{"filament_pla"}}}}
+		store := printago.NewStore(client)
+		store.SetNow(func() time.Time { return now })
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p-old": {"id": "p-old", "name": "Old"}`, ""))
+		mqttAt := store.MQTTAt("printers")
+
+		store.RefreshPrinters(context.Background())
+
+		if _, ok := store.Printers()["p-old"]; ok {
+			t.Fatal("previous printer was kept")
+		}
+		if got := store.Printers()["p-new"]; got.Name != "New" || len(got.Tags) != 1 || got.Tags[0] != "filament_pla" {
+			t.Errorf("printer = %+v, want the REST printer", got)
+		}
+		assertRESTAt(t, store, "printers", now, mqttAt)
+	})
+	t.Run("printer slots", func(t *testing.T) {
+		client := &snapshotClient{slots: []printago.PrinterSlot{{ID: "s-new", PrinterID: "p-new", SlotIndex: 2}}}
+		store := printago.NewStore(client)
+		store.SetNow(func() time.Time { return now })
+		applyEntity(t, store, slotTopic, entityEnvelope("INSERT", "printer_slots", `"s-old": {"id": "s-old", "printerId": "p-old"}`, ""))
+		mqttAt := store.MQTTAt("printer_slots")
+
+		store.RefreshPrinterSlots(context.Background())
+
+		if _, ok := store.PrinterSlots()["s-old"]; ok {
+			t.Fatal("previous slot was kept")
+		}
+		if got := store.PrinterSlots()["s-new"]; got.PrinterID != "p-new" || got.SlotIndex != 2 {
+			t.Errorf("slot = %+v, want the REST slot", got)
+		}
+		assertRESTAt(t, store, "printer_slots", now, mqttAt)
+	})
+	t.Run("materials", func(t *testing.T) {
+		client := &snapshotClient{materials: []printago.Material{{ID: "m-new", Name: "PLA Basic", Type: "PLA"}}}
+		store := printago.NewStore(client)
+		store.SetNow(func() time.Time { return now })
+		applyEntity(t, store, materialTopic, entityEnvelope("INSERT", "materials", `"m-old": {"id": "m-old", "name": "Old"}`, ""))
+		mqttAt := store.MQTTAt("materials")
+
+		store.RefreshMaterials(context.Background())
+
+		if _, ok := store.Materials()["m-old"]; ok {
+			t.Fatal("previous material was kept")
+		}
+		if got := store.Materials()["m-new"]; got.Name != "PLA Basic" || got.Type != "PLA" {
+			t.Errorf("material = %+v, want the REST material", got)
+		}
+		assertRESTAt(t, store, "materials", now, mqttAt)
+	})
+	t.Run("material variants", func(t *testing.T) {
+		client := &snapshotClient{variants: []printago.MaterialVariant{{ID: "v-new", MaterialID: "m-new", Name: "Magenta"}}}
+		store := printago.NewStore(client)
+		store.SetNow(func() time.Time { return now })
+		applyEntity(t, store, variantTopic, entityEnvelope("INSERT", "material_variants", `"v-old": {"id": "v-old", "name": "Old"}`, ""))
+		mqttAt := store.MQTTAt("material_variants")
+
+		store.RefreshMaterialVariants(context.Background())
+
+		if _, ok := store.MaterialVariants()["v-old"]; ok {
+			t.Fatal("previous variant was kept")
+		}
+		if got := store.MaterialVariants()["v-new"]; got.Name != "Magenta" || got.MaterialID != "m-new" {
+			t.Errorf("variant = %+v, want the REST variant", got)
+		}
+		assertRESTAt(t, store, "material_variants", now, mqttAt)
+	})
+}
+
+func TestStoreRefreshPrintersKeepsMQTTWhenTouched(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 15, 0, 0, time.UTC)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	client := &snapshotClient{
+		printers: []printago.Printer{{ID: "p-old", Name: "from-rest"}, {ID: "p-rest", Name: "Rest"}},
+		blockGetPrinters: func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return now })
+	applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p-old": {"id": "p-old", "name": "Old"}`, ""))
+
+	done := startRefresh(t, entered, func() { store.RefreshPrinters(context.Background()) })
+	applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p-live": {"id": "p-live", "name": "Live"}`, ""))
+	close(release)
+	waitSnapshot(t, done)
+
+	if store.Printers()["p-old"].Name != "Old" {
+		t.Fatalf("p-old = %+v, want the MQTT printer", store.Printers()["p-old"])
+	}
+	if store.Printers()["p-live"].Name != "Live" {
+		t.Fatalf("p-live = %+v, want the MQTT printer", store.Printers()["p-live"])
+	}
+	if _, ok := store.Printers()["p-rest"]; ok {
+		t.Fatal("REST printer was stored after a printer was applied during the fetch")
+	}
+	if got := store.RESTAt("printers"); !got.Equal(now) {
+		t.Errorf("RESTAt(printers) = %s, want %s", got, now)
+	}
+}
+
+func TestStoreRefreshPartAssignmentsReplaces(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 20, 0, 0, time.UTC)
+	part1 := "part-1"
+	part2 := "part-2"
+	empty := ""
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{ID: "j1", PartID: &part1, PartName: "one"},
+			{ID: "j2", PartID: &part1, PartName: "again"},
+			{ID: "j3", PartID: &part2, PartName: "two"},
+			{ID: "j4", PartID: &empty, PartName: "none"},
+			{ID: "j5", PartName: "nil-part"},
+		},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			"part-1": {{ID: "a-old", PartID: "part-1", MaterialID: "m-old"}},
+			"part-2": {{ID: "a-old-2", PartID: "part-2"}},
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return now })
+	store.Connected(context.Background())
+	client.mu.Lock()
+	client.assignments = map[string][]printago.PartMaterialAssignment{
+		"part-1": {
+			{ID: "a-new", PartID: "part-1", MaterialID: "m-new"},
+			{ID: "a-new-b", PartID: "part-1", Priority: 2},
+		},
+		"part-2": {{ID: "a-new-2", PartID: "part-2", Priority: 3}},
+	}
+	client.calls = nil
+	client.mu.Unlock()
+
+	store.RefreshPartAssignments(context.Background())
+
+	gotParts := map[string]int{}
+	for _, call := range client.snapshotCalls() {
+		if call.method == "GetPartMaterialAssignments" {
+			gotParts[call.partID]++
+		}
+	}
+	if gotParts["part-1"] != 1 || gotParts["part-2"] != 1 || len(gotParts) != 2 {
+		t.Fatalf("part assignment calls = %+v, want part-1 and part-2 once", client.snapshotCalls())
+	}
+	if _, ok := store.PartMaterialAssignments()["a-old"]; ok {
+		t.Fatal("previous assignment was kept")
+	}
+	if _, ok := store.PartMaterialAssignments()["part-1"]; ok {
+		t.Fatal("assignment was stored by partId")
+	}
+	if got := store.PartMaterialAssignments()["a-new"]; got.PartID != "part-1" || got.MaterialID != "m-new" {
+		t.Errorf("a-new = %+v, want part-1 material m-new", got)
+	}
+	if got := store.PartMaterialAssignments()["a-new-b"]; got.Priority != 2 {
+		t.Errorf("a-new-b = %+v, want priority 2", got)
+	}
+	if got := store.PartMaterialAssignments()["a-new-2"]; got.PartID != "part-2" || got.Priority != 3 {
+		t.Errorf("a-new-2 = %+v, want part-2 priority 3", got)
+	}
+	if got := store.RESTAt("part_material_assignments"); !got.Equal(now) {
+		t.Errorf("assignment RESTAt = %s, want %s", got, now)
+	}
+}
+
+func TestStoreRefreshPartAssignmentsKeepsMQTTWhenTouched(t *testing.T) {
+	first := time.Date(2026, 11, 29, 16, 25, 0, 0, time.UTC)
+	second := first.Add(time.Minute)
+	part1 := "part-1"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{ID: "j1", PartID: &part1, PartName: "one"}},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			"part-1": {{ID: "a-old", PartID: "part-1", MaterialID: "m-old"}},
+		},
+	}
+	current := first
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	store.Connected(context.Background())
+	current = second
+	client.mu.Lock()
+	client.assignments = map[string][]printago.PartMaterialAssignment{
+		"part-1": {{ID: "a-rest", PartID: "part-1", MaterialID: "m-rest"}},
+	}
+	client.calls = nil
+	client.blockGetAssignments = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	client.mu.Unlock()
+
+	done := startRefresh(t, entered, func() { store.RefreshPartAssignments(context.Background()) })
+	applyEntity(t, store, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"a-live": {"id": "a-live", "partId": "part-1", "materialId": "m-live"}`, ""))
+	close(release)
+	waitSnapshot(t, done)
+
+	if _, ok := store.PartMaterialAssignments()["a-rest"]; ok {
+		t.Fatal("REST assignment was stored after an assignment was applied during the fetch")
+	}
+	if got := store.PartMaterialAssignments()["a-old"]; got.MaterialID != "m-old" {
+		t.Errorf("a-old = %+v, want the previous assignment", got)
+	}
+	if got := store.PartMaterialAssignments()["a-live"]; got.PartID != "part-1" || got.MaterialID != "m-live" {
+		t.Errorf("a-live = %+v, want the MQTT assignment", got)
+	}
+	if got := store.RESTAt("part_material_assignments"); !got.Equal(second) {
+		t.Errorf("assignment RESTAt = %s, want %s", got, second)
+	}
+}
+
+func TestStoreRefreshFailureKeepsRows(t *testing.T) {
+	first := time.Date(2026, 11, 29, 16, 30, 0, 0, time.UTC)
+	second := first.Add(time.Minute)
+	partID := "part-1"
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{
+			ID: "job1", PartID: &partID, PartName: "clip", PartBuild: &printago.PartBuild{ID: "build-1"},
+		}},
+	}
+	current := first
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	store.RefreshPrintJobs(context.Background())
+
+	current = second
+	client.mu.Lock()
+	client.jobs = []printago.PrintJob{{
+		ID: "job2", PartID: &partID, PartName: "hook", PartBuild: &printago.PartBuild{ID: "build-2"},
+	}}
+	client.jobsErr = errors.New("print jobs unavailable")
+	client.mu.Unlock()
+
+	store.RefreshPrintJobs(context.Background())
+
+	if _, ok := store.PrintJobs()["job2"]; ok {
+		t.Fatal("failed print job read was stored")
+	}
+	got := storedPrintJob(t, store, "job1")
+	if got.PartName != "clip" || got.PartBuild == nil || got.PartBuild.ID != "build-1" {
+		t.Errorf("job = %+v, want the previous job", got)
+	}
+	if got := store.RESTAt("print_jobs"); !got.Equal(first) {
+		t.Errorf("RESTAt(print_jobs) = %s, want previous %s", got, first)
+	}
+	if got := store.PartBuildAt(); !got.Equal(first) {
+		t.Errorf("partBuildAt = %s, want previous %s", got, first)
+	}
+	jobs, err := store.GetPrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "job1" || jobs[0].PartName != "clip" {
+		t.Fatalf("GetPrintJobs = %+v, want the stored job", jobs)
+	}
+}
+
+func TestStoreRefreshFailureBeforeLoadRemembersError(t *testing.T) {
+	first := errors.New("print jobs unavailable")
+	client := &snapshotClient{jobsErr: first}
+	store := printago.NewStore(client)
+
+	store.RefreshPrintJobs(context.Background())
+
+	_, err := store.GetPrintJobs(context.Background())
+	if err == nil || err.Error() != first.Error() {
+		t.Fatalf("GetPrintJobs error = %v, want %v", err, first)
+	}
+	client.mu.Lock()
+	client.jobsErr = errors.New("still down")
+	client.mu.Unlock()
+
+	store.RefreshPrintJobs(context.Background())
+
+	_, err = store.GetPrintJobs(context.Background())
+	if err == nil || err.Error() != first.Error() {
+		t.Fatalf("GetPrintJobs error = %v, want the first REST error %v", err, first)
+	}
+	if got := store.RESTAt("print_jobs"); !got.IsZero() {
+		t.Errorf("RESTAt(print_jobs) = %s, want unset", got)
+	}
+	if got := store.PartBuildAt(); !got.IsZero() {
+		t.Errorf("partBuildAt = %s, want unset", got)
+	}
+}
+
+func TestStoreRefreshPrinterFailureKeepsRows(t *testing.T) {
+	first := time.Date(2026, 11, 29, 16, 35, 0, 0, time.UTC)
+	second := first.Add(time.Minute)
+	client := &snapshotClient{
+		printers: []printago.Printer{{ID: "p1", Name: "Old", Tags: []string{"filament_pla"}}},
+	}
+	current := first
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	store.RefreshPrinters(context.Background())
+
+	current = second
+	client.mu.Lock()
+	client.printers = []printago.Printer{{ID: "p-bad", Name: "Nope"}}
+	client.printersErr = errors.New("printers unavailable")
+	client.mu.Unlock()
+
+	store.RefreshPrinters(context.Background())
+
+	if _, ok := store.Printers()["p-bad"]; ok {
+		t.Fatal("failed printer read was stored")
+	}
+	if got := store.Printers()["p1"]; got.Name != "Old" || len(got.Tags) != 1 || got.Tags[0] != "filament_pla" {
+		t.Errorf("printer = %+v, want the previous printer", got)
+	}
+	if got := store.RESTAt("printers"); !got.Equal(first) {
+		t.Errorf("RESTAt(printers) = %s, want previous %s", got, first)
+	}
+	printers, err := store.GetPrinters(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrinters: %v", err)
+	}
+	if len(printers) != 1 || printers[0].ID != "p1" || printers[0].Name != "Old" {
+		t.Fatalf("GetPrinters = %+v, want the stored printer", printers)
+	}
+}
+
+func TestStoreRefreshPartAssignmentsFailureKeepsRows(t *testing.T) {
+	first := time.Date(2026, 11, 29, 16, 40, 0, 0, time.UTC)
+	second := first.Add(time.Minute)
+	part1 := "part-1"
+	part2 := "part-2"
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{ID: "j1", PartID: &part1},
+			{ID: "j2", PartID: &part2},
+		},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			"part-1": {{ID: "a1", PartID: "part-1", MaterialID: "m1"}},
+			"part-2": {{ID: "a2", PartID: "part-2", MaterialID: "m2"}},
+		},
+	}
+	current := first
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	store.Connected(context.Background())
+
+	current = second
+	client.mu.Lock()
+	client.assignments = map[string][]printago.PartMaterialAssignment{
+		"part-1": {{ID: "a-new", PartID: "part-1"}},
+	}
+	client.assignmentErr = map[string]error{"part-2": errors.New("part-2 unavailable")}
+	client.mu.Unlock()
+
+	store.RefreshPartAssignments(context.Background())
+
+	if _, ok := store.PartMaterialAssignments()["a-new"]; ok {
+		t.Fatal("partial assignment read was stored")
+	}
+	got, ok := store.PartMaterialAssignments()["a1"]
+	if !ok || got.PartID != "part-1" || got.MaterialID != "m1" {
+		t.Errorf("a1 = %+v present %v, want the previous assignment", got, ok)
+	}
+	got, ok = store.PartMaterialAssignments()["a2"]
+	if !ok || got.PartID != "part-2" || got.MaterialID != "m2" {
+		t.Errorf("a2 = %+v present %v, want the previous assignment", got, ok)
+	}
+	if got := store.RESTAt("part_material_assignments"); !got.Equal(first) {
+		t.Errorf("assignment RESTAt = %s, want previous %s", got, first)
+	}
+}
+
+func startRefresh(t *testing.T, entered <-chan struct{}, refresh func()) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refresh()
+	}()
+	waitSnapshot(t, entered)
+	return done
+}
+
+func assertRESTAt(t *testing.T, store *printago.Store, collection string, now, mqttAt time.Time) {
+	t.Helper()
+	if got := store.RESTAt(collection); !got.Equal(now) {
+		t.Errorf("RESTAt(%s) = %s, want %s", collection, got, now)
+	}
+	if got := store.MQTTAt(collection); !got.Equal(mqttAt) {
+		t.Errorf("MQTTAt(%s) = %s, want unchanged %s", collection, got, mqttAt)
+	}
+}
+
 func assertNotLoaded(t *testing.T, err error, want string) {
 	t.Helper()
 	if err == nil {
@@ -1869,29 +2420,31 @@ type printerResult struct {
 }
 
 type snapshotClient struct {
-	mu               sync.Mutex
-	calls            []snapshotCall
-	printers         []printago.Printer
-	printersErr      error
-	printerResults   []printerResult
-	slots            []printago.PrinterSlot
-	slotsErr         error
-	materials        []printago.Material
-	materialsErr     error
-	variants         []printago.MaterialVariant
-	variantsErr      error
-	jobs             []printago.PrintJob
-	jobsErr          error
-	assignments      map[string][]printago.PartMaterialAssignment
-	assignmentErr    map[string]error
-	blockGetPrinters func()
-	cancelSet        bool
-	cancelErr        error
-	settingsSet      bool
-	settings         printago.StoreSettings
-	settingsErr      error
-	runSet           bool
-	runErr           error
+	mu                  sync.Mutex
+	calls               []snapshotCall
+	printers            []printago.Printer
+	printersErr         error
+	printerResults      []printerResult
+	slots               []printago.PrinterSlot
+	slotsErr            error
+	materials           []printago.Material
+	materialsErr        error
+	variants            []printago.MaterialVariant
+	variantsErr         error
+	jobs                []printago.PrintJob
+	jobsErr             error
+	assignments         map[string][]printago.PartMaterialAssignment
+	assignmentErr       map[string]error
+	blockGetPrinters    func()
+	blockGetPrintJobs   func()
+	blockGetAssignments func()
+	cancelSet           bool
+	cancelErr           error
+	settingsSet         bool
+	settings            printago.StoreSettings
+	settingsErr         error
+	runSet              bool
+	runErr              error
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -1954,18 +2507,32 @@ func (c *snapshotClient) GetMaterialVariants(context.Context) ([]printago.Materi
 func (c *snapshotClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	c.record("GetPrintJobs", "")
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.jobs, c.jobsErr
+	rows, err := c.jobs, c.jobsErr
+	block := c.blockGetPrintJobs
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return rows, err
 }
 
 func (c *snapshotClient) GetPartMaterialAssignments(_ context.Context, partID string) ([]printago.PartMaterialAssignment, error) {
 	c.record("GetPartMaterialAssignments", partID)
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.assignmentErr[partID]; err != nil {
+	var err error
+	if c.assignmentErr != nil {
+		err = c.assignmentErr[partID]
+	}
+	rows := c.assignments[partID]
+	block := c.blockGetAssignments
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	if err != nil {
 		return nil, err
 	}
-	return c.assignments[partID], nil
+	return rows, nil
 }
 
 func (c *snapshotClient) UpdatePrinterTags(context.Context, string, []string) error {

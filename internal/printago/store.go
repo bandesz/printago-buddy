@@ -48,6 +48,7 @@ type Store struct {
 	idleWait    time.Duration
 	onChange    func()
 	wake        chan struct{}
+	touched     map[string]map[string]struct{}
 	inner       ClientInterface
 	now         func() time.Time
 	mu          sync.Mutex
@@ -87,6 +88,7 @@ func NewStore(inner ClientInterface) *Store {
 		paused:      true,
 		idleWait:    applyIdleWait,
 		wake:        make(chan struct{}, 1),
+		touched:     map[string]map[string]struct{}{},
 		inner:       inner,
 		now:         time.Now,
 	}
@@ -362,6 +364,161 @@ func (s *Store) Connected(ctx context.Context) {
 	s.signal()
 }
 
+// RefreshPrintJobs reads print jobs outside the lock and merges them.
+// Job ids applied while the read is in flight keep their MQTT fields.
+func (s *Store) RefreshPrintJobs(ctx context.Context) {
+	s.beginTouch(printJobsEntity)
+	jobs, err := s.inner.GetPrintJobs(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	touched := s.takeTouched(printJobsEntity)
+	if err != nil {
+		s.rememberRead(printJobsEntity, err)
+		return
+	}
+	s.mergePrintJobs(jobs, touched)
+	now := s.now()
+	s.restAt[printJobsEntity] = now
+	s.partBuildAt = now
+	s.rememberRead(printJobsEntity, nil)
+}
+
+// RefreshPartAssignments reads assignments for the current print jobs' part ids.
+func (s *Store) RefreshPartAssignments(ctx context.Context) {
+	s.beginTouch(partAssignmentsEntity)
+	rows, err := s.readAssignments(ctx, s.storedPartIDs())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	touched := s.takeTouched(partAssignmentsEntity)
+	if err != nil {
+		return
+	}
+	if len(touched) == 0 {
+		s.assignments = indexByID(rows, func(row PartMaterialAssignment) string { return row.ID })
+	}
+	s.restAt[partAssignmentsEntity] = s.now()
+}
+
+// RefreshPrinters reads printers outside the lock and replaces the stored printers.
+func (s *Store) RefreshPrinters(ctx context.Context) {
+	s.refreshIndexed(ctx, printersEntity,
+		func(ctx context.Context) ([]Printer, error) { return s.inner.GetPrinters(ctx) },
+		func(row Printer) string { return row.ID },
+		func(rows map[string]Printer) { s.printers = rows },
+	)
+}
+
+// RefreshPrinterSlots reads printer slots outside the lock and replaces the stored slots.
+func (s *Store) RefreshPrinterSlots(ctx context.Context) {
+	s.refreshIndexed(ctx, printerSlotsEntity,
+		func(ctx context.Context) ([]PrinterSlot, error) { return s.inner.GetPrinterSlots(ctx) },
+		func(row PrinterSlot) string { return row.ID },
+		func(rows map[string]PrinterSlot) { s.slots = rows },
+	)
+}
+
+// RefreshMaterials reads materials outside the lock and replaces the stored materials.
+func (s *Store) RefreshMaterials(ctx context.Context) {
+	s.refreshIndexed(ctx, materialsEntity,
+		func(ctx context.Context) ([]Material, error) { return s.inner.GetMaterials(ctx) },
+		func(row Material) string { return row.ID },
+		func(rows map[string]Material) { s.materials = rows },
+	)
+}
+
+// RefreshMaterialVariants reads material variants outside the lock and replaces the stored variants.
+func (s *Store) RefreshMaterialVariants(ctx context.Context) {
+	s.refreshIndexed(ctx, materialVariantsEntity,
+		func(ctx context.Context) ([]MaterialVariant, error) { return s.inner.GetMaterialVariants(ctx) },
+		func(row MaterialVariant) string { return row.ID },
+		func(rows map[string]MaterialVariant) { s.variants = rows },
+	)
+}
+
+func (s *Store) refreshIndexed[T any](
+	ctx context.Context,
+	collection string,
+	read func(context.Context) ([]T, error),
+	idOf func(T) string,
+	save func(map[string]T),
+) {
+	s.beginTouch(collection)
+	rows, err := read(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	touched := s.takeTouched(collection)
+	if err != nil {
+		s.rememberRead(collection, err)
+		return
+	}
+	if len(touched) == 0 {
+		save(indexByID(rows, idOf))
+	}
+	s.restAt[collection] = s.now()
+	s.rememberRead(collection, nil)
+}
+
+// beginTouch opens the window of ids applied while this collection is read.
+func (s *Store) beginTouch(collection string) {
+	s.mu.Lock()
+	s.touched[collection] = map[string]struct{}{}
+	s.mu.Unlock()
+}
+
+// takeTouched closes the window and returns the ids applied during it.
+// The caller holds s.mu.
+func (s *Store) takeTouched(collection string) map[string]struct{} {
+	ids := s.touched[collection]
+	delete(s.touched, collection)
+	if ids == nil {
+		return map[string]struct{}{}
+	}
+	return ids
+}
+
+// noteTouched records an id applied while collection's refresh window is open.
+// The caller holds s.mu.
+func (s *Store) noteTouched(collection, id string) {
+	ids := s.touched[collection]
+	if ids == nil {
+		return
+	}
+	ids[id] = struct{}{}
+}
+
+// noteCollectionTouched records that any row in collection was applied during
+// its refresh. Non-job merges only care that the set is non-empty.
+func (s *Store) noteCollectionTouched(collection string) {
+	s.noteTouched(collection, "*")
+}
+
+// mergePrintJobs replaces jobs that were not applied during the fetch.
+// A touched id keeps the stored job and copies partBuild and the thumbnail
+// URIs from the REST job, including when those REST values are nil.
+func (s *Store) mergePrintJobs(jobs []PrintJob, touched map[string]struct{}) {
+	next := make(map[string]PrintJob, len(jobs)+len(touched))
+	for id, job := range s.jobs {
+		if _, ok := touched[id]; ok {
+			next[id] = job
+		}
+	}
+	for _, job := range jobs {
+		if _, ok := touched[job.ID]; !ok {
+			next[job.ID] = job
+			continue
+		}
+		stored, exists := s.jobs[job.ID]
+		if !exists {
+			continue
+		}
+		stored.PartBuild = job.PartBuild
+		stored.BuildThumbnailURI = job.BuildThumbnailURI
+		stored.ThumbnailURI = job.ThumbnailURI
+		next[job.ID] = stored
+	}
+	s.jobs = next
+}
+
 // ConnectionLost pauses apply and discards an in-flight snapshot.
 func (s *Store) ConnectionLost() {
 	s.mu.Lock()
@@ -612,11 +769,13 @@ func (s *Store) applyRows(suffix string, msg entityMessage) error {
 		}
 		if changed {
 			s.touch(suffix)
+			s.noteCollectionTouched(suffix)
 		}
 		return nil
 	case "DELETE":
 		if s.deleteRows(suffix, msg) {
 			s.touch(suffix)
+			s.noteCollectionTouched(suffix)
 		}
 		return nil
 	default:
@@ -703,6 +862,7 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage) error {
 		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
 	s.jobs[id] = job
+	s.noteTouched(printJobsEntity, id)
 	return nil
 }
 
@@ -734,11 +894,14 @@ func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, e
 	}
 	keepAbsentPrintJobFields(&job, changed, &prev)
 	s.jobs[id] = job
+	s.noteTouched(printJobsEntity, id)
 	return true, nil
 }
 
 func (s *Store) deletePrintJobs(msg entityMessage) bool {
-	return deleteIDs(s.jobs, msg)
+	return deleteIDs(s.jobs, msg, func(id string) {
+		s.noteTouched(printJobsEntity, id)
+	})
 }
 
 func (s *Store) upsertRows(suffix string, msg entityMessage) (bool, error) {
@@ -763,15 +926,15 @@ func (s *Store) upsertRows(suffix string, msg entityMessage) (bool, error) {
 func (s *Store) deleteRows(suffix string, msg entityMessage) bool {
 	switch suffix {
 	case printersEntity:
-		return deleteIDs(s.printers, msg)
+		return deleteIDs(s.printers, msg, nil)
 	case printerSlotsEntity:
-		return deleteIDs(s.slots, msg)
+		return deleteIDs(s.slots, msg, nil)
 	case materialsEntity:
-		return deleteIDs(s.materials, msg)
+		return deleteIDs(s.materials, msg, nil)
 	case materialVariantsEntity:
-		return deleteIDs(s.variants, msg)
+		return deleteIDs(s.variants, msg, nil)
 	case partAssignmentsEntity:
-		return deleteIDs(s.assignments, msg)
+		return deleteIDs(s.assignments, msg, nil)
 	default:
 		return false
 	}
@@ -838,13 +1001,16 @@ func mergeRow[T any](prev T, id string, fields map[string]fieldChange) (T, error
 	return row, nil
 }
 
-func deleteIDs[T any](rows map[string]T, msg entityMessage) bool {
+func deleteIDs[T any](rows map[string]T, msg entityMessage, onRemove func(string)) bool {
 	changed := false
 	remove := func(id string) {
 		if _, ok := rows[id]; !ok {
 			return
 		}
 		delete(rows, id)
+		if onRemove != nil {
+			onRemove(id)
+		}
 		changed = true
 	}
 	if len(msg.Entities) == 0 {
