@@ -26,12 +26,32 @@ const (
 	dataStaleText          = "Data is stale"
 )
 
-var notLoadedMessage = map[string]string{
-	printJobsEntity:        "print jobs not loaded",
-	printersEntity:         "printers not loaded",
-	printerSlotsEntity:     "printer slots not loaded",
-	materialsEntity:        "materials not loaded",
-	materialVariantsEntity: "material variants not loaded",
+// Not-loaded getter errors. Poll treats these as a skipped read.
+var (
+	// ErrPrintJobsNotLoaded is returned when print jobs have not been loaded.
+	ErrPrintJobsNotLoaded = errors.New("print jobs not loaded")
+	// ErrPrintersNotLoaded is returned when printers have not been loaded.
+	ErrPrintersNotLoaded = errors.New("printers not loaded")
+	// ErrPrinterSlotsNotLoaded is returned when printer slots have not been loaded.
+	ErrPrinterSlotsNotLoaded = errors.New("printer slots not loaded")
+	// ErrMaterialsNotLoaded is returned when materials have not been loaded.
+	ErrMaterialsNotLoaded = errors.New("materials not loaded")
+	// ErrMaterialVariantsNotLoaded is returned when material variants have not been loaded.
+	ErrMaterialVariantsNotLoaded = errors.New("material variants not loaded")
+)
+
+var notLoadedError = map[string]error{
+	printJobsEntity:        ErrPrintJobsNotLoaded,
+	printersEntity:         ErrPrintersNotLoaded,
+	printerSlotsEntity:     ErrPrinterSlotsNotLoaded,
+	materialsEntity:        ErrMaterialsNotLoaded,
+	materialVariantsEntity: ErrMaterialVariantsNotLoaded,
+}
+
+// readStamp is the generation and snapshot epoch at the start of a refresh read.
+type readStamp struct {
+	generation uint64
+	epoch      uint64
 }
 
 // Store holds rows applied from entity messages.
@@ -48,6 +68,7 @@ type Store struct {
 	partBuildAt time.Time
 	paused      bool
 	generation  uint64
+	epoch       uint64
 	queue       []queuedMessage
 	idleWait    time.Duration
 	onChange    func()
@@ -244,7 +265,13 @@ func (s *Store) gatingError(collection string) error {
 	if err := s.loadErr[collection]; err != nil {
 		return err
 	}
-	return errors.New(notLoadedMessage[collection])
+	return notLoadedError[collection]
+}
+
+// staleRead reports whether this refresh started before the current generation
+// or before Connected committed that generation. The caller holds s.mu.
+func (s *Store) staleRead(stamp readStamp) bool {
+	return s.generation != stamp.generation || s.epoch != stamp.epoch
 }
 
 // rememberRead keeps the first REST error for a collection that has never succeeded.
@@ -336,8 +363,8 @@ func (s *Store) Connected(ctx context.Context) {
 	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.generation != gen {
+		s.mu.Unlock()
 		return
 	}
 	now := s.now()
@@ -371,17 +398,30 @@ func (s *Store) Connected(ctx context.Context) {
 		s.assignments = indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID })
 		s.restAt[partAssignmentsEntity] = now
 	}
+	s.epoch++
 	s.paused = false
+	var notify func()
+	if len(s.queue) == 0 {
+		notify = s.onChange
+	}
 	s.signal()
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 }
 
 // RefreshPrintJobs reads print jobs outside the lock and merges them.
 // Job ids applied while the read is in flight keep their MQTT fields.
 func (s *Store) RefreshPrintJobs(ctx context.Context) {
-	s.beginTouch(printJobsEntity)
+	stamp := s.beginTouch(printJobsEntity)
 	jobs, err := s.inner.GetPrintJobs(ctx)
 	s.mu.Lock()
 	touched := s.takeTouched(printJobsEntity)
+	if s.staleRead(stamp) {
+		s.mu.Unlock()
+		return
+	}
 	if err != nil {
 		s.rememberRead(printJobsEntity, err)
 		s.mu.Unlock()
@@ -398,10 +438,14 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 
 // RefreshPartAssignments reads assignments for the current print jobs' part ids.
 func (s *Store) RefreshPartAssignments(ctx context.Context) {
-	s.beginTouch(partAssignmentsEntity)
+	stamp := s.beginTouch(partAssignmentsEntity)
 	rows, err := s.readAssignments(ctx, s.storedPartIDs())
 	s.mu.Lock()
 	touched := s.takeTouched(partAssignmentsEntity)
+	if s.staleRead(stamp) {
+		s.mu.Unlock()
+		return
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return
@@ -457,10 +501,14 @@ func (s *Store) refreshIndexed[T any](
 	idOf func(T) string,
 	save func(map[string]T),
 ) {
-	s.beginTouch(collection)
+	stamp := s.beginTouch(collection)
 	rows, err := read(ctx)
 	s.mu.Lock()
 	touched := s.takeTouched(collection)
+	if s.staleRead(stamp) {
+		s.mu.Unlock()
+		return
+	}
 	if err != nil {
 		s.rememberRead(collection, err)
 		s.mu.Unlock()
@@ -476,10 +524,11 @@ func (s *Store) refreshIndexed[T any](
 }
 
 // beginTouch opens the window of ids applied while this collection is read.
-func (s *Store) beginTouch(collection string) {
+func (s *Store) beginTouch(collection string) readStamp {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.touched[collection] = map[string]struct{}{}
-	s.mu.Unlock()
+	return readStamp{generation: s.generation, epoch: s.epoch}
 }
 
 // takeTouched closes the window and returns the ids applied during it.

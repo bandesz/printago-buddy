@@ -1717,6 +1717,69 @@ func TestPollReadErrorKeepsPublishedPlan(t *testing.T) {
 	}
 }
 
+func TestPollNotLoadedSkipsPublish(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*enableAPI)
+	}{
+		{name: "print jobs", set: func(api *enableAPI) { api.jobsErr = printago.ErrPrintJobsNotLoaded }},
+		{name: "printers", set: func(api *enableAPI) { api.printersErr = printago.ErrPrintersNotLoaded }},
+		{name: "printer slots", set: func(api *enableAPI) { api.slotsErr = printago.ErrPrinterSlotsNotLoaded }},
+		{name: "materials", set: func(api *enableAPI) { api.jobsErr = printago.ErrMaterialsNotLoaded }},
+		{name: "material variants", set: func(api *enableAPI) { api.jobsErr = printago.ErrMaterialVariantsNotLoaded }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("no previous plan", func(t *testing.T) {
+				env := newEnableEnv(t)
+				tc.set(env.api)
+
+				if err := env.sched.Poll(context.Background()); err != nil {
+					t.Fatalf("Poll() error = %v, want nil", err)
+				}
+				if snap := env.sched.Snapshot(); snap != nil {
+					t.Fatalf("Snapshot() = %+v, want nil", snap)
+				}
+			})
+
+			t.Run("keeps the previous plan", func(t *testing.T) {
+				env := newEnableEnv(t)
+				if err := env.sched.Poll(context.Background()); err != nil {
+					t.Fatalf("Poll() error = %v", err)
+				}
+				before := env.sched.Snapshot()
+				tc.set(env.api)
+
+				if err := env.sched.Poll(context.Background()); err != nil {
+					t.Fatalf("Poll() error = %v, want nil", err)
+				}
+				snap := env.sched.Snapshot()
+				if snap == nil || before == nil || snap.Enabled != before.Enabled || snap.Err != before.Err || !maps.Equal(snap.Rows, before.Rows) {
+					t.Fatalf("Snapshot() = %+v, want unchanged %+v", snap, before)
+				}
+			})
+		})
+	}
+
+	t.Run("rest error still publishes", func(t *testing.T) {
+		env := newEnableEnv(t)
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		before := env.sched.Snapshot()
+		env.api.jobsErr = errors.New("jobs")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.jobsErr) {
+			t.Fatalf("Poll() error = %v, want %v", err, env.api.jobsErr)
+		}
+		snap := env.sched.Snapshot()
+		if snap == nil || snap.Err != "jobs" || !maps.Equal(before.Rows, snap.Rows) {
+			t.Fatalf("Snapshot() = %+v, want the jobs error and rows %#v", snap, before.Rows)
+		}
+	})
+}
+
 func TestPollEmptyPendingPublishesNoRows(t *testing.T) {
 	t.Run("switch on does not patch jobs", func(t *testing.T) {
 		env := newEnableEnv(t)

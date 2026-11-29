@@ -1249,6 +1249,482 @@ func TestStoreConnectedAppliesBufferAfterSnapshot(t *testing.T) {
 	assertSnapshotFieldsKept(t, job, "build-rest", buildURI, partURI)
 }
 
+func TestStoreConnectedEmptyBufferCallsOnChange(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	client := &snapshotClient{
+		jobs:             []printago.PrintJob{{ID: "job1", PartName: "from-rest"}},
+		blockGetPrinters: blockFirstCall(entered, release),
+	}
+	store := printago.NewStore(client)
+	store.SetIdleWait(idle)
+	calls, changed := watchOnChange(store)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.Connected(context.Background())
+	}()
+	waitSnapshot(t, entered)
+	assertNoOnChange(t, changed, 3*idle)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d while apply was paused, want 0", got)
+	}
+
+	close(release)
+	waitSnapshot(t, done)
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d, want 1 when the buffer is empty", got)
+	}
+	waitFor(t, changed, "OnChange")
+	assertNoOnChange(t, changed, 2*idle)
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d after Connected, want 1", got)
+	}
+	if store.ApplyPaused() {
+		t.Fatal("Connected left apply paused")
+	}
+	if store.PrintJobs()["job1"].PartName != "from-rest" {
+		t.Fatalf("job = %+v, want the snapshot", store.PrintJobs()["job1"])
+	}
+}
+
+func TestStoreConnectedGenerationMismatchSkipsOnChange(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	client := &snapshotClient{
+		jobs:             []printago.PrintJob{{ID: "job-rest", PartName: "rest"}},
+		printers:         []printago.Printer{{ID: "p-rest", Name: "Rest"}},
+		blockGetPrinters: blockFirstCall(entered, release),
+	}
+	store := printago.NewStore(client)
+	store.SetIdleWait(idle)
+	calls, changed := watchOnChange(store)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.Connected(context.Background())
+	}()
+	waitSnapshot(t, entered)
+	store.ConnectionLost()
+	close(release)
+	waitSnapshot(t, done)
+	assertNoOnChange(t, changed, 3*idle)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d, want 0 after the generation changed", got)
+	}
+	if _, ok := store.Printers()["p-rest"]; ok || store.PrintJobs()["job-rest"].PartName == "rest" {
+		t.Fatal("snapshot rows were stored after the generation changed")
+	}
+	if !store.ApplyPaused() {
+		t.Fatal("apply was unpaused after the generation changed")
+	}
+}
+
+func TestStoreRefreshStartedBeforeConnectedDoesNotWrite(t *testing.T) {
+	jobsDown := errors.New("jobs down")
+	printersDown := errors.New("printers down")
+	partID := "part-1"
+
+	tests := []struct {
+		name    string
+		prime   func(*snapshotClient)
+		seed    func(*testing.T, *printago.Store)
+		block   func(*snapshotClient, func())
+		refresh func(*printago.Store)
+		snap    func(*snapshotClient)
+		assert  func(*testing.T, *printago.Store, time.Time)
+	}{
+		{
+			name: "print jobs",
+			prime: func(c *snapshotClient) {
+				c.jobs = []printago.PrintJob{{ID: "job-refresh", PartName: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetPrintJobs = fn },
+			refresh: func(store *printago.Store) { store.RefreshPrintJobs(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.jobs = []printago.PrintJob{{ID: "job-snap", PartName: "snap"}}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.PrintJobs()["job-refresh"]; ok {
+					t.Fatal("refresh job replaced the snapshot")
+				}
+				if store.PrintJobs()["job-snap"].PartName != "snap" {
+					t.Fatalf("job = %+v, want the snapshot", store.PrintJobs()["job-snap"])
+				}
+				assertSnapshotClock(t, store, "print_jobs", at)
+				if got := store.PartBuildAt(); !got.Equal(at) {
+					t.Errorf("partBuildAt = %s, want snapshot %s", got, at)
+				}
+			},
+		},
+		{
+			name: "print jobs keep the snapshot load error",
+			prime: func(c *snapshotClient) {
+				c.jobs = []printago.PrintJob{{ID: "job-refresh", PartName: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetPrintJobs = fn },
+			refresh: func(store *printago.Store) { store.RefreshPrintJobs(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.jobs = nil
+				c.jobsErr = jobsDown
+			},
+			assert: func(t *testing.T, store *printago.Store, _ time.Time) {
+				t.Helper()
+				_, err := store.GetPrintJobs(context.Background())
+				if err != jobsDown {
+					t.Fatalf("GetPrintJobs error = %v, want %v", err, jobsDown)
+				}
+				if _, ok := store.PrintJobs()["job-refresh"]; ok {
+					t.Fatal("refresh job was stored")
+				}
+				if got := store.RESTAt("print_jobs"); !got.IsZero() {
+					t.Errorf("RESTAt(print_jobs) = %s, want unset", got)
+				}
+				if got := store.PartBuildAt(); !got.IsZero() {
+					t.Errorf("partBuildAt = %s, want unset", got)
+				}
+			},
+		},
+		{
+			name: "printers",
+			prime: func(c *snapshotClient) {
+				c.printers = []printago.Printer{{ID: "p-refresh", Name: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetPrinters = fn },
+			refresh: func(store *printago.Store) { store.RefreshPrinters(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.printers = []printago.Printer{{ID: "p-snap", Name: "snap"}}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.Printers()["p-refresh"]; ok {
+					t.Fatal("refresh printer replaced the snapshot")
+				}
+				if store.Printers()["p-snap"].Name != "snap" {
+					t.Fatalf("printer = %+v, want the snapshot", store.Printers()["p-snap"])
+				}
+				assertSnapshotClock(t, store, "printers", at)
+			},
+		},
+		{
+			name: "printers keep the snapshot load error",
+			prime: func(c *snapshotClient) {
+				c.printers = []printago.Printer{{ID: "p-refresh", Name: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetPrinters = fn },
+			refresh: func(store *printago.Store) { store.RefreshPrinters(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.printers = nil
+				c.printersErr = printersDown
+			},
+			assert: func(t *testing.T, store *printago.Store, _ time.Time) {
+				t.Helper()
+				_, err := store.GetPrinters(context.Background())
+				if err != printersDown {
+					t.Fatalf("GetPrinters error = %v, want %v", err, printersDown)
+				}
+				if _, ok := store.Printers()["p-refresh"]; ok {
+					t.Fatal("refresh printer was stored")
+				}
+				if got := store.RESTAt("printers"); !got.IsZero() {
+					t.Errorf("RESTAt(printers) = %s, want unset", got)
+				}
+			},
+		},
+		{
+			name: "printer slots",
+			prime: func(c *snapshotClient) {
+				c.slots = []printago.PrinterSlot{{ID: "s-refresh", PrinterID: "p-refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetPrinterSlots = fn },
+			refresh: func(store *printago.Store) { store.RefreshPrinterSlots(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.slots = []printago.PrinterSlot{{ID: "s-snap", PrinterID: "p-snap"}}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.PrinterSlots()["s-refresh"]; ok {
+					t.Fatal("refresh slot replaced the snapshot")
+				}
+				if store.PrinterSlots()["s-snap"].PrinterID != "p-snap" {
+					t.Fatalf("slot = %+v, want the snapshot", store.PrinterSlots()["s-snap"])
+				}
+				assertSnapshotClock(t, store, "printer_slots", at)
+			},
+		},
+		{
+			name: "materials",
+			prime: func(c *snapshotClient) {
+				c.materials = []printago.Material{{ID: "m-refresh", Name: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetMaterials = fn },
+			refresh: func(store *printago.Store) { store.RefreshMaterials(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.materials = []printago.Material{{ID: "m-snap", Name: "snap"}}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.Materials()["m-refresh"]; ok {
+					t.Fatal("refresh material replaced the snapshot")
+				}
+				if store.Materials()["m-snap"].Name != "snap" {
+					t.Fatalf("material = %+v, want the snapshot", store.Materials()["m-snap"])
+				}
+				assertSnapshotClock(t, store, "materials", at)
+			},
+		},
+		{
+			name: "material variants",
+			prime: func(c *snapshotClient) {
+				c.variants = []printago.MaterialVariant{{ID: "v-refresh", Name: "refresh"}}
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetMaterialVariants = fn },
+			refresh: func(store *printago.Store) { store.RefreshMaterialVariants(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.variants = []printago.MaterialVariant{{ID: "v-snap", Name: "snap"}}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.MaterialVariants()["v-refresh"]; ok {
+					t.Fatal("refresh variant replaced the snapshot")
+				}
+				if store.MaterialVariants()["v-snap"].Name != "snap" {
+					t.Fatalf("variant = %+v, want the snapshot", store.MaterialVariants()["v-snap"])
+				}
+				assertSnapshotClock(t, store, "material_variants", at)
+			},
+		},
+		{
+			name: "part assignments",
+			prime: func(c *snapshotClient) {
+				c.jobs = []printago.PrintJob{{ID: "job1", PartID: &partID, PartName: "snap"}}
+				c.assignments = map[string][]printago.PartMaterialAssignment{
+					"part-1": {{ID: "a-refresh", PartID: "part-1", MaterialID: "m-refresh"}},
+				}
+			},
+			seed: func(t *testing.T, store *printago.Store) {
+				insertPrintJob(t, store, "job1", `{"id":"job1","partId":"part-1","partName":"old"}`)
+			},
+			block:   func(c *snapshotClient, fn func()) { c.blockGetAssignments = fn },
+			refresh: func(store *printago.Store) { store.RefreshPartAssignments(context.Background()) },
+			snap: func(c *snapshotClient) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.assignments = map[string][]printago.PartMaterialAssignment{
+					"part-1": {{ID: "a-snap", PartID: "part-1", MaterialID: "m-snap"}},
+				}
+			},
+			assert: func(t *testing.T, store *printago.Store, at time.Time) {
+				t.Helper()
+				if _, ok := store.PartMaterialAssignments()["a-refresh"]; ok {
+					t.Fatal("refresh assignment replaced the snapshot")
+				}
+				if store.PartMaterialAssignments()["a-snap"].MaterialID != "m-snap" {
+					t.Fatalf("assignment = %+v, want the snapshot", store.PartMaterialAssignments()["a-snap"])
+				}
+				assertSnapshotClock(t, store, "part_material_assignments", at)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &snapshotClient{}
+			tc.prime(client)
+			store, now, calls := newStaleRefreshStore(t, client)
+			if tc.seed != nil {
+				tc.seed(t, store)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			tc.block(client, blockFirstCall(entered, release))
+			done := startRefresh(t, entered, func() { tc.refresh(store) })
+			snapshotAt := time.Date(2026, 11, 29, 18, 1, 0, 0, time.UTC)
+			*now = snapshotAt
+			tc.snap(client)
+			store.Connected(context.Background())
+			after := calls()
+			*now = snapshotAt.Add(time.Minute)
+			close(release)
+			waitSnapshot(t, done)
+			if got := calls(); got != after {
+				t.Fatalf("OnChange calls = %d, want %d with none from the refresh", got, after)
+			}
+			tc.assert(t, store, snapshotAt)
+		})
+	}
+}
+
+func TestStoreRefreshStartedBeforeSnapshotCommitDoesNotWrite(t *testing.T) {
+	t.Run("print jobs", func(t *testing.T) {
+		connectedEntered := make(chan struct{})
+		refreshEntered := make(chan struct{})
+		releaseConnected := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		client := &snapshotClient{
+			jobs:              []printago.PrintJob{{ID: "job-refresh", PartName: "refresh"}},
+			blockGetPrinters:  blockFirstCall(connectedEntered, releaseConnected),
+			blockGetPrintJobs: blockFirstCall(refreshEntered, releaseRefresh),
+		}
+		store, now, calls := newStaleRefreshStore(t, client)
+
+		connectedDone := make(chan struct{})
+		go func() {
+			defer close(connectedDone)
+			store.Connected(context.Background())
+		}()
+		waitSnapshot(t, connectedEntered)
+
+		refreshDone := startRefresh(t, refreshEntered, func() { store.RefreshPrintJobs(context.Background()) })
+		client.mu.Lock()
+		client.jobs = []printago.PrintJob{{ID: "job-snap", PartName: "snap"}}
+		client.mu.Unlock()
+		snapshotAt := time.Date(2026, 11, 29, 18, 1, 0, 0, time.UTC)
+		*now = snapshotAt
+		close(releaseConnected)
+		waitSnapshot(t, connectedDone)
+		after := calls()
+		*now = snapshotAt.Add(time.Minute)
+		close(releaseRefresh)
+		waitSnapshot(t, refreshDone)
+
+		if got := calls(); got != after {
+			t.Fatalf("OnChange calls = %d, want %d with none from the refresh", got, after)
+		}
+		if _, ok := store.PrintJobs()["job-refresh"]; ok {
+			t.Fatal("refresh job replaced the snapshot")
+		}
+		if store.PrintJobs()["job-snap"].PartName != "snap" {
+			t.Fatalf("job = %+v, want the snapshot", store.PrintJobs()["job-snap"])
+		}
+		assertSnapshotClock(t, store, "print_jobs", snapshotAt)
+		if got := store.PartBuildAt(); !got.Equal(snapshotAt) {
+			t.Errorf("partBuildAt = %s, want snapshot %s", got, snapshotAt)
+		}
+	})
+
+	t.Run("printers", func(t *testing.T) {
+		connectedEntered := make(chan struct{})
+		refreshEntered := make(chan struct{})
+		releaseConnected := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		var calls atomic.Int32
+		client := &snapshotClient{
+			printers: []printago.Printer{{ID: "p-snap", Name: "snap"}},
+			blockGetPrinters: func() {
+				switch calls.Add(1) {
+				case 1:
+					close(connectedEntered)
+					<-releaseConnected
+				case 2:
+					close(refreshEntered)
+					<-releaseRefresh
+				}
+			},
+		}
+		store, now, onChange := newStaleRefreshStore(t, client)
+
+		connectedDone := make(chan struct{})
+		go func() {
+			defer close(connectedDone)
+			store.Connected(context.Background())
+		}()
+		waitSnapshot(t, connectedEntered)
+		client.mu.Lock()
+		client.printers = []printago.Printer{{ID: "p-refresh", Name: "refresh"}}
+		client.mu.Unlock()
+		refreshDone := startRefresh(t, refreshEntered, func() { store.RefreshPrinters(context.Background()) })
+		snapshotAt := time.Date(2026, 11, 29, 18, 1, 0, 0, time.UTC)
+		*now = snapshotAt
+		close(releaseConnected)
+		waitSnapshot(t, connectedDone)
+		after := onChange()
+		*now = snapshotAt.Add(time.Minute)
+		close(releaseRefresh)
+		waitSnapshot(t, refreshDone)
+
+		if got := onChange(); got != after {
+			t.Fatalf("OnChange calls = %d, want %d with none from the refresh", got, after)
+		}
+		if _, ok := store.Printers()["p-refresh"]; ok {
+			t.Fatal("refresh printer replaced the snapshot")
+		}
+		if store.Printers()["p-snap"].Name != "snap" {
+			t.Fatalf("printer = %+v, want the snapshot", store.Printers()["p-snap"])
+		}
+		assertSnapshotClock(t, store, "printers", snapshotAt)
+	})
+
+	t.Run("part assignments", func(t *testing.T) {
+		partID := "part-1"
+		connectedEntered := make(chan struct{})
+		refreshEntered := make(chan struct{})
+		releaseConnected := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		client := &snapshotClient{
+			jobs: []printago.PrintJob{{ID: "job1", PartID: &partID, PartName: "snap"}},
+			assignments: map[string][]printago.PartMaterialAssignment{
+				"part-1": {{ID: "a-refresh", PartID: "part-1", MaterialID: "m-refresh"}},
+			},
+			blockGetPrinters:    blockFirstCall(connectedEntered, releaseConnected),
+			blockGetAssignments: blockFirstCall(refreshEntered, releaseRefresh),
+		}
+		store, now, calls := newStaleRefreshStore(t, client)
+		insertPrintJob(t, store, "job1", `{"id":"job1","partId":"part-1","partName":"old"}`)
+
+		connectedDone := make(chan struct{})
+		go func() {
+			defer close(connectedDone)
+			store.Connected(context.Background())
+		}()
+		waitSnapshot(t, connectedEntered)
+		refreshDone := startRefresh(t, refreshEntered, func() { store.RefreshPartAssignments(context.Background()) })
+		client.mu.Lock()
+		client.assignments = map[string][]printago.PartMaterialAssignment{
+			"part-1": {{ID: "a-snap", PartID: "part-1", MaterialID: "m-snap"}},
+		}
+		client.mu.Unlock()
+		snapshotAt := time.Date(2026, 11, 29, 18, 1, 0, 0, time.UTC)
+		*now = snapshotAt
+		close(releaseConnected)
+		waitSnapshot(t, connectedDone)
+		after := calls()
+		*now = snapshotAt.Add(time.Minute)
+		close(releaseRefresh)
+		waitSnapshot(t, refreshDone)
+
+		if got := calls(); got != after {
+			t.Fatalf("OnChange calls = %d, want %d with none from the refresh", got, after)
+		}
+		if _, ok := store.PartMaterialAssignments()["a-refresh"]; ok {
+			t.Fatal("refresh assignment replaced the snapshot")
+		}
+		if store.PartMaterialAssignments()["a-snap"].MaterialID != "m-snap" {
+			t.Fatalf("assignment = %+v, want the snapshot", store.PartMaterialAssignments()["a-snap"])
+		}
+		assertSnapshotClock(t, store, "part_material_assignments", snapshotAt)
+	})
+}
+
 func TestStoreConnectionLost(t *testing.T) {
 	const idle = 50 * time.Millisecond
 	firstBuild := "https://cdn.example/first-build.png"
@@ -1320,6 +1796,40 @@ func TestStoreGetBeforeAttempt(t *testing.T) {
 	assertNotLoaded(t, err, "materials not loaded")
 	_, err = store.GetMaterialVariants(ctx)
 	assertNotLoaded(t, err, "material variants not loaded")
+}
+
+func TestStoreNotLoadedErrorsMatchSentinels(t *testing.T) {
+	store := printago.NewStore(&snapshotClient{})
+	ctx := context.Background()
+	checks := []struct {
+		name string
+		got  error
+		want error
+	}{
+		{name: "print jobs", want: printago.ErrPrintJobsNotLoaded},
+		{name: "printers", want: printago.ErrPrintersNotLoaded},
+		{name: "printer slots", want: printago.ErrPrinterSlotsNotLoaded},
+		{name: "materials", want: printago.ErrMaterialsNotLoaded},
+		{name: "material variants", want: printago.ErrMaterialVariantsNotLoaded},
+	}
+	var err error
+	_, err = store.GetPrintJobs(ctx)
+	checks[0].got = err
+	_, err = store.GetPrinters(ctx)
+	checks[1].got = err
+	_, err = store.GetPrinterSlots(ctx)
+	checks[2].got = err
+	_, err = store.GetMaterials(ctx)
+	checks[3].got = err
+	_, err = store.GetMaterialVariants(ctx)
+	checks[4].got = err
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			if !errors.Is(tc.got, tc.want) {
+				t.Fatalf("error = %v, want errors.Is %v", tc.got, tc.want)
+			}
+		})
+	}
 }
 
 func TestStoreGetMQTTDoesNotCountAsLoaded(t *testing.T) {
@@ -2777,6 +3287,34 @@ func variantName(t *testing.T, store *printago.Store, id string) string {
 	return ""
 }
 
+func blockFirstCall(entered, release chan struct{}) func() {
+	var calls atomic.Int32
+	return func() {
+		if calls.Add(1) != 1 {
+			return
+		}
+		close(entered)
+		<-release
+	}
+}
+
+func newStaleRefreshStore(t *testing.T, client *snapshotClient) (*printago.Store, *time.Time, func() int) {
+	t.Helper()
+	current := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return current })
+	store.SetIdleWait(time.Hour)
+	calls, _ := watchOnChange(store)
+	return store, &current, calls
+}
+
+func assertSnapshotClock(t *testing.T, store *printago.Store, collection string, at time.Time) {
+	t.Helper()
+	if got := store.RESTAt(collection); !got.Equal(at) {
+		t.Errorf("RESTAt(%s) = %s, want snapshot %s", collection, got, at)
+	}
+}
+
 func startRefresh(t *testing.T, entered <-chan struct{}, refresh func()) <-chan struct{} {
 	t.Helper()
 	done := make(chan struct{})
@@ -2942,31 +3480,34 @@ type printerResult struct {
 }
 
 type snapshotClient struct {
-	mu                  sync.Mutex
-	calls               []snapshotCall
-	printers            []printago.Printer
-	printersErr         error
-	printerResults      []printerResult
-	slots               []printago.PrinterSlot
-	slotsErr            error
-	materials           []printago.Material
-	materialsErr        error
-	variants            []printago.MaterialVariant
-	variantsErr         error
-	jobs                []printago.PrintJob
-	jobsErr             error
-	assignments         map[string][]printago.PartMaterialAssignment
-	assignmentErr       map[string]error
-	blockGetPrinters    func()
-	blockGetPrintJobs   func()
-	blockGetAssignments func()
-	cancelSet           bool
-	cancelErr           error
-	settingsSet         bool
-	settings            printago.StoreSettings
-	settingsErr         error
-	runSet              bool
-	runErr              error
+	mu                       sync.Mutex
+	calls                    []snapshotCall
+	printers                 []printago.Printer
+	printersErr              error
+	printerResults           []printerResult
+	slots                    []printago.PrinterSlot
+	slotsErr                 error
+	materials                []printago.Material
+	materialsErr             error
+	variants                 []printago.MaterialVariant
+	variantsErr              error
+	jobs                     []printago.PrintJob
+	jobsErr                  error
+	assignments              map[string][]printago.PartMaterialAssignment
+	assignmentErr            map[string]error
+	blockGetPrinters         func()
+	blockGetPrinterSlots     func()
+	blockGetMaterials        func()
+	blockGetMaterialVariants func()
+	blockGetPrintJobs        func()
+	blockGetAssignments      func()
+	cancelSet                bool
+	cancelErr                error
+	settingsSet              bool
+	settings                 printago.StoreSettings
+	settingsErr              error
+	runSet                   bool
+	runErr                   error
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -3008,22 +3549,37 @@ func (c *snapshotClient) GetPrinters(context.Context) ([]printago.Printer, error
 func (c *snapshotClient) GetPrinterSlots(context.Context) ([]printago.PrinterSlot, error) {
 	c.record("GetPrinterSlots", "")
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.slots, c.slotsErr
+	rows, err := c.slots, c.slotsErr
+	block := c.blockGetPrinterSlots
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return rows, err
 }
 
 func (c *snapshotClient) GetMaterials(context.Context) ([]printago.Material, error) {
 	c.record("GetMaterials", "")
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.materials, c.materialsErr
+	rows, err := c.materials, c.materialsErr
+	block := c.blockGetMaterials
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return rows, err
 }
 
 func (c *snapshotClient) GetMaterialVariants(context.Context) ([]printago.MaterialVariant, error) {
 	c.record("GetMaterialVariants", "")
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.variants, c.variantsErr
+	rows, err := c.variants, c.variantsErr
+	block := c.blockGetMaterialVariants
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return rows, err
 }
 
 func (c *snapshotClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {

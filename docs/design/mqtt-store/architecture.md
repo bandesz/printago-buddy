@@ -54,9 +54,9 @@ Apply starts paused. `ConnectionLost` pauses apply and increments a generation. 
 2. Reads printers, slots, materials, variants, and print jobs from the inner client, outside the lock.
 3. Reads part assignments for every distinct part id on that print-job result. When the print-job read fails, it uses the part ids already stored.
 4. Under the lock, when the generation changed, it returns without unpausing.
-5. Otherwise it writes each successful collection with the merge below, sets `paused` false, and lets the loop drain the buffer.
+5. Otherwise it writes each successful collection with the merge below, bumps the snapshot epoch, sets `paused` false, and lets the loop drain the buffer. When the buffer is empty, that commit calls `OnChange` once.
 
-The buffer from before and during the snapshot applies after the snapshot, in arrival order.
+The buffer from before and during the snapshot applies after the snapshot, in arrival order. When the buffer is not empty, `Connected` does not call `OnChange`. The apply loop calls it after the burst has been idle.
 
 The smart queue scheduler is not paused. Store settings, group matching, matching troubleshoot, and `RunQueue` call the inner client directly.
 
@@ -91,6 +91,8 @@ A failed collection read keeps the previous rows and the previous timestamps. Th
 
 The snapshot is the first fill. The loops do not refresh once before their first interval.
 
+A refresh whose read started before the current generation, or before `Connected` commits that generation, does not write rows, clocks, or remembered load errors, and does not call `OnChange`. A refresh that starts after that commit merges as usual.
+
 `DataStatusText()` is `""` until print jobs, printers, slots, materials, and variants have each succeeded once. After that it is `Data is stale` when any of these is true, and `""` otherwise:
 
 - Printers, slots, or part assignments: the newer of `restAt` and `mqttAt` is more than 1 minute ago. A part-assignment clock that has never been set does not count.
@@ -99,7 +101,7 @@ The snapshot is the first fill. The loops do not refresh once before their first
 
 `now` is injectable. Production uses `time.Now`.
 
-After the apply loop has been idle for 200 milliseconds, and after a successful refresh, the store calls `OnChange`. Tests set that idle wait with `SetIdleWait`. `main` sets `OnChange` to `Hub.Refresh`. A failed refresh does not call `OnChange` by itself. The 1-second loop does, when the text changes.
+After the apply loop has been idle for 200 milliseconds, and after a successful refresh, the store calls `OnChange`. That idle coalesce is how a non-empty snapshot buffer notifies. A committed `Connected` calls `OnChange` itself when the buffer is empty. Tests set that idle wait with `SetIdleWait`. `main` sets `OnChange` to `Hub.Refresh`. A failed refresh does not call `OnChange` by itself. The 1-second loop does, when the text changes.
 
 ## Reads and cancel
 

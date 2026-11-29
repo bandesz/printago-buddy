@@ -330,20 +330,38 @@ func (s *Scheduler) Poll(ctx context.Context) error {
 	if err != nil {
 		return s.failPublish(err)
 	}
-	s.publishLoaded(state)
 	jobs, err := s.client.GetPrintJobs(ctx)
-	if err != nil {
-		return s.failPublish(err)
+	if notLoaded(err) {
+		return nil
 	}
-	state, err = s.dropStalePriorities(state, jobs)
 	if err != nil {
+		s.publishLoaded(state)
 		return s.failPublish(err)
 	}
 	printers, err := s.client.GetPrinters(ctx)
+	if notLoaded(err) {
+		return nil
+	}
 	if err != nil {
+		s.publishLoaded(state)
+		if _, dropErr := s.dropStalePriorities(state, jobs); dropErr != nil {
+			return s.failPublish(dropErr)
+		}
 		return s.failPublish(err)
 	}
 	slots, err := s.client.GetPrinterSlots(ctx)
+	if notLoaded(err) {
+		return nil
+	}
+	if err != nil {
+		s.publishLoaded(state)
+		if _, dropErr := s.dropStalePriorities(state, jobs); dropErr != nil {
+			return s.failPublish(dropErr)
+		}
+		return s.failPublish(err)
+	}
+	s.publishLoaded(state)
+	state, err = s.dropStalePriorities(state, jobs)
 	if err != nil {
 		return s.failPublish(err)
 	}
@@ -535,6 +553,14 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([
 		result.Groups = append(result.Groups, retry.Groups...)
 	}
 	return s.planGroups(ctx, result)
+}
+
+func notLoaded(err error) bool {
+	return errors.Is(err, printago.ErrPrintJobsNotLoaded) ||
+		errors.Is(err, printago.ErrPrintersNotLoaded) ||
+		errors.Is(err, printago.ErrPrinterSlotsNotLoaded) ||
+		errors.Is(err, printago.ErrMaterialsNotLoaded) ||
+		errors.Is(err, printago.ErrMaterialVariantsNotLoaded)
 }
 
 func (s *Scheduler) failPublish(err error) error {
