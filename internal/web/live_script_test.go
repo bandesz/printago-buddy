@@ -13,6 +13,7 @@ import (
 
 const liveQueueHTML = `<form id="half-life" action="/half-life" method="POST"><input id="half-life-input" name="halfLife" value="2h"><button type="submit">Save</button></form>` +
 	`<span id="live-status">Connecting…</span>` +
+	`<span id="data-status"></span>` +
 	`<div id="queue-live"><table><tbody>` +
 	`<tr id="job-aaa"><td>old</td></tr>` +
 	`<tr class="section-divider"><td>Low priority</td></tr>` +
@@ -239,6 +240,61 @@ func TestLiveScript(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
 		jsEqual(t, vm, "[liveScheduleDelay(1), liveScheduleDelay(2), liveScheduleDelay(3), liveScheduleDelay(4), liveScheduleDelay(5)].join(',')", "1000,2000,4000,15000,15000")
 	})
+}
+
+func TestLiveScriptDataStatus(t *testing.T) {
+	vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+	jsEqual(t, vm, "dataStatusText()", "")
+	jsEqual(t, vm, "statusText()", "Connecting…")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
+
+	jsRun(t, vm, "sockets[0].onopen()")
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><p class="empty">No pending print jobs.</p></div>'})})`)
+	jsEqual(t, vm, "liveStatus()", "Live")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "dataStatusText()", "")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "queueText()", "No pending print jobs.")
+
+	jsRun(t, vm, `liveApplyDataStatus("Data is stale")`)
+	jsEqual(t, vm, "dataStatusText()", "Data is stale")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "queueText()", "No pending print jobs.")
+
+	jsRun(t, vm, `liveApplyDataStatus("")`)
+	jsEqual(t, vm, "dataStatusText()", "")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "queueText()", "No pending print jobs.")
+
+	jsRun(t, vm, `liveApplyDataStatus()`)
+	jsEqual(t, vm, "dataStatusText()", "")
+
+	jsRun(t, vm, `liveApplyDataStatus("Data is stale")`)
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><table><tbody><tr id="job-aaa"><td>kept</td></tr></tbody></table></div>'})})`)
+	jsEqual(t, vm, "dataStatusText()", "Data is stale")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
+
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: ''})})`)
+	jsEqual(t, vm, "dataStatusText()", "")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
+
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: 'Data is stale'})})`)
+	jsEqual(t, vm, "dataStatusText()", "Data is stale")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "halfLifeValue()", "2h")
+	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
+
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status'})})`)
+	jsEqual(t, vm, "dataStatusText()", "")
+	jsEqual(t, vm, "statusText()", "Live")
+	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
 }
 
 func TestLiveScriptStaysConnecting(t *testing.T) {
@@ -753,6 +809,7 @@ function errorText() {
 
 function halfLifeValue() { return document.getElementById('half-life-input').value; }
 function statusText() { return document.getElementById('live-status').textContent; }
+function dataStatusText() { return document.getElementById('data-status').textContent; }
 function queueText() { return document.getElementById('queue-live').textContent; }
 function hasJob(id) { return document.getElementById('job-' + id) ? 'yes' : 'no'; }
 `

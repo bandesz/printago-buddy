@@ -93,6 +93,10 @@ function liveApplyRemove(id) {
     if (row) row.remove();
 }
 
+function liveApplyDataStatus(text) {
+    document.getElementById("data-status").textContent = text || "";
+}
+
 function fieldValue(form, name) {
     var els = form.elements;
     for (var i = 0; i < els.length; i++) {
@@ -175,6 +179,7 @@ function liveConnect() {
         if (msg.type === "snapshot") liveApplySnapshot(msg.html);
         else if (msg.type === "upsert") liveApplyUpsert(msg);
         else if (msg.type === "remove") liveApplyRemove(msg.id);
+        else if (msg.type === "data-status") liveApplyDataStatus(msg.text);
     };
     socket.onclose = function () {
         if (liveSocket !== socket) return;

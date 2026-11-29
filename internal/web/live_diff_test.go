@@ -286,6 +286,24 @@ func TestLiveMessageJSON(t *testing.T) {
 	}
 }
 
+func TestLiveMessageDataStatus(t *testing.T) {
+	empty, err := json.Marshal(LiveMessage{Type: "data-status", Text: ""})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if string(empty) != `{"type":"data-status","text":""}` {
+		t.Fatalf("empty JSON = %s, want %s", empty, `{"type":"data-status","text":""}`)
+	}
+
+	stale, err := json.Marshal(LiveMessage{Type: "data-status", Text: "Data is stale"})
+	if err != nil {
+		t.Fatalf("marshal stale: %v", err)
+	}
+	if string(stale) != `{"type":"data-status","text":"Data is stale"}` {
+		t.Fatalf("stale JSON = %s, want %s", stale, `{"type":"data-status","text":"Data is stale"}`)
+	}
+}
+
 func sampleView() *QueueView {
 	return &QueueView{
 		Banner:       "",
