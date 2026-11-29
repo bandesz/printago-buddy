@@ -20,6 +20,10 @@ const (
 	materialVariantsEntity = "material_variants"
 	partAssignmentsEntity  = "part_material_assignments"
 	applyIdleWait          = 200 * time.Millisecond
+	refreshShortInterval   = time.Minute
+	refreshLongInterval    = 5 * time.Minute
+	refreshStatusInterval  = time.Second
+	dataStaleText          = "Data is stale"
 )
 
 var notLoadedMessage = map[string]string{
@@ -47,6 +51,10 @@ type Store struct {
 	queue       []queuedMessage
 	idleWait    time.Duration
 	onChange    func()
+	shortEvery  time.Duration
+	longEvery   time.Duration
+	statusEvery time.Duration
+	announced   string
 	wake        chan struct{}
 	touched     map[string]map[string]struct{}
 	inner       ClientInterface
@@ -87,6 +95,9 @@ func NewStore(inner ClientInterface) *Store {
 		loadErr:     map[string]error{},
 		paused:      true,
 		idleWait:    applyIdleWait,
+		shortEvery:  refreshShortInterval,
+		longEvery:   refreshLongInterval,
+		statusEvery: refreshStatusInterval,
 		wake:        make(chan struct{}, 1),
 		touched:     map[string]map[string]struct{}{},
 		inner:       inner,
@@ -370,10 +381,10 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	s.beginTouch(printJobsEntity)
 	jobs, err := s.inner.GetPrintJobs(ctx)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	touched := s.takeTouched(printJobsEntity)
 	if err != nil {
 		s.rememberRead(printJobsEntity, err)
+		s.mu.Unlock()
 		return
 	}
 	s.mergePrintJobs(jobs, touched)
@@ -381,6 +392,8 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	s.restAt[printJobsEntity] = now
 	s.partBuildAt = now
 	s.rememberRead(printJobsEntity, nil)
+	s.mu.Unlock()
+	s.changed()
 }
 
 // RefreshPartAssignments reads assignments for the current print jobs' part ids.
@@ -388,15 +401,17 @@ func (s *Store) RefreshPartAssignments(ctx context.Context) {
 	s.beginTouch(partAssignmentsEntity)
 	rows, err := s.readAssignments(ctx, s.storedPartIDs())
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	touched := s.takeTouched(partAssignmentsEntity)
 	if err != nil {
+		s.mu.Unlock()
 		return
 	}
 	if len(touched) == 0 {
 		s.assignments = indexByID(rows, func(row PartMaterialAssignment) string { return row.ID })
 	}
 	s.restAt[partAssignmentsEntity] = s.now()
+	s.mu.Unlock()
+	s.changed()
 }
 
 // RefreshPrinters reads printers outside the lock and replaces the stored printers.
@@ -445,10 +460,10 @@ func (s *Store) refreshIndexed[T any](
 	s.beginTouch(collection)
 	rows, err := read(ctx)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	touched := s.takeTouched(collection)
 	if err != nil {
 		s.rememberRead(collection, err)
+		s.mu.Unlock()
 		return
 	}
 	if len(touched) == 0 {
@@ -456,6 +471,8 @@ func (s *Store) refreshIndexed[T any](
 	}
 	s.restAt[collection] = s.now()
 	s.rememberRead(collection, nil)
+	s.mu.Unlock()
+	s.changed()
 }
 
 // beginTouch opens the window of ids applied while this collection is read.
@@ -548,6 +565,153 @@ func (s *Store) SetOnChange(fn func()) {
 	s.mu.Lock()
 	s.onChange = fn
 	s.mu.Unlock()
+}
+
+// SetRefreshEvery sets how often Run refreshes short-lived collections,
+// long-lived collections, and checks DataStatusText. A non-positive duration
+// keeps the current interval. Call it before Run.
+func (s *Store) SetRefreshEvery(short, long, status time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if short > 0 {
+		s.shortEvery = short
+	}
+	if long > 0 {
+		s.longEvery = long
+	}
+	if status > 0 {
+		s.statusEvery = status
+	}
+}
+
+// DataStatusText is empty until print jobs, printers, slots, materials, and
+// variants have each succeeded. It is "Data is stale" when a started clock
+// is older than its interval.
+func (s *Store) DataStatusText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, collection := range []string{
+		printJobsEntity,
+		printersEntity,
+		printerSlotsEntity,
+		materialsEntity,
+		materialVariantsEntity,
+	} {
+		if s.restAt[collection].IsZero() {
+			return ""
+		}
+	}
+	now := s.now()
+	if clockStale(s.restAt[printersEntity], s.mqttAt[printersEntity], now, refreshShortInterval) ||
+		clockStale(s.restAt[printerSlotsEntity], s.mqttAt[printerSlotsEntity], now, refreshShortInterval) ||
+		clockStale(s.restAt[partAssignmentsEntity], s.mqttAt[partAssignmentsEntity], now, refreshShortInterval) ||
+		clockStale(s.restAt[materialsEntity], s.mqttAt[materialsEntity], now, refreshLongInterval) ||
+		clockStale(s.restAt[materialVariantsEntity], s.mqttAt[materialVariantsEntity], now, refreshLongInterval) ||
+		timeStale(s.partBuildAt, now, refreshShortInterval) {
+		return dataStaleText
+	}
+	return ""
+}
+
+func clockStale(rest, mqtt time.Time, now time.Time, limit time.Duration) bool {
+	at, ok := newerClock(rest, mqtt)
+	if !ok {
+		return false
+	}
+	return now.Sub(at) > limit
+}
+
+func newerClock(rest, mqtt time.Time) (time.Time, bool) {
+	if rest.IsZero() && mqtt.IsZero() {
+		return time.Time{}, false
+	}
+	if mqtt.After(rest) {
+		return mqtt, true
+	}
+	return rest, true
+}
+
+func timeStale(at, now time.Time, limit time.Duration) bool {
+	if at.IsZero() {
+		return false
+	}
+	return now.Sub(at) > limit
+}
+
+// Run refreshes printers, slots, print jobs, and part assignments on the short
+// interval, and materials and variants on the long interval. It checks
+// DataStatusText on the status interval and calls OnChange when that text
+// changes. It returns when ctx is canceled. Refreshes start after one interval.
+func (s *Store) Run(ctx context.Context) {
+	s.mu.Lock()
+	short, long, status := s.shortEvery, s.longEvery, s.statusEvery
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		s.every(ctx, short, s.refreshShort)
+	}()
+	go func() {
+		defer wg.Done()
+		s.every(ctx, long, s.refreshLong)
+	}()
+	go func() {
+		defer wg.Done()
+		s.every(ctx, status, func(context.Context) { s.announceStatus() })
+	}()
+	wg.Wait()
+}
+
+func (s *Store) every(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fn(ctx)
+		}
+	}
+}
+
+func (s *Store) refreshShort(ctx context.Context) {
+	s.RefreshPrinters(ctx)
+	s.RefreshPrinterSlots(ctx)
+	s.RefreshPrintJobs(ctx)
+	s.RefreshPartAssignments(ctx)
+}
+
+func (s *Store) refreshLong(ctx context.Context) {
+	s.RefreshMaterials(ctx)
+	s.RefreshMaterialVariants(ctx)
+}
+
+func (s *Store) announceStatus() {
+	text := s.DataStatusText()
+	s.mu.Lock()
+	if text == s.announced {
+		s.mu.Unlock()
+		return
+	}
+	s.announced = text
+	fn := s.onChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// changed calls OnChange after a successful refresh. The caller does not hold s.mu.
+func (s *Store) changed() {
+	s.mu.Lock()
+	fn := s.onChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (s *Store) runApply() {
@@ -813,7 +977,7 @@ func (s *Store) PartMaterialAssignments() map[string]PartMaterialAssignment {
 	return s.assignments
 }
 
-// SetNow injects the clock Apply reads when a message changes a collection.
+// SetNow injects the clock used for collection timestamps and stale text.
 func (s *Store) SetNow(now func() time.Time) {
 	s.now = now
 }

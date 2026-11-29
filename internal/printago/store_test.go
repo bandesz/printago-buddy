@@ -2255,6 +2255,528 @@ func TestStoreRefreshPartAssignmentsFailureKeepsRows(t *testing.T) {
 	}
 }
 
+const dataIsStale = "Data is stale"
+
+func TestStoreDataStatusEmptyUntilEachCollectionSucceeds(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	omitted := []string{"printers", "printer_slots", "materials", "material_variants", "print_jobs"}
+	for _, skip := range omitted {
+		t.Run(skip, func(t *testing.T) {
+			store := printago.NewStore(loadedClient())
+			clock := newClock(store, start)
+			refreshExcept(store, skip)
+			setClock(clock, start.Add(10*time.Minute))
+			if got := store.DataStatusText(); got != "" {
+				t.Fatalf("DataStatusText = %q, want empty while %s has never succeeded", got, skip)
+			}
+		})
+	}
+}
+
+func TestStoreDataStatusEmptyWhenFresh(t *testing.T) {
+	store := printago.NewStore(loadedClient())
+	newClock(store, time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	refreshExcept(store, "")
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when every collection just succeeded", got)
+	}
+}
+
+func TestStoreDataStatusStaleWhenClockExceedsInterval(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		skip     string
+		interval time.Duration
+	}{
+		{name: "printers", skip: "printers", interval: time.Minute},
+		{name: "slots", skip: "printer_slots", interval: time.Minute},
+		{name: "part assignments", skip: "part_material_assignments", interval: time.Minute},
+		{name: "part build", skip: "part_build", interval: time.Minute},
+		{name: "materials", skip: "materials", interval: 5 * time.Minute},
+		{name: "variants", skip: "material_variants", interval: 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := printago.NewStore(loadedClient())
+			clock := newClock(store, start)
+			refreshExcept(store, "")
+			boundary := start.Add(tc.interval)
+			setClock(clock, boundary)
+			refreshExcept(store, tc.skip)
+			if got := store.DataStatusText(); got != "" {
+				t.Fatalf("DataStatusText = %q at exactly %s, want empty", got, tc.interval)
+			}
+			setClock(clock, boundary.Add(time.Nanosecond))
+			if got := store.DataStatusText(); got != dataIsStale {
+				t.Fatalf("DataStatusText = %q one nanosecond past %s, want %q", got, tc.interval, dataIsStale)
+			}
+		})
+	}
+}
+
+func TestStoreDataStatusIgnoresUnsetPartAssignmentClock(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	store := printago.NewStore(loadedClient())
+	clock := newClock(store, start)
+	refreshExcept(store, "part_material_assignments")
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when part assignments have no clock", got)
+	}
+	setClock(clock, start.Add(30*time.Second))
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty before a minute", got)
+	}
+	setClock(clock, start.Add(time.Minute+time.Nanosecond))
+	if got := store.DataStatusText(); got != dataIsStale {
+		t.Fatalf("DataStatusText = %q, want stale from the other clocks while part assignments are unset", got)
+	}
+}
+
+func TestStoreDataStatusPartAssignmentMQTTClock(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	store := printago.NewStore(loadedClient())
+	clock := newClock(store, start)
+	refreshExcept(store, "part_material_assignments")
+	applyEntity(t, store, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"a-live": {"id": "a-live", "partId": "part-1", "materialId": "m-live"}`, ""))
+
+	boundary := start.Add(time.Minute)
+	setClock(clock, boundary)
+	refreshExcept(store, "part_material_assignments")
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when the part-assignment mqtt clock equals a minute", got)
+	}
+	setClock(clock, boundary.Add(time.Nanosecond))
+	if got := store.DataStatusText(); got != dataIsStale {
+		t.Fatalf("DataStatusText = %q, want stale from the part-assignment mqtt clock", got)
+	}
+}
+
+func TestStoreDataStatusUsesNewerClock(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	t.Run("mqtt newer than rest", func(t *testing.T) {
+		store := printago.NewStore(loadedClient())
+		clock := newClock(store, start)
+		refreshExcept(store, "")
+		later := start.Add(2 * time.Minute)
+		setClock(clock, later)
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "MQTT"}`, ""))
+		refreshExcept(store, "printers")
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty when mqttAt is newer than restAt", got)
+		}
+	})
+
+	t.Run("rest newer than mqtt", func(t *testing.T) {
+		store := printago.NewStore(loadedClient())
+		clock := newClock(store, start)
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p-mqtt": {"id": "p-mqtt", "name": "Old"}`, ""))
+		restAt := start.Add(30 * time.Second)
+		setClock(clock, restAt)
+		refreshExcept(store, "")
+		boundary := restAt.Add(time.Minute)
+		setClock(clock, boundary)
+		refreshExcept(store, "printers")
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty when the newer REST clock equals a minute", got)
+		}
+		setClock(clock, boundary.Add(time.Nanosecond))
+		if got := store.DataStatusText(); got != dataIsStale {
+			t.Fatalf("DataStatusText = %q, want stale from the newer REST clock", got)
+		}
+	})
+}
+
+func TestStoreDataStatusPartBuildIgnoresPrintJobMQTT(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	store := printago.NewStore(loadedClient())
+	clock := newClock(store, start)
+	refreshExcept(store, "")
+	later := start.Add(time.Minute + time.Nanosecond)
+	setClock(clock, later)
+	refreshExcept(store, "part_build")
+	applyPrintJobs(t, store, `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {"job1": {"partName": "from-mqtt"}},
+		"changes": {}
+	}`)
+	if got := store.DataStatusText(); got != dataIsStale {
+		t.Fatalf("DataStatusText = %q, want stale partBuildAt despite a newer print-job mqttAt", got)
+	}
+}
+
+func TestStoreRefreshLoopSuccessCallsOnChange(t *testing.T) {
+	ctx := context.Background()
+	store := printago.NewStore(loadedClient())
+	calls := countChanges(store)
+	store.RefreshPrinters(ctx)
+	store.RefreshPrintJobs(ctx)
+	store.RefreshPartAssignments(ctx)
+	if got := calls(); got != 3 {
+		t.Fatalf("OnChange calls = %d, want one per successful refresh", got)
+	}
+}
+
+func TestStoreRefreshLoopFailureSkipsOnChange(t *testing.T) {
+	ctx := context.Background()
+	client := loadedClient()
+	store := printago.NewStore(client)
+	store.RefreshPrinters(ctx)
+	store.RefreshPrintJobs(ctx)
+	store.RefreshPartAssignments(ctx)
+	calls := countChanges(store)
+
+	client.mu.Lock()
+	client.printersErr = errors.New("printers down")
+	client.jobsErr = errors.New("jobs down")
+	client.assignmentErr = map[string]error{"part-1": errors.New("assignments down")}
+	client.mu.Unlock()
+	store.RefreshPrinters(ctx)
+	store.RefreshPrintJobs(ctx)
+	store.RefreshPartAssignments(ctx)
+
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d, want 0 after failed refreshes", got)
+	}
+	if got := store.Printers()["p1"].Name; got != "Alpha" {
+		t.Fatalf("printer name = %q, want Alpha", got)
+	}
+	if _, ok := store.PrintJobs()["job1"]; !ok {
+		t.Fatal("failed print-job refresh dropped the stored job")
+	}
+}
+
+func TestStoreRefreshLoopWaitsForFirstInterval(t *testing.T) {
+	client := loadedClient()
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+	if got := printerName(t, store, "p1"); got != "Alpha" {
+		t.Fatalf("printer = %q, want the snapshot fill", got)
+	}
+	before := client.snapshotCalls()
+	client.mu.Lock()
+	client.printers = []printago.Printer{{ID: "p1", Name: "Later"}}
+	client.mu.Unlock()
+
+	const interval = 200 * time.Millisecond
+	store.SetRefreshEvery(interval, time.Hour, time.Hour)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go store.Run(runCtx)
+
+	time.Sleep(interval / 5)
+	if got := len(client.snapshotCalls()); got != len(before) {
+		t.Fatalf("calls = %d, want %d before the first interval", got, len(before))
+	}
+	if got := printerName(t, store, "p1"); got != "Alpha" {
+		t.Fatalf("printer = %q before the first interval, want the snapshot", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if printerName(t, store, "p1") == "Later" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := printerName(t, store, "p1"); got != "Later" {
+		t.Fatalf("printer = %q after the short interval, want Later", got)
+	}
+	after := client.snapshotCalls()
+	if callCount(after, "GetMaterials") != callCount(before, "GetMaterials") {
+		t.Fatal("short interval refreshed materials")
+	}
+	if callCount(after, "GetMaterialVariants") != callCount(before, "GetMaterialVariants") {
+		t.Fatal("short interval refreshed material variants")
+	}
+	if callCount(after, "GetPrinters") <= callCount(before, "GetPrinters") {
+		t.Fatal("short interval did not refresh printers")
+	}
+	if callCount(after, "GetPrinterSlots") <= callCount(before, "GetPrinterSlots") {
+		t.Fatal("short interval did not refresh slots")
+	}
+	if callCount(after, "GetPrintJobs") <= callCount(before, "GetPrintJobs") {
+		t.Fatal("short interval did not refresh print jobs")
+	}
+	if callCount(after, "GetPartMaterialAssignments") <= callCount(before, "GetPartMaterialAssignments") {
+		t.Fatal("short interval did not refresh part assignments")
+	}
+}
+
+func TestStoreRefreshLoopRefreshesLongInterval(t *testing.T) {
+	client := loadedClient()
+	store := printago.NewStore(client)
+	store.Connected(context.Background())
+	before := client.snapshotCalls()
+	client.mu.Lock()
+	client.materials = []printago.Material{{ID: "m1", Name: "PETG"}}
+	client.variants = []printago.MaterialVariant{{ID: "v1", MaterialID: "m1", Name: "Black"}}
+	client.mu.Unlock()
+
+	store.SetRefreshEvery(time.Hour, 150*time.Millisecond, time.Hour)
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go store.Run(runCtx)
+
+	time.Sleep(30 * time.Millisecond)
+	if got := materialName(t, store, "m1"); got != "PLA" {
+		t.Fatalf("material = %q before the long interval, want the snapshot", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if materialName(t, store, "m1") == "PETG" && variantName(t, store, "v1") == "Black" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := materialName(t, store, "m1"); got != "PETG" {
+		t.Fatalf("material = %q after the long interval, want PETG", got)
+	}
+	if got := variantName(t, store, "v1"); got != "Black" {
+		t.Fatalf("variant = %q after the long interval, want Black", got)
+	}
+	after := client.snapshotCalls()
+	if callCount(after, "GetPrinters") != callCount(before, "GetPrinters") {
+		t.Fatal("long interval refreshed printers")
+	}
+	if callCount(after, "GetPrintJobs") != callCount(before, "GetPrintJobs") {
+		t.Fatal("long interval refreshed print jobs")
+	}
+}
+
+func TestStoreRefreshLoopStopsWhenContextIsCanceled(t *testing.T) {
+	store := printago.NewStore(loadedClient())
+	store.SetRefreshEvery(time.Hour, time.Hour, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		store.Run(ctx)
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("Run returned before cancel")
+	default:
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestStoreRefreshLoopFailedRefreshDoesNotCallOnChange(t *testing.T) {
+	client := loadedClient()
+	store := printago.NewStore(client)
+	store.Connected(context.Background())
+	client.mu.Lock()
+	client.printersErr = errors.New("printers down")
+	client.slotsErr = errors.New("slots down")
+	client.jobsErr = errors.New("jobs down")
+	client.assignmentErr = map[string]error{"part-1": errors.New("assignments down")}
+	client.materialsErr = errors.New("materials down")
+	client.variantsErr = errors.New("variants down")
+	client.mu.Unlock()
+
+	calls := countChanges(store)
+	store.SetRefreshEvery(40*time.Millisecond, 40*time.Millisecond, time.Hour)
+	before := len(client.snapshotCalls())
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go store.Run(runCtx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(client.snapshotCalls()) == before && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(client.snapshotCalls()) == before {
+		t.Fatal("refresh loop did not run")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d, want 0 after a failed refresh", got)
+	}
+}
+
+func TestStoreRefreshLoopStatusAnnouncesTextChange(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	store := printago.NewStore(loadedClient())
+	clock := newClock(store, start)
+	refreshExcept(store, "")
+	calls := countChanges(store)
+	store.SetRefreshEvery(time.Hour, time.Hour, 15*time.Millisecond)
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		store.Run(runCtx)
+		close(done)
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	if got := calls(); got != 0 {
+		t.Fatalf("OnChange calls = %d, want 0 while the text stays empty", got)
+	}
+	setClock(clock, start.Add(time.Minute+time.Nanosecond))
+	waitCalls(t, calls, 1)
+	if got := store.DataStatusText(); got != dataIsStale {
+		t.Fatalf("DataStatusText = %q, want %q", got, dataIsStale)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if got := calls(); got != 1 {
+		t.Fatalf("OnChange calls = %d, want 1 while the text stays stale", got)
+	}
+
+	before := calls()
+	refreshExcept(store, "")
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q after refresh, want empty", got)
+	}
+	// Six refreshes notify, then the status loop notifies when the text clears.
+	waitCalls(t, calls, before+7)
+	time.Sleep(40 * time.Millisecond)
+	if got := calls(); got != before+7 {
+		t.Fatalf("OnChange calls = %d, want %d after the text cleared", got, before+7)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return")
+	}
+}
+
+func loadedClient() *snapshotClient {
+	partID := "part-1"
+	return &snapshotClient{
+		printers:  []printago.Printer{{ID: "p1", Name: "Alpha"}},
+		slots:     []printago.PrinterSlot{{ID: "s1", PrinterID: "p1"}},
+		materials: []printago.Material{{ID: "m1", Name: "PLA"}},
+		variants:  []printago.MaterialVariant{{ID: "v1", MaterialID: "m1", Name: "White"}},
+		jobs:      []printago.PrintJob{{ID: "job1", PartID: &partID, PartName: "clip"}},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			"part-1": {{ID: "a1", PartID: "part-1", MaterialID: "m1"}},
+		},
+	}
+}
+
+func newClock(store *printago.Store, start time.Time) *atomic.Value {
+	clock := &atomic.Value{}
+	clock.Store(start)
+	store.SetNow(func() time.Time { return clock.Load().(time.Time) })
+	return clock
+}
+
+func setClock(clock *atomic.Value, at time.Time) {
+	clock.Store(at)
+}
+
+func refreshExcept(store *printago.Store, skip string) {
+	ctx := context.Background()
+	if skip != "printers" {
+		store.RefreshPrinters(ctx)
+	}
+	if skip != "printer_slots" {
+		store.RefreshPrinterSlots(ctx)
+	}
+	if skip != "materials" {
+		store.RefreshMaterials(ctx)
+	}
+	if skip != "material_variants" {
+		store.RefreshMaterialVariants(ctx)
+	}
+	if skip != "print_jobs" && skip != "part_build" {
+		store.RefreshPrintJobs(ctx)
+	}
+	if skip != "part_material_assignments" {
+		store.RefreshPartAssignments(ctx)
+	}
+}
+
+func countChanges(store *printago.Store) func() int {
+	var n atomic.Int32
+	store.SetOnChange(func() {
+		n.Add(1)
+	})
+	return func() int { return int(n.Load()) }
+}
+
+func waitCalls(t *testing.T, calls func() int, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if calls() == want {
+			return
+		}
+		if calls() > want {
+			t.Fatalf("OnChange calls = %d, want %d", calls(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("OnChange calls = %d, want %d", calls(), want)
+}
+
+func callCount(calls []snapshotCall, method string) int {
+	n := 0
+	for _, call := range calls {
+		if call.method == method {
+			n++
+		}
+	}
+	return n
+}
+
+func printerName(t *testing.T, store *printago.Store, id string) string {
+	t.Helper()
+	printers, err := store.GetPrinters(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrinters: %v", err)
+	}
+	for _, printer := range printers {
+		if printer.ID == id {
+			return printer.Name
+		}
+	}
+	t.Fatalf("printer %s not stored", id)
+	return ""
+}
+
+func materialName(t *testing.T, store *printago.Store, id string) string {
+	t.Helper()
+	materials, err := store.GetMaterials(context.Background())
+	if err != nil {
+		t.Fatalf("GetMaterials: %v", err)
+	}
+	for _, material := range materials {
+		if material.ID == id {
+			return material.Name
+		}
+	}
+	t.Fatalf("material %s not stored", id)
+	return ""
+}
+
+func variantName(t *testing.T, store *printago.Store, id string) string {
+	t.Helper()
+	variants, err := store.GetMaterialVariants(context.Background())
+	if err != nil {
+		t.Fatalf("GetMaterialVariants: %v", err)
+	}
+	for _, variant := range variants {
+		if variant.ID == id {
+			return variant.Name
+		}
+	}
+	t.Fatalf("variant %s not stored", id)
+	return ""
+}
+
 func startRefresh(t *testing.T, entered <-chan struct{}, refresh func()) <-chan struct{} {
 	t.Helper()
 	done := make(chan struct{})

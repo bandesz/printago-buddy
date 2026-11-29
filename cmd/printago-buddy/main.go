@@ -47,6 +47,7 @@ func main() {
 	})
 
 	go hub.Start(schedCtx)
+	go client.Run(schedCtx)
 	go func() {
 		if runErr := scheduler.Run(schedCtx); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("smart queue scheduler stopped", "error", runErr)
