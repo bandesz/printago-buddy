@@ -71,7 +71,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.5: Getters and cancel
-**Status:** in progress
+**Status:** done — `922da9f`
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -88,7 +88,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.6: Session feeds the store
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/realtime/session.go`, `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
