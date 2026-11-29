@@ -42,7 +42,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.3: REST snapshot while apply is paused
-**Status:** in progress
+**Status:** done — `eb83707`
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
@@ -57,7 +57,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.4: Buffer, then apply after the snapshot
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
