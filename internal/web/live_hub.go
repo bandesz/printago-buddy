@@ -31,8 +31,9 @@ type Hub struct {
 	view         *QueueView
 	succeeded    bool
 	// seq is the next read's start order. applied is the newest start order
-	// whose view was committed. dataStatus is the text of the last
-	// data-status frame queued. All three are guarded by mu.
+	// whose view was committed. dataStatus is the text last queued for the
+	// existing clients. Opening a socket does not move it. All three are
+	// guarded by mu.
 	seq        uint64
 	applied    uint64
 	dataStatus string
@@ -176,7 +177,6 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
 	text := h.server.dataStatusText()
-	h.dataStatus = text
 	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
 		snapshotMessage(h.view),
 		{Type: "data-status", Text: text},

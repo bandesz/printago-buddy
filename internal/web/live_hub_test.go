@@ -153,6 +153,33 @@ func TestLiveHubDataStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("second socket", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}, nil)
+		text := ""
+		fx.hub.server.SetDataStatus(func() string { return text })
+		first := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, first), `{"type":"data-status","text":""}`)
+		if got := hubDataStatus(fx.hub); got != "" {
+			t.Fatalf("dataStatus = %q, want empty after the first socket", got)
+		}
+
+		text = "Data is stale"
+		second := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, second), `{"type":"data-status","text":"Data is stale"}`)
+		if got := hubDataStatus(fx.hub); got != "" {
+			t.Fatalf("dataStatus = %q, want the text last queued for existing clients", got)
+		}
+
+		fx.hub.Refresh(context.Background())
+		got := awaitRawFrames(t, first)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
+			t.Fatalf("frames = %q, want one stale data-status", got)
+		}
+		if status := hubDataStatus(fx.hub); status != "Data is stale" {
+			t.Fatalf("dataStatus = %q, want Data is stale after refresh", status)
+		}
+	})
+
 	t.Run("unknown page", func(t *testing.T) {
 		fx := newLiveFixture(t, &viewClient{}, nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -177,6 +204,12 @@ func TestLiveHubDataStatus(t *testing.T) {
 			t.Fatalf("body = %q, want unknown page", body)
 		}
 	})
+}
+
+func hubDataStatus(h *Hub) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.dataStatus
 }
 
 func assertOpeningStatus(t *testing.T, frames []string, status string) {
