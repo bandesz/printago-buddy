@@ -1,10 +1,12 @@
 package printago
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"path"
+	"sync"
 	"time"
 )
 
@@ -26,7 +28,13 @@ type Store struct {
 	variants    map[string]MaterialVariant
 	assignments map[string]PartMaterialAssignment
 	mqttAt      map[string]time.Time
+	restAt      map[string]time.Time
+	partBuildAt time.Time
+	paused      bool
+	generation  uint64
+	inner       ClientInterface
 	now         func() time.Time
+	mu          sync.Mutex
 }
 
 type fieldChange struct {
@@ -40,8 +48,8 @@ type entityMessage struct {
 	Changes    map[string]map[string]fieldChange `json:"changes"`
 }
 
-// NewStore returns an empty store.
-func NewStore() *Store {
+// NewStore returns an empty store that reads snapshots from inner.
+func NewStore(inner ClientInterface) *Store {
 	return &Store{
 		jobs:        map[string]PrintJob{},
 		printers:    map[string]Printer{},
@@ -50,12 +58,149 @@ func NewStore() *Store {
 		variants:    map[string]MaterialVariant{},
 		assignments: map[string]PartMaterialAssignment{},
 		mqttAt:      map[string]time.Time{},
+		restAt:      map[string]time.Time{},
+		inner:       inner,
 		now:         time.Now,
 	}
 }
 
+// Connected pauses apply, reads each collection outside the lock, and stores
+// every read that succeeded when this call's generation is still current.
+func (s *Store) Connected(ctx context.Context) {
+	s.mu.Lock()
+	s.paused = true
+	s.generation++
+	gen := s.generation
+	s.mu.Unlock()
+
+	printers, printersErr := s.inner.GetPrinters(ctx)
+	slots, slotsErr := s.inner.GetPrinterSlots(ctx)
+	materials, materialsErr := s.inner.GetMaterials(ctx)
+	variants, variantsErr := s.inner.GetMaterialVariants(ctx)
+	jobs, jobsErr := s.inner.GetPrintJobs(ctx)
+
+	var partIDs []string
+	if jobsErr != nil {
+		partIDs = s.storedPartIDs()
+	} else {
+		partIDs = partIDsFromJobs(jobs)
+	}
+	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != gen {
+		return
+	}
+	now := s.now()
+	if printersErr == nil {
+		s.printers = indexByID(printers, func(row Printer) string { return row.ID })
+		s.restAt[printersEntity] = now
+	}
+	if slotsErr == nil {
+		s.slots = indexByID(slots, func(row PrinterSlot) string { return row.ID })
+		s.restAt[printerSlotsEntity] = now
+	}
+	if materialsErr == nil {
+		s.materials = indexByID(materials, func(row Material) string { return row.ID })
+		s.restAt[materialsEntity] = now
+	}
+	if variantsErr == nil {
+		s.variants = indexByID(variants, func(row MaterialVariant) string { return row.ID })
+		s.restAt[materialVariantsEntity] = now
+	}
+	if jobsErr == nil {
+		s.jobs = indexByID(jobs, func(row PrintJob) string { return row.ID })
+		s.restAt[printJobsEntity] = now
+		s.partBuildAt = now
+	}
+	if assignmentsErr == nil {
+		s.assignments = indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID })
+		s.restAt[partAssignmentsEntity] = now
+	}
+	s.paused = false
+}
+
+// ConnectionLost pauses apply and discards an in-flight snapshot.
+func (s *Store) ConnectionLost() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.paused = true
+	s.generation++
+}
+
+// RESTAt returns the last time that collection was stored from REST.
+func (s *Store) RESTAt(collection string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.restAt[collection]
+}
+
+// PartBuildAt returns the last time print jobs were stored from REST.
+func (s *Store) PartBuildAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.partBuildAt
+}
+
+// ApplyPaused reports whether apply is paused.
+func (s *Store) ApplyPaused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+func (s *Store) storedPartIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobs := make([]PrintJob, 0, len(s.jobs))
+	for _, job := range s.jobs {
+		jobs = append(jobs, job)
+	}
+	return partIDsFromJobs(jobs)
+}
+
+func partIDsFromJobs(jobs []PrintJob) []string {
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	for _, job := range jobs {
+		if job.PartID == nil || *job.PartID == "" {
+			continue
+		}
+		id := *job.PartID
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (s *Store) readAssignments(ctx context.Context, partIDs []string) ([]PartMaterialAssignment, error) {
+	assignments := make([]PartMaterialAssignment, 0)
+	for _, id := range partIDs {
+		rows, err := s.inner.GetPartMaterialAssignments(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		assignments = append(assignments, rows...)
+	}
+	return assignments, nil
+}
+
+func indexByID[T any](rows []T, id func(T) string) map[string]T {
+	indexed := make(map[string]T, len(rows))
+	for _, row := range rows {
+		indexed[id(row)] = row
+	}
+	return indexed
+}
+
 // Apply stores one entity message. The topic suffix selects the collection.
 func (s *Store) Apply(topic string, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	suffix := path.Base(topic)
 	switch suffix {
 	case printJobsEntity, printersEntity, printerSlotsEntity, materialsEntity, materialVariantsEntity, partAssignmentsEntity:
