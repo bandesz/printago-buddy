@@ -25,7 +25,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	client := printago.NewCachingClient(printago.NewClient(cfg.APIKey, cfg.StoreID))
+	client := printago.NewStore(printago.NewClient(cfg.APIKey, cfg.StoreID))
 	scheduler := smartqueue.NewScheduler(client, smartqueue.Config{
 		PollInterval: cfg.QueuePollInterval,
 		StateFile:    cfg.SmartQueueStateFile,
@@ -33,7 +33,7 @@ func main() {
 	schedCtx, stopScheduler := context.WithCancel(context.Background())
 
 	session := realtime.NewSession(realtime.NewSessionConfig(cfg.StoreID, cfg.APIKey))
-	session.SetInvalidator(client)
+	session.SetStore(client)
 
 	webSrv, err := web.NewServer(client, scheduler, cfg.WebPort)
 	if err != nil {
@@ -42,7 +42,9 @@ func main() {
 	}
 	hub := web.NewHub(webSrv)
 	scheduler.SetPlanListener(hub.PlanListener())
-	session.SetRefetch(hub.Refresh)
+	client.SetOnChange(func() {
+		hub.Refresh(schedCtx)
+	})
 
 	go hub.Start(schedCtx)
 	go func() {

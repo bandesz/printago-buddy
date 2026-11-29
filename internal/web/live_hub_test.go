@@ -950,6 +950,85 @@ func TestLiveHubFilamentUpsert(t *testing.T) {
 	}
 }
 
+func TestLiveHubApplyPrintJob(t *testing.T) {
+	const (
+		jobID      = "job-mqtt"
+		filament   = "Magenta"
+		previewURL = "https://cdn.example/build-kept.png"
+	)
+	buildThumb := previewURL
+	partThumb := "https://cdn.example/part-kept.png"
+	color := "#CC0000FF"
+	api := &viewClient{
+		jobs: []printago.PrintJob{{
+			ID:                jobID,
+			PartName:          "Clip",
+			Status:            "pending",
+			QueueOrder:        1,
+			Priority:          100,
+			BuildThumbnailURI: &buildThumb,
+			ThumbnailURI:      &partThumb,
+			PartBuild: &printago.PartBuild{
+				ID: "build-1",
+				MaterialAssignments: printago.MaterialAssignments{
+					"0": {{VariantID: "var-magenta", MaterialID: "mat-pla"}},
+				},
+			},
+		}},
+		materials: []printago.Material{{
+			ID: "mat-pla", Name: "PLA Basic", Brand: "Bambu", Type: "PLA",
+		}},
+		variants: []printago.MaterialVariant{{
+			ID: "var-magenta", MaterialID: "mat-pla", Name: filament, Color: &color,
+		}},
+	}
+	store := printago.NewStore(api)
+	store.Connected(context.Background())
+
+	stub := &stubScheduler{}
+	srv := newSwitchServer(t, store, stub)
+	hub := NewHub(srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go hub.Start(ctx)
+	ts := httptest.NewServer(srv.routes())
+	t.Cleanup(ts.Close)
+	fx := &liveFixture{stub: stub, hub: hub, srv: ts}
+
+	_, frames := fx.dial(t)
+	snap := awaitLive(t, frames)
+	assertSnapshotContains(t, snap, `id="job-`+jobID+`"`, filament, `src="`+previewURL+`"`)
+
+	payload := `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {"job-mqtt": {"id": "job-mqtt", "partName": "Hook"}},
+		"changes": {}
+	}`
+	if err := store.Apply("stores/store-1/entities/print_jobs", []byte(payload)); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	fx.hub.Refresh(context.Background())
+
+	got := awaitFrames(t, frames)
+	upsert, ok := liveFrame(got, "upsert", jobID)
+	if !ok {
+		t.Fatalf("frames = %#v, want an upsert for %s", got, jobID)
+	}
+	if !strings.Contains(upsert.HTML, filament) {
+		t.Fatalf("upsert lost the filament label:\n%s", upsert.HTML)
+	}
+	if !strings.Contains(upsert.HTML, `src="`+previewURL+`"`) {
+		t.Fatalf("upsert lost the preview URL:\n%s", upsert.HTML)
+	}
+	if strings.Contains(upsert.HTML, partThumb) {
+		t.Fatalf("upsert preview is not the kept build thumbnail:\n%s", upsert.HTML)
+	}
+	if !strings.Contains(upsert.HTML, "Hook") || strings.Contains(upsert.HTML, ">Clip<") {
+		t.Fatalf("upsert part name:\n%s", upsert.HTML)
+	}
+}
+
 func TestLiveHubPlanErrorSnapshot(t *testing.T) {
 	api := &viewClient{jobs: []printago.PrintJob{liveJob("job-plan", "Planned")}}
 	plan := &smartqueue.Plan{Rows: map[string]smartqueue.Row{
