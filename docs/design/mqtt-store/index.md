@@ -7,7 +7,7 @@ Buddy keeps one in-memory store of the Printago collections it reads. MQTT entit
 This design supersedes the live-updates decisions that entity messages only refetch REST and that `CachingClient.Invalidate` runs before that refetch. Completed live-updates flows for the socket, the forms, and the row diff stay in force. Where this directory and `docs/design/live-updates/` disagree about entity messages, cache invalidation, or `#data-status`, this directory wins.
 
 ## Implementation status
-**Status:** in progress — Batch 2 of 3
+**Status:** in progress — Batch 3 of 3
 
 ## Read this first
 

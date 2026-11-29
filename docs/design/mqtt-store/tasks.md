@@ -119,7 +119,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ## Batch 2: Background refresh
-**Status:** in progress
+**Status:** done
 **Scope:** In-place refresh, the stale clock, and removal of the old cache. Excludes: the HTML element and the socket frame.
 
 ### Task 2.1: Refresh merge
@@ -138,7 +138,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 2.2: Refresh loops and stale text
-**Status:** in progress
+**Status:** done — `665c1e6`
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`, `cmd/printago-buddy/main.go`
 - TDD: yes
 - UI flow: Flow 4
@@ -154,7 +154,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 2.3: Remove CachingClient
-**Status:** pending
+**Status:** done — `2e1512c`
 - Files: Delete `internal/printago/caching_client.go`, `internal/printago/caching_client_test.go`. Modify any remaining production caller.
 - TDD: no
 - UI flow: N/A
@@ -167,11 +167,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ## Batch 3: Stale line
-**Status:** pending
+**Status:** in progress
 **Scope:** The status element, the socket frame, and `AGENTS.md`. Excludes: any further MQTT topic.
 
 ### Task 3.1: Script applies the data-status frame
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/live_diff.go`, `internal/web/templates/live.js`, `internal/web/live_diff_test.go`, `internal/web/live_script_test.go`
 - TDD: yes
 - UI flow: Flow 1, Flow 4
