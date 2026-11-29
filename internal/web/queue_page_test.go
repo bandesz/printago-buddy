@@ -121,6 +121,49 @@ func TestQueuePageJobLoadError(t *testing.T) {
 	if strings.Contains(html, `id="job-`) || strings.Contains(html, "<table>") {
 		t.Fatalf("load error rendered a job table:\n%s", html)
 	}
+	assertDataStatus(t, html, "")
+}
+
+func TestQueuePageDataStatusFresh(t *testing.T) {
+	api := &viewClient{jobs: []printago.PrintJob{{ID: "job-1", PartName: "Widget"}}}
+	srv := newViewServer(t, api, nil)
+	srv.SetDataStatus(func() string { return "" })
+	html := renderQueue(t, srv)
+	assertConnecting(t, html)
+	assertDataStatus(t, html, "")
+	if !strings.Contains(html, `id="job-job-1"`) {
+		t.Fatalf("table missing:\n%s", html)
+	}
+
+	t.Run("nil function", func(t *testing.T) {
+		page := newViewServer(t, api, nil)
+		page.SetDataStatus(nil)
+		got := renderQueue(t, page)
+		assertConnecting(t, got)
+		assertDataStatus(t, got, "")
+	})
+}
+
+func TestQueuePageDataStatusEmptyQueue(t *testing.T) {
+	srv := newViewServer(t, &viewClient{}, nil)
+	srv.SetDataStatus(func() string { return "" })
+	html := renderQueue(t, srv)
+	if !strings.Contains(html, "No pending print jobs.") {
+		t.Fatalf("empty queue text missing:\n%s", html)
+	}
+	assertConnecting(t, html)
+	assertDataStatus(t, html, "")
+}
+
+func TestQueuePageDataStatusStale(t *testing.T) {
+	srv := newViewServer(t, &viewClient{}, nil)
+	srv.SetDataStatus(func() string { return "Data is stale" })
+	html := renderQueue(t, srv)
+	if !strings.Contains(html, "No pending print jobs.") {
+		t.Fatalf("empty queue text missing:\n%s", html)
+	}
+	assertConnecting(t, html)
+	assertDataStatus(t, html, "Data is stale")
 }
 
 func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
@@ -589,6 +632,28 @@ func newQueuePage(t *testing.T, api *recordingClient) (*Server, *smartqueue.Sche
 		t.Fatal(err)
 	}
 	return srv, sched
+}
+
+func assertDataStatus(t *testing.T, pageHTML, text string) {
+	t.Helper()
+	const live = `<span id="live-status">Connecting…</span>`
+	i := strings.Index(pageHTML, live)
+	if i < 0 {
+		t.Fatalf("#live-status missing:\n%s", pageHTML)
+	}
+	after := strings.TrimLeft(pageHTML[i+len(live):], " \t\r\n")
+	want := `<span id="data-status">` + html.EscapeString(text) + `</span>`
+	if !strings.HasPrefix(after, want) {
+		shown := after
+		if len(shown) > 120 {
+			shown = shown[:120]
+		}
+		t.Fatalf("markup after #live-status = %q, want prefix %q", shown, want)
+	}
+	liveRegion := outerElementByID(t, pageHTML, "queue-live")
+	if strings.Contains(liveRegion, `id="data-status"`) {
+		t.Fatalf("#data-status is inside #queue-live:\n%s", liveRegion)
+	}
 }
 
 func assertConnecting(t *testing.T, html string) {

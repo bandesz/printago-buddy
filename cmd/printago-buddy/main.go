@@ -40,6 +40,7 @@ func main() {
 		slog.Error("failed to create web server", "error", err)
 		os.Exit(1)
 	}
+	webSrv.SetDataStatus(client.DataStatusText)
 	hub := web.NewHub(webSrv)
 	scheduler.SetPlanListener(hub.PlanListener())
 	client.SetOnChange(func() {

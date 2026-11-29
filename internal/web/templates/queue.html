@@ -106,7 +106,10 @@
             <button type="submit" class="btn-smart-queue">Save</button>
         </form>
     </div>
-    <span id="live-status">Connecting…</span>
+    <span style="display:flex; align-items:center; gap:16px;">
+        <span id="live-status">Connecting…</span>
+        <span id="data-status">{{.DataStatus}}</span>
+    </span>
 </div>
 
 {{if .QueueLive}}

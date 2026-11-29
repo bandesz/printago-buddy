@@ -29,11 +29,12 @@ type queueScheduler interface {
 
 // Server serves the Printago Buddy web UI.
 type Server struct {
-	client    printago.ClientInterface
-	scheduler queueScheduler
-	port      int
-	queueTmpl *template.Template
-	hub       *Hub
+	client     printago.ClientInterface
+	scheduler  queueScheduler
+	port       int
+	queueTmpl  *template.Template
+	hub        *Hub
+	dataStatus func() string
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any
@@ -66,6 +67,19 @@ func NewServer(client printago.ClientInterface, scheduler *smartqueue.Scheduler,
 		stored = scheduler
 	}
 	return &Server{client: client, scheduler: stored, port: port, queueTmpl: queueTmpl}, nil
+}
+
+// SetDataStatus stores the function the queue page reads for #data-status.
+// A nil function yields an empty string.
+func (s *Server) SetDataStatus(fn func() string) {
+	s.dataStatus = fn
+}
+
+func (s *Server) dataStatusText() string {
+	if s.dataStatus == nil {
+		return ""
+	}
+	return s.dataStatus()
 }
 
 // Start registers routes and blocks serving HTTP on the configured port.

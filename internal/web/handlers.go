@@ -18,9 +18,10 @@ import (
 )
 
 type queuePageData struct {
-	Page      string
-	HalfLife  string
-	QueueLive template.HTML
+	Page       string
+	HalfLife   string
+	QueueLive  template.HTML
+	DataStatus string
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -37,9 +38,10 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 
 	view := s.BuildQueueView(ctx, nil)
 	data := queuePageData{
-		Page:      "queue",
-		HalfLife:  s.halfLifeText(),
-		QueueLive: template.HTML(applyQueryError(view.SnapshotHTML, r.URL.Query().Get("error"), view.Banner)), //nolint:gosec // query is escaped in applyQueryError; the rest is escaped template output
+		Page:       "queue",
+		HalfLife:   s.halfLifeText(),
+		QueueLive:  template.HTML(applyQueryError(view.SnapshotHTML, r.URL.Query().Get("error"), view.Banner)), //nolint:gosec // query is escaped in applyQueryError; the rest is escaped template output
+		DataStatus: s.dataStatusText(),
 	}
 	s.render(w, s.queueTmpl, data)
 }
