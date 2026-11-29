@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -18,7 +19,6 @@ import (
 const (
 	dialURL                     = "mqtts://realtime.printago.io:8883"
 	clientIDKeyLen              = 24
-	defaultCoalesceWindow       = 200 * time.Millisecond
 	defaultConnectRetryInterval = 5 * time.Second
 )
 
@@ -93,13 +93,25 @@ func subscriptions(storeID string) []Subscription {
 type MessageClass int
 
 const (
-	// MessageNone is a stored printer stat or an ignored topic. It does not refetch.
+	// MessageNone is a stored printer stat or an ignored topic.
 	MessageNone MessageClass = iota
 	// MessageDrop is an empty payload, invalid JSON, or a printer-stats object without printerId.
 	MessageDrop
-	// MessageRefetch is one of the six entity topics.
-	MessageRefetch
+	// MessageEntity is one of the six entity topics.
+	MessageEntity
 )
+
+// BrokerTLSConfig is the MQTT dial TLS config. REST keeps the default TLS config.
+func BrokerTLSConfig() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true} //nolint:gosec // G402: realtime.printago.io certificate expired; MQTT dial only.
+}
+
+// Store receives broker connection state and entity payloads.
+type Store interface {
+	Connected(context.Context)
+	ConnectionLost()
+	Enqueue(topic string, payload []byte)
+}
 
 // PrinterStat is the latest printer-stats object for one printer.
 type PrinterStat struct {
@@ -115,14 +127,10 @@ type PrinterStat struct {
 type Session struct {
 	cfg SessionConfig
 
-	mu             sync.Mutex
-	stats          map[string]PrinterStat
-	invalidator    Invalidator
-	refetch        func(context.Context)
-	coalesceWindow time.Duration
-	connectRetry   time.Duration
-	runCtx         context.Context
-	timer          *time.Timer
+	mu           sync.Mutex
+	stats        map[string]PrinterStat
+	store        Store
+	connectRetry time.Duration
 }
 
 // NewSession starts a session using the store subscriptions in cfg.
@@ -130,10 +138,10 @@ func NewSession(cfg SessionConfig) *Session {
 	return &Session{cfg: cfg}
 }
 
-// ClassifyMessage stores a printer stat or reports a refetch or a drop.
+// ClassifyMessage stores a printer stat or reports an entity message or a drop.
 func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	if s.entityTopic(topic) {
-		return MessageRefetch
+		return MessageEntity
 	}
 	if !s.printerStatsTopic(topic) {
 		return MessageNone
@@ -188,31 +196,23 @@ func (s *Session) printerStatsTopic(topic string) bool {
 	return false
 }
 
-// Invalidator drops cached REST reads before a refetch.
+// Invalidator is retained so existing callers compile. The session does not call Invalidate.
 type Invalidator interface {
 	Invalidate()
 }
 
-// SetInvalidator installs the cache invalidator Run calls before refetch.
-func (s *Session) SetInvalidator(invalidator Invalidator) {
+// SetStore installs the store Run feeds.
+func (s *Session) SetStore(store Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.invalidator = invalidator
+	s.store = store
 }
 
-// SetRefetch installs the function Run calls after Invalidate.
-func (s *Session) SetRefetch(refetch func(context.Context)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refetch = refetch
-}
+// SetInvalidator remains so existing callers compile. The session does not call Invalidate.
+func (s *Session) SetInvalidator(Invalidator) {}
 
-// SetCoalesceWindow overrides the production coalesce window for tests.
-func (s *Session) SetCoalesceWindow(window time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.coalesceWindow = window
-}
+// SetRefetch remains so existing callers compile. The session does not refetch.
+func (s *Session) SetRefetch(func(context.Context)) {}
 
 // SetConnectRetryInterval overrides the production connect-retry interval for tests.
 func (s *Session) SetConnectRetryInterval(interval time.Duration) {
@@ -221,15 +221,10 @@ func (s *Session) SetConnectRetryInterval(interval time.Duration) {
 	s.connectRetry = interval
 }
 
-// Run connects to the broker and refetches after coalesced entity messages.
+// Run connects to the broker and feeds entity messages to the store.
 // It returns ctx.Err() when ctx is canceled. A dial error is retried until then.
 func (s *Session) Run(ctx context.Context, dialer mqtt.OpenConnectionFunc) error {
-	s.mu.Lock()
-	s.runCtx = ctx
-	s.mu.Unlock()
-	defer s.stopRefetch()
-
-	client := mqtt.NewClient(s.clientOptions(dialer))
+	client := mqtt.NewClient(s.clientOptions(ctx, dialer))
 	token := client.Connect()
 	defer client.Disconnect(0)
 
@@ -248,7 +243,7 @@ func (s *Session) Run(ctx context.Context, dialer mqtt.OpenConnectionFunc) error
 	return ctx.Err()
 }
 
-func (s *Session) clientOptions(dialer mqtt.OpenConnectionFunc) *mqtt.ClientOptions {
+func (s *Session) clientOptions(ctx context.Context, dialer mqtt.OpenConnectionFunc) *mqtt.ClientOptions {
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(s.cfg.DialURL)
 	opts.SetClientID(s.cfg.ClientID)
@@ -259,11 +254,18 @@ func (s *Session) clientOptions(dialer mqtt.OpenConnectionFunc) *mqtt.ClientOpti
 	opts.SetConnectRetry(true)
 	opts.SetConnectRetryInterval(s.connectRetryInterval())
 	opts.SetOrderMatters(false)
+	opts.SetTLSConfig(BrokerTLSConfig())
 	opts.SetOnConnectHandler(func(client mqtt.Client) {
 		s.subscribe(client)
+		if store := s.currentStore(); store != nil {
+			store.Connected(ctx)
+		}
 	})
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
 		slog.Error("mqtt: broker connection lost", "error", err)
+		if store := s.currentStore(); store != nil {
+			store.ConnectionLost()
+		}
 	})
 	opts.SetConnectionNotificationHandler(func(_ mqtt.Client, notification mqtt.ConnectionNotification) {
 		failed, ok := notification.(mqtt.ConnectionNotificationBrokerFailed)
@@ -306,54 +308,21 @@ func (s *Session) subscribe(client mqtt.Client) {
 	}
 }
 
+func (s *Session) currentStore() Store {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store
+}
+
 func (s *Session) handleMessage(topic string, payload []byte) {
 	switch s.ClassifyMessage(topic, payload) {
-	case MessageRefetch:
-		s.scheduleRefetch()
+	case MessageEntity:
+		if store := s.currentStore(); store != nil {
+			store.Enqueue(topic, payload)
+		}
 	case MessageDrop:
 		slog.Warn("mqtt: dropped message", "topic", topic)
 	case MessageNone:
-	}
-}
-
-func (s *Session) scheduleRefetch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.timer != nil {
-		return
-	}
-	window := s.coalesceWindow
-	if window <= 0 {
-		window = defaultCoalesceWindow
-	}
-	s.timer = time.AfterFunc(window, s.fireRefetch)
-}
-
-func (s *Session) fireRefetch() {
-	s.mu.Lock()
-	s.timer = nil
-	invalidator := s.invalidator
-	refetch := s.refetch
-	ctx := s.runCtx
-	s.mu.Unlock()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if invalidator != nil {
-		invalidator.Invalidate()
-	}
-	if refetch != nil {
-		refetch(ctx)
-	}
-}
-
-func (s *Session) stopRefetch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.runCtx = nil
-	if s.timer != nil {
-		s.timer.Stop()
-		s.timer = nil
 	}
 }
 

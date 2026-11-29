@@ -150,8 +150,8 @@ func TestClassifyMessage(t *testing.T) {
 		}
 		body := []byte(`{"printerId":"p9","state":"idle","isOnline":false,"receivedAt":"x","expiresAt":"y"}`)
 		for _, topic := range topics {
-			if got := s.ClassifyMessage(topic, body); got != realtime.MessageRefetch {
-				t.Errorf("%s class = %v, want refetch", topic, got)
+			if got := s.ClassifyMessage(topic, body); got != realtime.MessageEntity {
+				t.Errorf("%s class = %v, want entity", topic, got)
 			}
 		}
 		stats := s.PrinterStats()
@@ -167,8 +167,8 @@ func TestClassifyMessage(t *testing.T) {
 		s := testSession()
 		s.ClassifyMessage(printerStatsTopic, printing)
 		got := s.ClassifyMessage("stores/store-42/entities/parts", []byte(`{"printerId":"p9","state":"idle","isOnline":true,"receivedAt":"a","expiresAt":"b"}`))
-		if got == realtime.MessageRefetch {
-			t.Fatal("parts topic requested a refetch")
+		if got == realtime.MessageEntity {
+			t.Fatal("parts topic classified as an entity")
 		}
 		stats := s.PrinterStats()
 		if _, ok := stats["p9"]; ok || len(stats) != 1 || stats["p1"].PrinterID != "p1" {
@@ -180,7 +180,7 @@ func TestClassifyMessage(t *testing.T) {
 func TestPrinterStats(t *testing.T) {
 	s := testSession()
 	payload := []byte(`{"printerId":"p1","state":"printing","isOnline":true,"receivedAt":"t1","expiresAt":"t2"}`)
-	if got := s.ClassifyMessage("stores/store-42/printer-stats/p1", payload); got == realtime.MessageRefetch || got == realtime.MessageDrop {
+	if got := s.ClassifyMessage("stores/store-42/printer-stats/p1", payload); got == realtime.MessageEntity || got == realtime.MessageDrop {
 		t.Fatalf("ClassifyMessage() = %v, want a stored printer stat", got)
 	}
 
@@ -226,7 +226,51 @@ func TestPrinterStats(t *testing.T) {
 	}
 }
 
-func TestCoalescedRefetch(t *testing.T) {
+func TestBrokerTLSConfig(t *testing.T) {
+	cfg := realtime.BrokerTLSConfig()
+	if cfg == nil || !cfg.InsecureSkipVerify {
+		t.Errorf("BrokerTLSConfig().InsecureSkipVerify = false, want true")
+	}
+
+	s := testSession()
+	var mu sync.Mutex
+	var saw, skip bool
+	dialer := func(_ *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
+		mu.Lock()
+		saw = true
+		skip = opts.TLSConfig != nil && opts.TLSConfig.InsecureSkipVerify
+		mu.Unlock()
+		return nil, errors.New("dial failed")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := goRun(t, ctx, cancel, s, dialer)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ok := saw
+		mu.Unlock()
+		if ok {
+			break
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("Run returned %v before dial", err)
+		default:
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !saw {
+		t.Fatal("timed out waiting for dial")
+	}
+	if !skip {
+		t.Error("clientOptions TLSConfig.InsecureSkipVerify = false, want BrokerTLSConfig")
+	}
+}
+
+func TestSessionRun(t *testing.T) {
 	logs := captureLogs(t)
 	const storeID = "store-42"
 	const printerStatsTopic = "stores/store-42/printer-stats/p1"
@@ -234,56 +278,66 @@ func TestCoalescedRefetch(t *testing.T) {
 	printing := []byte(`{"printerId":"p1","state":"printing","isOnline":true,"receivedAt":"t1","expiresAt":"t2"}`)
 	wantTopics := subscriptionTopics(storeID)
 
-	t.Run("entitySignals", func(t *testing.T) {
-		const window = 100 * time.Millisecond
+	t.Run("entityEnqueue", func(t *testing.T) {
 		rec := &callRecorder{}
+		store := &recordingStore{}
 		s := testSession()
-		s.SetCoalesceWindow(window)
 		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
+		s.SetStore(store)
 
+		jobPayload := []byte(`{"id":"job1"}`)
+		printerPayload := []byte(`{"id":"printer1"}`)
 		broker := newFakeBroker(t, nil)
 		broker.pubs = []mqttPub{
-			{topic: "stores/store-42/entities/print_jobs", payload: []byte(`{}`)},
-			{topic: "stores/store-42/entities/printers", payload: []byte(`{}`)},
+			{topic: "stores/store-42/entities/print_jobs", payload: jobPayload},
+			{topic: partsTopic, payload: []byte(`{"id":"part1"}`)},
+			{topic: "stores/store-42/entities/printers", payload: printerPayload},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := goRun(t, ctx, cancel, s, broker.dial)
 
 		select {
 		case err := <-errCh:
-			t.Fatalf("Run returned %v before the coalesced refetch", err)
+			t.Fatalf("Run returned %v before entity messages were written", err)
 		case <-broker.published:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for entity messages to be written")
 		}
+		waitEnqueues(t, store, 2)
+		time.Sleep(50 * time.Millisecond)
 
-		delivered := time.Now()
-		deadline := delivered.Add(window - 20*time.Millisecond)
-		for time.Now().Before(deadline) {
-			if rec.refetchCount() != 0 {
-				t.Fatalf("refetch ran %s after delivery, before the %s window", time.Since(delivered), window)
+		got := store.enqueues()
+		if len(got) != 2 {
+			t.Fatalf("enqueues = %d, want one Enqueue per entity message and none for parts", len(got))
+		}
+		byTopic := make(map[string]string, len(got))
+		for _, msg := range got {
+			if msg.topic == partsTopic {
+				t.Fatalf("enqueued %s", partsTopic)
 			}
-			time.Sleep(5 * time.Millisecond)
+			byTopic[msg.topic] = string(msg.payload)
 		}
-		waitRefetch(t, rec, 1)
-		if elapsed := time.Since(delivered); elapsed < window-20*time.Millisecond {
-			t.Fatalf("refetch ran after %s, want the %s window to elapse", elapsed, window)
+		if byTopic["stores/store-42/entities/print_jobs"] != string(jobPayload) {
+			t.Fatalf("print_jobs payload = %s, want %s", byTopic["stores/store-42/entities/print_jobs"], jobPayload)
 		}
-		time.Sleep(window)
-		if got := rec.snapshot(); len(got) != 2 || got[0] != "invalidate" || got[1] != "refetch" {
-			t.Fatalf("calls = %v, want one invalidate before one refetch", got)
+		if byTopic["stores/store-42/entities/printers"] != string(printerPayload) {
+			t.Fatalf("printers payload = %s, want %s", byTopic["stores/store-42/entities/printers"], printerPayload)
+		}
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Fatalf("calls = %v, want no invalidate or refetch", calls)
 		}
 	})
 
 	t.Run("printerStats", func(t *testing.T) {
-		const window = 30 * time.Millisecond
 		rec := &callRecorder{}
+		store := &recordingStore{}
 		s := testSession()
-		s.SetCoalesceWindow(window)
 		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
+		s.SetStore(store)
 
+		second := []byte(`{"printerId":"p1","state":"idle","isOnline":false,"receivedAt":"t3","expiresAt":"t4"}`)
 		broker := newFakeBroker(t, nil)
 		broker.pubs = []mqttPub{{topic: printerStatsTopic, payload: printing}}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -297,10 +351,60 @@ func TestCoalescedRefetch(t *testing.T) {
 			t.Fatal("timed out waiting for the printer-stats message")
 		}
 		waitStat(t, s, "p1", "printing")
-		time.Sleep(window + 40*time.Millisecond)
-		if got := rec.snapshot(); len(got) != 0 {
-			t.Fatalf("calls = %v, want no refetch for printer-stats", got)
+		if err := broker.publish(mqttPub{topic: printerStatsTopic, payload: second}); err != nil {
+			t.Fatalf("publish replacement stat: %v", err)
 		}
+		waitStat(t, s, "p1", "idle")
+		stat := s.PrinterStats()["p1"]
+		if stat.State != "idle" || stat.PrinterID != "p1" || stat.IsOnline || stat.ReceivedAt != "t3" || stat.ExpiresAt != "t4" {
+			t.Fatalf("stat = %+v, want the later printer-stats payload to replace p1", stat)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := store.enqueues(); len(got) != 0 {
+			t.Fatalf("enqueues = %+v, want printer-stats kept off the store", got)
+		}
+		if got := rec.snapshot(); len(got) != 0 {
+			t.Fatalf("calls = %v, want no invalidate or refetch for printer-stats", got)
+		}
+	})
+
+	t.Run("connectedAfterSubscribe", func(t *testing.T) {
+		type runKey struct{}
+		store := &recordingStore{}
+		s := testSession()
+		s.SetStore(store)
+		broker := newFakeBroker(t, nil)
+		store.broker = broker
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), runKey{}, "session"))
+		errCh := goRun(t, ctx, cancel, s, broker.dial)
+
+		waitConnected(t, errCh, store, 1)
+		ctxs := store.contexts()
+		if len(ctxs) != 1 || ctxs[0].Value(runKey{}) != "session" {
+			t.Fatalf("Connected context value = %v, want the Run context", ctxs)
+		}
+		if subs := store.subsAtConnect(); len(subs) != 1 || subs[0] < 1 {
+			t.Fatalf("subscribe packets at Connected = %v, want Connected after subscribe", subs)
+		}
+		if store.lostCount() != 0 {
+			t.Fatalf("ConnectionLost count = %d, want 0 before the connection drops", store.lostCount())
+		}
+	})
+
+	t.Run("connectionLost", func(t *testing.T) {
+		store := &recordingStore{}
+		s := testSession()
+		s.SetStore(store)
+		broker := newFakeBroker(t, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := goRun(t, ctx, cancel, s, broker.dial)
+
+		waitConnected(t, errCh, store, 1)
+		if store.lostCount() != 0 {
+			t.Fatalf("ConnectionLost count = %d before the drop", store.lostCount())
+		}
+		broker.closeServer()
+		waitLost(t, errCh, store, 1)
 	})
 
 	t.Run("cancel", func(t *testing.T) {
@@ -435,10 +539,11 @@ func TestCoalescedRefetch(t *testing.T) {
 	t.Run("dropped", func(t *testing.T) {
 		logs.reset()
 		rec := &callRecorder{}
+		store := &recordingStore{}
 		s := testSession()
-		s.SetCoalesceWindow(30 * time.Millisecond)
 		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
+		s.SetStore(store)
 
 		broker := newFakeBroker(t, nil)
 		broker.pubs = []mqttPub{
@@ -481,7 +586,10 @@ func TestCoalescedRefetch(t *testing.T) {
 			t.Fatal("ignored topic stored a printer stat")
 		}
 		if got := rec.snapshot(); len(got) != 0 {
-			t.Fatalf("calls = %v, want no refetch for drops or an ignored topic", got)
+			t.Fatalf("calls = %v, want no invalidate or refetch for drops or an ignored topic", got)
+		}
+		if got := store.enqueues(); len(got) != 0 {
+			t.Fatalf("enqueues = %+v, want none for drops or %s", got, partsTopic)
 		}
 	})
 }
@@ -515,14 +623,77 @@ func (r *callRecorder) snapshot() []string {
 	return out
 }
 
-func (r *callRecorder) refetchCount() int {
-	n := 0
-	for _, event := range r.snapshot() {
-		if event == "refetch" {
-			n++
-		}
+type enqueuedMessage struct {
+	topic   string
+	payload []byte
+}
+
+type recordingStore struct {
+	mu     sync.Mutex
+	ctxs   []context.Context
+	subs   []int32
+	lost   int
+	queued []enqueuedMessage
+	broker *fakeBroker
+}
+
+func (r *recordingStore) Connected(ctx context.Context) {
+	var subs int32
+	if r.broker != nil {
+		subs = r.broker.subscribePackets.Load()
 	}
-	return n
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ctxs = append(r.ctxs, ctx)
+	r.subs = append(r.subs, subs)
+}
+
+func (r *recordingStore) ConnectionLost() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lost++
+}
+
+func (r *recordingStore) Enqueue(topic string, payload []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.queued = append(r.queued, enqueuedMessage{topic: topic, payload: append([]byte(nil), payload...)})
+}
+
+func (r *recordingStore) contexts() []context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]context.Context, len(r.ctxs))
+	copy(out, r.ctxs)
+	return out
+}
+
+func (r *recordingStore) subsAtConnect() []int32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]int32, len(r.subs))
+	copy(out, r.subs)
+	return out
+}
+
+func (r *recordingStore) lostCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lost
+}
+
+func (r *recordingStore) connectedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.ctxs)
+}
+
+func (r *recordingStore) enqueues() []enqueuedMessage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]enqueuedMessage, len(r.queued))
+	copy(out, r.queued)
+	return out
 }
 
 type ctxWithErr struct {
@@ -575,16 +746,50 @@ func subscriptionTopics(storeID string) []string {
 	return topics
 }
 
-func waitRefetch(t *testing.T, rec *callRecorder, n int) {
+func waitEnqueues(t *testing.T, store *recordingStore, n int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if rec.refetchCount() >= n {
+		if len(store.enqueues()) >= n {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("refetch count = %d, want %d; calls = %v", rec.refetchCount(), n, rec.snapshot())
+	t.Fatalf("enqueues = %d, want %d (%+v)", len(store.enqueues()), n, store.enqueues())
+}
+
+func waitConnected(t *testing.T, errCh <-chan error, store *recordingStore, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-errCh:
+			t.Fatalf("Run returned %v before Connected", err)
+		default:
+		}
+		if store.connectedCount() >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("Connected count = %d, want %d", store.connectedCount(), n)
+}
+
+func waitLost(t *testing.T, errCh <-chan error, store *recordingStore, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-errCh:
+			t.Fatalf("Run returned %v before ConnectionLost", err)
+		default:
+		}
+		if store.lostCount() >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("ConnectionLost count = %d, want %d", store.lostCount(), n)
 }
 
 func waitStat(t *testing.T, s *realtime.Session, id, state string) {
@@ -682,14 +887,16 @@ type fakeBroker struct {
 	reconnect bool
 	pubs      []mqttPub
 
-	mu         sync.Mutex
-	auto       bool
-	retry      bool
-	clean      bool
-	interval   time.Duration
-	server     string
-	sawOptions bool
-	subCount   int
+	mu               sync.Mutex
+	auto             bool
+	retry            bool
+	clean            bool
+	interval         time.Duration
+	server           string
+	serverConn       net.Conn
+	sawOptions       bool
+	subCount         int
+	subscribePackets atomic.Int32
 
 	subscribed chan subscribedRound
 	published  chan struct{}
@@ -721,9 +928,34 @@ func (b *fakeBroker) dial(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, erro
 		}
 	}
 	b.mu.Unlock()
-	client, server := net.Pipe()
-	go b.serve(server)
+	client, conn := net.Pipe()
+	b.mu.Lock()
+	b.serverConn = conn
+	b.mu.Unlock()
+	go b.serve(conn)
 	return client, nil
+}
+
+func (b *fakeBroker) closeServer() {
+	b.mu.Lock()
+	conn := b.serverConn
+	b.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func (b *fakeBroker) publish(pub mqttPub) error {
+	b.mu.Lock()
+	conn := b.serverConn
+	b.mu.Unlock()
+	if conn == nil {
+		return errors.New("broker has no connection")
+	}
+	pkt := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	pkt.TopicName = pub.topic
+	pkt.Payload = pub.payload
+	return pkt.Write(conn)
 }
 
 func (b *fakeBroker) options() (auto, retry, clean bool, interval time.Duration, server string) {
@@ -756,6 +988,7 @@ func (b *fakeBroker) serve(conn net.Conn) {
 		if !ok {
 			continue
 		}
+		b.subscribePackets.Add(1)
 		reply := packets.NewControlPacket(packets.Suback).(*packets.SubackPacket)
 		reply.MessageID = sub.MessageID
 		reply.ReturnCodes = make([]byte, len(sub.Topics))
