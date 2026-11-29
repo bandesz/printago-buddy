@@ -282,7 +282,6 @@ func TestSessionRun(t *testing.T) {
 		rec := &callRecorder{}
 		store := &recordingStore{}
 		s := testSession()
-		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
 		s.SetStore(store)
 
@@ -333,7 +332,6 @@ func TestSessionRun(t *testing.T) {
 		rec := &callRecorder{}
 		store := &recordingStore{}
 		s := testSession()
-		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
 		s.SetStore(store)
 
@@ -541,7 +539,6 @@ func TestSessionRun(t *testing.T) {
 		rec := &callRecorder{}
 		store := &recordingStore{}
 		s := testSession()
-		s.SetInvalidator(invalidateFunc(rec.invalidate))
 		s.SetRefetch(rec.refetch)
 		s.SetStore(store)
 
@@ -594,19 +591,9 @@ func TestSessionRun(t *testing.T) {
 	})
 }
 
-type invalidateFunc func()
-
-func (f invalidateFunc) Invalidate() { f() }
-
 type callRecorder struct {
 	mu     sync.Mutex
 	events []string
-}
-
-func (r *callRecorder) invalidate() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.events = append(r.events, "invalidate")
 }
 
 func (r *callRecorder) refetch(context.Context) {

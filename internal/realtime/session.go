@@ -196,20 +196,12 @@ func (s *Session) printerStatsTopic(topic string) bool {
 	return false
 }
 
-// Invalidator is retained so existing callers compile. The session does not call Invalidate.
-type Invalidator interface {
-	Invalidate()
-}
-
 // SetStore installs the store Run feeds.
 func (s *Session) SetStore(store Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.store = store
 }
-
-// SetInvalidator remains so existing callers compile. The session does not call Invalidate.
-func (s *Session) SetInvalidator(Invalidator) {}
 
 // SetRefetch remains so existing callers compile. The session does not refetch.
 func (s *Session) SetRefetch(func(context.Context)) {}
