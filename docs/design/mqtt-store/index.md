@@ -7,7 +7,8 @@ Buddy keeps one in-memory store of the Printago collections it reads. MQTT entit
 This design supersedes the live-updates decisions that entity messages only refetch REST and that `CachingClient.Invalidate` runs before that refetch. Completed live-updates flows for the socket, the forms, and the row diff stay in force. Where this directory and `docs/design/live-updates/` disagree about entity messages, cache invalidation, or `#data-status`, this directory wins.
 
 ## Implementation status
-**Status:** in progress — implementation review
+**Status:** complete
+**Review fixes:** `b23f452`
 
 ## Read this first
 
@@ -49,8 +50,8 @@ Entity MQTT messages already carry the changed rows, and the session throws thos
 - `#data-status` is empty until print jobs, printers, slots, materials, and variants have each succeeded once.
 - The part-assignment clock and the `partBuild` clock count toward stale only after their own first success.
 - Short refresh and the short stale interval are 1 minute. Long refresh and the long stale interval are 5 minutes. The status check is every 1 second. Tests may inject shorter intervals and a clock.
-- The apply-idle coalesce before `OnChange` is 200 milliseconds.
-- A connection generation that changes during a snapshot discards that snapshot. The later `Connected` call is the one allowed to unpause.
+- The apply-idle coalesce before `OnChange` is 200 milliseconds. A committed `Connected` with an empty buffer calls `OnChange` once without waiting. A non-empty buffer still waits for that coalesce.
+- A connection generation that changes during a snapshot discards that snapshot. A refresh that started before that commit, or before the current generation, does not write. The later `Connected` call is the one allowed to unpause.
 - Background refresh of part assignments succeeds only when every current job part id succeeds.
 - Messages are not logged with their bodies.
 - `AGENTS.md` is updated in the last task to describe the store, the stale line, and the skipped MQTT certificate check.

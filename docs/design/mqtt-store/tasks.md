@@ -61,12 +61,12 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
-- Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreConnectedAppliesBuffer|TestStoreConnectionLost'`
+- Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreConnected|TestStoreConnectionLost'`
 - Acceptance:
   - Messages enqueued before `Connected` and during its REST read are applied after the snapshot, in enqueue order
   - A job field from that buffer wins over the snapshot field. The snapshot `partBuild`, `buildThumbnailUri`, and `thumbnailUri` remain when the buffer message omits those keys
   - `ConnectionLost` pauses apply. A message enqueued while paused is not visible from the getter until the next `Connected` finishes
-  - `OnChange` runs once the apply loop has been idle for the injected coalesce duration, and it does not run while paused
+  - When `Connected` commits and the buffer is empty, `OnChange` runs once. When the buffer is not empty, `OnChange` runs once the apply loop has been idle for the injected coalesce duration. It does not run while paused, and a generation change does not call it
 - Out of scope: The real MQTT dial, the HTML page
 - Domain skills: none
 

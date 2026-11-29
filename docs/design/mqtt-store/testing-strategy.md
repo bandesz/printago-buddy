@@ -9,9 +9,12 @@ Domain skills: none.
 | Flow 1 step 1 | `TestQueuePageDataStatusFresh` |
 | Flow 1 step 2, `#data-status` stays empty after the socket opens | `TestLiveScriptDataStatus` |
 | Flow 1, socket never connects | `TestLiveScriptStaysConnecting` |
+| Flow 1, startup poll before the snapshot | `TestPollNotLoadedSkipsPublish` |
 | Flow 2 step 1, filament and preview unchanged | `TestStoreApplyPrintJobKeepsPartBuild` and `TestLiveHubApplyPrintJob` |
 | Flow 2 DELETE | `TestStoreApplyPrintJobDelete` |
 | Flow 3 step 2, buffer applied after the snapshot | `TestStoreConnectedAppliesBufferAfterSnapshot` |
+| Flow 3, empty buffer notifies | `TestStoreConnectedEmptyBufferCallsOnChange` |
+| Flow 3, refresh started before the snapshot does not write | `TestStoreRefreshStartedBeforeSnapshotCommitDoesNotWrite` |
 | Flow 3, snapshot failure keeps rows | `TestStoreSnapshotFailureKeepsRows` |
 | Flow 4 step 1, failed refresh keeps rows | `TestStoreRefreshFailureKeepsRows` |
 | Flow 4 step 2 | `TestQueuePageDataStatusStale` and `TestLiveHubDataStatus` |
