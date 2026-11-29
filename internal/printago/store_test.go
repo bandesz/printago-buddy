@@ -1306,6 +1306,447 @@ func TestStoreConnectionLost(t *testing.T) {
 	assertSnapshotFieldsKept(t, job, "build-2", secondBuild, secondPart)
 }
 
+func TestStoreGetBeforeAttempt(t *testing.T) {
+	store := printago.NewStore(&snapshotClient{})
+	ctx := context.Background()
+
+	_, err := store.GetPrintJobs(ctx)
+	assertNotLoaded(t, err, "print jobs not loaded")
+	_, err = store.GetPrinters(ctx)
+	assertNotLoaded(t, err, "printers not loaded")
+	_, err = store.GetPrinterSlots(ctx)
+	assertNotLoaded(t, err, "printer slots not loaded")
+	_, err = store.GetMaterials(ctx)
+	assertNotLoaded(t, err, "materials not loaded")
+	_, err = store.GetMaterialVariants(ctx)
+	assertNotLoaded(t, err, "material variants not loaded")
+}
+
+func TestStoreGetMQTTDoesNotCountAsLoaded(t *testing.T) {
+	store := printago.NewStore(&snapshotClient{})
+	insertPrintJob(t, store, "job1", seededPrintJobJSON("job1"))
+	applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1"}`, ""))
+	applyEntity(t, store, slotTopic, entityEnvelope("INSERT", "printer_slots", `"s1": {"id": "s1", "printerId": "p1"}`, ""))
+	applyEntity(t, store, materialTopic, entityEnvelope("INSERT", "materials", `"m1": {"id": "m1", "name": "PLA"}`, ""))
+	applyEntity(t, store, variantTopic, entityEnvelope("INSERT", "material_variants", `"v1": {"id": "v1", "materialId": "m1", "name": "Red"}`, ""))
+
+	ctx := context.Background()
+	_, err := store.GetPrintJobs(ctx)
+	assertNotLoaded(t, err, "print jobs not loaded")
+	_, err = store.GetPrinters(ctx)
+	assertNotLoaded(t, err, "printers not loaded")
+	_, err = store.GetPrinterSlots(ctx)
+	assertNotLoaded(t, err, "printer slots not loaded")
+	_, err = store.GetMaterials(ctx)
+	assertNotLoaded(t, err, "materials not loaded")
+	_, err = store.GetMaterialVariants(ctx)
+	assertNotLoaded(t, err, "material variants not loaded")
+}
+
+func TestStoreGetFailedFirstAttempt(t *testing.T) {
+	jobsErr := errors.New("jobs down")
+	printersErr := errors.New("printers down")
+	slotsErr := errors.New("slots down")
+	materialsErr := errors.New("materials down")
+	variantsErr := errors.New("variants down")
+	client := &snapshotClient{
+		jobsErr:      jobsErr,
+		printersErr:  printersErr,
+		slotsErr:     slotsErr,
+		materialsErr: materialsErr,
+		variantsErr:  variantsErr,
+	}
+	store := printago.NewStore(client)
+	insertPrintJob(t, store, "job1", seededPrintJobJSON("job1"))
+	store.Connected(context.Background())
+
+	ctx := context.Background()
+	_, err := store.GetPrintJobs(ctx)
+	if err != jobsErr {
+		t.Fatalf("GetPrintJobs error = %v, want the REST error", err)
+	}
+	_, err = store.GetPrinters(ctx)
+	if err != printersErr {
+		t.Fatalf("GetPrinters error = %v, want the REST error", err)
+	}
+	_, err = store.GetPrinterSlots(ctx)
+	if err != slotsErr {
+		t.Fatalf("GetPrinterSlots error = %v, want the REST error", err)
+	}
+	_, err = store.GetMaterials(ctx)
+	if err != materialsErr {
+		t.Fatalf("GetMaterials error = %v, want the REST error", err)
+	}
+	_, err = store.GetMaterialVariants(ctx)
+	if err != variantsErr {
+		t.Fatalf("GetMaterialVariants error = %v, want the REST error", err)
+	}
+}
+
+func TestStoreGetKeepsFirstRESTError(t *testing.T) {
+	first := errors.New("first jobs")
+	second := errors.New("second jobs")
+	client := &snapshotClient{jobsErr: first}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+	client.mu.Lock()
+	client.jobsErr = second
+	client.mu.Unlock()
+	store.Connected(ctx)
+
+	_, err := store.GetPrintJobs(ctx)
+	if err != first {
+		t.Fatalf("GetPrintJobs error = %v, want the first REST error", err)
+	}
+}
+
+func TestStoreGetSuccessClearsRESTError(t *testing.T) {
+	client := &snapshotClient{jobsErr: errors.New("jobs down")}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+	client.mu.Lock()
+	client.jobsErr = nil
+	client.jobs = []printago.PrintJob{{ID: "job1", PartName: "clip", QueueOrder: 4}}
+	client.mu.Unlock()
+	store.Connected(ctx)
+
+	jobs, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "job1" || jobs[0].PartName != "clip" {
+		t.Fatalf("jobs = %+v, want the successful read", jobs)
+	}
+}
+
+func TestStoreGetKeepsStoredCopyAfterFailedRefresh(t *testing.T) {
+	partID := "part-1"
+	client := &snapshotClient{
+		printers:  []printago.Printer{{ID: "p1", Name: "A1", Tags: []string{"filament_pla"}}},
+		slots:     []printago.PrinterSlot{{ID: "s1", PrinterID: "p1", SlotIndex: 2}},
+		materials: []printago.Material{{ID: "m1", Name: "PLA", Type: "PLA"}},
+		variants:  []printago.MaterialVariant{{ID: "v1", MaterialID: "m1", Name: "Red"}},
+		jobs: []printago.PrintJob{{
+			ID: "job1", PartID: &partID, PartName: "clip", QueueOrder: 3,
+		}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	client.mu.Lock()
+	client.printersErr = errors.New("printers down")
+	client.slotsErr = errors.New("slots down")
+	client.materialsErr = errors.New("materials down")
+	client.variantsErr = errors.New("variants down")
+	client.jobsErr = errors.New("jobs down")
+	client.printers = []printago.Printer{{ID: "p-bad", Name: "Nope"}}
+	client.jobs = []printago.PrintJob{{ID: "job-bad", PartName: "nope"}}
+	client.mu.Unlock()
+	store.Connected(ctx)
+
+	jobs, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "job1" || jobs[0].PartName != "clip" {
+		t.Fatalf("jobs = %+v, want the stored job", jobs)
+	}
+	printers, err := store.GetPrinters(ctx)
+	if err != nil || len(printers) != 1 || printers[0].Name != "A1" {
+		t.Fatalf("printers = %+v, err %v, want stored A1", printers, err)
+	}
+	slots, err := store.GetPrinterSlots(ctx)
+	if err != nil || len(slots) != 1 || slots[0].SlotIndex != 2 {
+		t.Fatalf("slots = %+v, err %v, want stored slot", slots, err)
+	}
+	materials, err := store.GetMaterials(ctx)
+	if err != nil || len(materials) != 1 || materials[0].Name != "PLA" {
+		t.Fatalf("materials = %+v, err %v, want stored PLA", materials, err)
+	}
+	variants, err := store.GetMaterialVariants(ctx)
+	if err != nil || len(variants) != 1 || variants[0].Name != "Red" {
+		t.Fatalf("variants = %+v, err %v, want stored Red", variants, err)
+	}
+}
+
+func TestStoreGetPrintJobsSortedByQueueOrderThenID(t *testing.T) {
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{ID: "c", QueueOrder: 2, PartName: "c"},
+			{ID: "b", QueueOrder: 1, PartName: "b"},
+			{ID: "a", QueueOrder: 1, PartName: "a"},
+		},
+	}
+	store := printago.NewStore(client)
+	store.Connected(context.Background())
+	jobs, err := store.GetPrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	got := make([]string, len(jobs))
+	for i, job := range jobs {
+		got[i] = job.ID
+	}
+	want := []string{"a", "b", "c"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ids = %v, want %v sorted by queueOrder then id", got, want)
+	}
+}
+
+func TestStoreGetPrintJobsCopyIsIndependent(t *testing.T) {
+	partID := "part-1"
+	thumb := "https://cdn.example/part.png"
+	buildThumb := "https://cdn.example/build.png"
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{
+			ID:                "job1",
+			PartID:            &partID,
+			PartName:          "clip",
+			QueueOrder:        3,
+			ThumbnailURI:      &thumb,
+			BuildThumbnailURI: &buildThumb,
+			RequiredPrinterTags: map[string]string{
+				"color": "red",
+			},
+			MaterialAssignments: printago.MaterialAssignments{
+				"0": {{VariantID: "v1", MaterialID: "m1"}},
+			},
+			PartBuild: &printago.PartBuild{
+				ID: "build-1",
+				MaterialAssignments: printago.MaterialAssignments{
+					"1": {{VariantID: "sku-red"}},
+				},
+			},
+		}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	jobs, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d, want 1", len(jobs))
+	}
+	jobs[0].PartName = "mutated"
+	jobs[0].QueueOrder = 99
+	*jobs[0].PartID = "mutated-part"
+	*jobs[0].ThumbnailURI = "mutated-thumb"
+	jobs[0].RequiredPrinterTags["color"] = "blue"
+	jobs[0].RequiredPrinterTags["extra"] = "x"
+	jobs[0].MaterialAssignments["0"][0].VariantID = "mutated"
+	jobs[0].MaterialAssignments["9"] = []printago.MaterialSpec{{VariantID: "new"}}
+	jobs[0].PartBuild.ID = "mutated-build"
+	jobs[0].PartBuild.MaterialAssignments["1"][0].VariantID = "mutated-sku"
+	jobs[0].PartBuild.MaterialAssignments["1"] = append(
+		jobs[0].PartBuild.MaterialAssignments["1"],
+		printago.MaterialSpec{VariantID: "extra"},
+	)
+
+	again, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(again) != 1 {
+		t.Fatalf("jobs = %d, want 1", len(again))
+	}
+	got := again[0]
+	if got.PartName != "clip" || got.QueueOrder != 3 {
+		t.Fatalf("job = partName %q queueOrder %d, want clip and 3", got.PartName, got.QueueOrder)
+	}
+	if got.PartID == nil || *got.PartID != partID || got.ThumbnailURI == nil || *got.ThumbnailURI != thumb {
+		t.Fatalf("partId/thumbnail = %v %v, want %s %s", got.PartID, got.ThumbnailURI, partID, thumb)
+	}
+	if len(got.RequiredPrinterTags) != 1 || got.RequiredPrinterTags["color"] != "red" {
+		t.Fatalf("requiredPrinterTags = %#v, want color=red", got.RequiredPrinterTags)
+	}
+	specs := got.MaterialAssignments["0"]
+	if len(got.MaterialAssignments) != 1 || len(specs) != 1 || specs[0].VariantID != "v1" {
+		t.Fatalf("materialAssignments = %#v, want channel 0 variant v1", got.MaterialAssignments)
+	}
+	if got.PartBuild == nil || got.PartBuild.ID != "build-1" {
+		t.Fatalf("partBuild = %#v, want build-1", got.PartBuild)
+	}
+	buildSpecs := got.PartBuild.MaterialAssignments["1"]
+	if len(got.PartBuild.MaterialAssignments) != 1 || len(buildSpecs) != 1 || buildSpecs[0].VariantID != "sku-red" {
+		t.Fatalf("partBuild assignments = %#v, want channel 1 variant sku-red", got.PartBuild.MaterialAssignments)
+	}
+}
+
+func TestStoreGetPartMaterialAssignmentsUnknownPart(t *testing.T) {
+	partB := "part-b"
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{ID: "job-b", PartID: &partB, PartName: "bee"}},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			"part-b": {
+				{ID: "a-b1", PartID: "part-b", MaterialID: "m1"},
+				{ID: "a-b2", PartID: "part-b", Priority: 2},
+			},
+		},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+
+	got, err := store.GetPartMaterialAssignments(ctx, "missing")
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("before snapshot = %#v, %v, want an empty slice and nil error", got, err)
+	}
+
+	store.Connected(ctx)
+	got, err = store.GetPartMaterialAssignments(ctx, "missing")
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("unknown part = %#v, %v, want an empty slice and nil error", got, err)
+	}
+	got, err = store.GetPartMaterialAssignments(ctx, "part-b")
+	if err != nil {
+		t.Fatalf("GetPartMaterialAssignments: %v", err)
+	}
+	byID := map[string]printago.PartMaterialAssignment{}
+	for _, row := range got {
+		byID[row.ID] = row
+	}
+	if len(byID) != 2 || byID["a-b1"].MaterialID != "m1" || byID["a-b2"].Priority != 2 {
+		t.Fatalf("assignments = %+v, want both stored rows for part-b", got)
+	}
+}
+
+func TestStoreCancelPrintJobRemovesID(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
+	client := &snapshotClient{
+		cancelSet: true,
+		jobs: []printago.PrintJob{
+			{ID: "job-a", PartName: "ay", QueueOrder: 1},
+			{ID: "job-b", PartName: "bee", QueueOrder: 2},
+		},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return now })
+	ctx := context.Background()
+	store.Connected(ctx)
+	if got := store.PartBuildAt(); !got.Equal(now) {
+		t.Fatalf("partBuildAt = %s, want %s", got, now)
+	}
+
+	if err := store.CancelPrintJob(ctx, "job-a"); err != nil {
+		t.Fatalf("CancelPrintJob: %v", err)
+	}
+	if _, ok := store.PrintJobs()["job-a"]; ok {
+		t.Fatal("canceled job stayed in the store")
+	}
+	if got := store.PrintJobs()["job-b"]; got.PartName != "bee" {
+		t.Fatalf("job-b = %+v, want it kept", got)
+	}
+	if got := store.PartBuildAt(); !got.Equal(now) {
+		t.Fatalf("partBuildAt = %s, want unchanged %s", got, now)
+	}
+	sawCancel := false
+	for _, call := range client.snapshotCalls() {
+		if call.method == "CancelPrintJob" && call.partID == "job-a" {
+			sawCancel = true
+		}
+	}
+	if !sawCancel {
+		t.Fatal("CancelPrintJob did not call the inner client")
+	}
+}
+
+func TestStoreCancelPrintJobKeepsJobOnError(t *testing.T) {
+	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
+	cancelErr := errors.New("rejected")
+	client := &snapshotClient{
+		cancelSet: true,
+		cancelErr: cancelErr,
+		jobs:      []printago.PrintJob{{ID: "job-a", PartName: "ay", QueueOrder: 1}},
+	}
+	store := printago.NewStore(client)
+	store.SetNow(func() time.Time { return now })
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	err := store.CancelPrintJob(ctx, "job-a")
+	if err != cancelErr {
+		t.Fatalf("CancelPrintJob error = %v, want %v", err, cancelErr)
+	}
+	if got := store.PrintJobs()["job-a"]; got.PartName != "ay" {
+		t.Fatalf("job = %+v, want it kept", got)
+	}
+	if got := store.PartBuildAt(); !got.Equal(now) {
+		t.Fatalf("partBuildAt = %s, want unchanged %s", got, now)
+	}
+}
+
+func TestStoreGetStoreSettingsForwards(t *testing.T) {
+	client := &snapshotClient{
+		settingsSet: true,
+		settings:    printago.StoreSettings{AutomaticQueueMatching: true},
+		jobs:        []printago.PrintJob{{ID: "job1", PartName: "clip", QueueOrder: 1}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	settings, err := store.GetStoreSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetStoreSettings: %v", err)
+	}
+	if !settings.AutomaticQueueMatching {
+		t.Fatalf("settings = %+v, want the inner settings", settings)
+	}
+	if got := store.PrintJobs()["job1"]; got.PartName != "clip" {
+		t.Fatalf("job = %+v, want it unchanged", got)
+	}
+	if !sawCall(client, "GetStoreSettings") {
+		t.Fatal("GetStoreSettings did not call the inner client")
+	}
+}
+
+func TestStoreGetRunQueueForwards(t *testing.T) {
+	client := &snapshotClient{
+		runSet: true,
+		jobs:   []printago.PrintJob{{ID: "job1", PartName: "clip", QueueOrder: 1}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	if err := store.RunQueue(ctx); err != nil {
+		t.Fatalf("RunQueue: %v", err)
+	}
+	if got := store.PrintJobs()["job1"]; got.PartName != "clip" {
+		t.Fatalf("job = %+v, want it unchanged", got)
+	}
+	if !sawCall(client, "RunQueue") {
+		t.Fatal("RunQueue did not call the inner client")
+	}
+}
+
+func assertNotLoaded(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("error = nil, want %q", want)
+	}
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+	if errors.Unwrap(err) != nil {
+		t.Fatalf("error %q is wrapped", err)
+	}
+}
+
+func sawCall(client *snapshotClient, method string) bool {
+	for _, call := range client.snapshotCalls() {
+		if call.method == method {
+			return true
+		}
+	}
+	return false
+}
+
 func snapshotPrintJob(partName, label, buildID, buildURI, partURI string) printago.PrintJob {
 	return printago.PrintJob{
 		ID:                "job1",
@@ -1444,6 +1885,13 @@ type snapshotClient struct {
 	assignments      map[string][]printago.PartMaterialAssignment
 	assignmentErr    map[string]error
 	blockGetPrinters func()
+	cancelSet        bool
+	cancelErr        error
+	settingsSet      bool
+	settings         printago.StoreSettings
+	settingsErr      error
+	runSet           bool
+	runErr           error
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -1525,8 +1973,13 @@ func (c *snapshotClient) UpdatePrinterTags(context.Context, string, []string) er
 	return errors.New("unexpected UpdatePrinterTags")
 }
 
-func (c *snapshotClient) CancelPrintJob(context.Context, string) error {
-	c.record("CancelPrintJob", "")
+func (c *snapshotClient) CancelPrintJob(_ context.Context, jobID string) error {
+	c.record("CancelPrintJob", jobID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancelSet {
+		return c.cancelErr
+	}
 	return errors.New("unexpected CancelPrintJob")
 }
 
@@ -1542,6 +1995,11 @@ func (c *snapshotClient) UpdatePrintJobTags(context.Context, string, map[string]
 
 func (c *snapshotClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
 	c.record("GetStoreSettings", "")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.settingsSet {
+		return c.settings, c.settingsErr
+	}
 	return printago.StoreSettings{}, errors.New("unexpected GetStoreSettings")
 }
 
@@ -1562,5 +2020,10 @@ func (c *snapshotClient) MatchingTroubleshoot(context.Context, string) (printago
 
 func (c *snapshotClient) RunQueue(context.Context) error {
 	c.record("RunQueue", "")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runSet {
+		return c.runErr
+	}
 	return errors.New("unexpected RunQueue")
 }

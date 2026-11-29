@@ -3,9 +3,11 @@ package printago
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path"
+	"sort"
 	"sync"
 	"time"
 )
@@ -20,6 +22,14 @@ const (
 	applyIdleWait          = 200 * time.Millisecond
 )
 
+var notLoadedMessage = map[string]string{
+	printJobsEntity:        "print jobs not loaded",
+	printersEntity:         "printers not loaded",
+	printerSlotsEntity:     "printer slots not loaded",
+	materialsEntity:        "materials not loaded",
+	materialVariantsEntity: "material variants not loaded",
+}
+
 // Store holds rows applied from entity messages.
 type Store struct {
 	jobs        map[string]PrintJob
@@ -30,6 +40,7 @@ type Store struct {
 	assignments map[string]PartMaterialAssignment
 	mqttAt      map[string]time.Time
 	restAt      map[string]time.Time
+	loadErr     map[string]error
 	partBuildAt time.Time
 	paused      bool
 	generation  uint64
@@ -41,6 +52,8 @@ type Store struct {
 	now         func() time.Time
 	mu          sync.Mutex
 }
+
+var _ ClientInterface = (*Store)(nil)
 
 type queuedMessage struct {
 	topic   string
@@ -70,6 +83,7 @@ func NewStore(inner ClientInterface) *Store {
 		assignments: map[string]PartMaterialAssignment{},
 		mqttAt:      map[string]time.Time{},
 		restAt:      map[string]time.Time{},
+		loadErr:     map[string]error{},
 		paused:      true,
 		idleWait:    applyIdleWait,
 		wake:        make(chan struct{}, 1),
@@ -78,6 +92,210 @@ func NewStore(inner ClientInterface) *Store {
 	}
 	go s.runApply()
 	return s
+}
+
+func (s *Store) GetPrinters(context.Context) ([]Printer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.gatingError(printersEntity); err != nil {
+		return nil, err
+	}
+	out := make([]Printer, 0, len(s.printers))
+	for _, row := range s.printers {
+		if row.Tags != nil {
+			tags := make([]string, len(row.Tags))
+			copy(tags, row.Tags)
+			row.Tags = tags
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (s *Store) GetPrinterSlots(context.Context) ([]PrinterSlot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.gatingError(printerSlotsEntity); err != nil {
+		return nil, err
+	}
+	out := make([]PrinterSlot, 0, len(s.slots))
+	for _, row := range s.slots {
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (s *Store) GetMaterials(context.Context) ([]Material, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.gatingError(materialsEntity); err != nil {
+		return nil, err
+	}
+	out := make([]Material, 0, len(s.materials))
+	for _, row := range s.materials {
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (s *Store) GetMaterialVariants(context.Context) ([]MaterialVariant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.gatingError(materialVariantsEntity); err != nil {
+		return nil, err
+	}
+	out := make([]MaterialVariant, 0, len(s.variants))
+	for _, row := range s.variants {
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (s *Store) UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error {
+	return s.inner.UpdatePrinterTags(ctx, printerID, tags)
+}
+
+func (s *Store) GetPrintJobs(context.Context) ([]PrintJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.gatingError(printJobsEntity); err != nil {
+		return nil, err
+	}
+	out := make([]PrintJob, 0, len(s.jobs))
+	for _, job := range s.jobs {
+		out = append(out, copyPrintJob(job))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].QueueOrder != out[j].QueueOrder {
+			return out[i].QueueOrder < out[j].QueueOrder
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (s *Store) GetPartMaterialAssignments(_ context.Context, partID string) ([]PartMaterialAssignment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]PartMaterialAssignment, 0)
+	for _, row := range s.assignments {
+		if row.PartID == partID {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
+	if err := s.inner.CancelPrintJob(ctx, jobID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.jobs, jobID)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) PrioritizePrintJob(ctx context.Context, jobID string) error {
+	return s.inner.PrioritizePrintJob(ctx, jobID)
+}
+
+func (s *Store) UpdatePrintJobTags(ctx context.Context, jobID string, tags map[string]string) error {
+	return s.inner.UpdatePrintJobTags(ctx, jobID, tags)
+}
+
+func (s *Store) GetStoreSettings(ctx context.Context) (StoreSettings, error) {
+	return s.inner.GetStoreSettings(ctx)
+}
+
+func (s *Store) UpdateStoreSettings(ctx context.Context, update StoreSettingsUpdate) error {
+	return s.inner.UpdateStoreSettings(ctx, update)
+}
+
+func (s *Store) GroupMatching(ctx context.Context, printJobIDs []string) (GroupMatchingResult, error) {
+	return s.inner.GroupMatching(ctx, printJobIDs)
+}
+
+func (s *Store) MatchingTroubleshoot(ctx context.Context, printJobID string) (MatchingTroubleshootResult, error) {
+	return s.inner.MatchingTroubleshoot(ctx, printJobID)
+}
+
+func (s *Store) RunQueue(ctx context.Context) error {
+	return s.inner.RunQueue(ctx)
+}
+
+func (s *Store) gatingError(collection string) error {
+	if !s.restAt[collection].IsZero() {
+		return nil
+	}
+	if err := s.loadErr[collection]; err != nil {
+		return err
+	}
+	return errors.New(notLoadedMessage[collection])
+}
+
+// rememberRead keeps the first REST error for a collection that has never succeeded.
+// A nil error clears that memory. The caller holds s.mu.
+func (s *Store) rememberRead(collection string, err error) {
+	if err == nil {
+		delete(s.loadErr, collection)
+		return
+	}
+	if !s.restAt[collection].IsZero() {
+		return
+	}
+	if _, ok := s.loadErr[collection]; ok {
+		return
+	}
+	s.loadErr[collection] = err
+}
+
+func copyPrintJob(job PrintJob) PrintJob {
+	job.ParentJobID = copyStringPtr(job.ParentJobID)
+	job.GroupID = copyStringPtr(job.GroupID)
+	job.PartID = copyStringPtr(job.PartID)
+	job.ThumbnailURI = copyStringPtr(job.ThumbnailURI)
+	job.BuildThumbnailURI = copyStringPtr(job.BuildThumbnailURI)
+	job.RequiredPrinterTags = copyStringMap(job.RequiredPrinterTags)
+	job.MaterialAssignments = copyMaterialAssignments(job.MaterialAssignments)
+	if job.PartBuild != nil {
+		build := *job.PartBuild
+		build.MaterialAssignments = copyMaterialAssignments(job.PartBuild.MaterialAssignments)
+		job.PartBuild = &build
+	}
+	return job
+}
+
+func copyStringPtr(in *string) *string {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func copyMaterialAssignments(in MaterialAssignments) MaterialAssignments {
+	if in == nil {
+		return nil
+	}
+	out := make(MaterialAssignments, len(in))
+	for key, specs := range in {
+		copied := make([]MaterialSpec, len(specs))
+		copy(copied, specs)
+		out[key] = copied
+	}
+	return out
 }
 
 // Connected pauses apply, reads each collection outside the lock, and stores
@@ -114,23 +332,28 @@ func (s *Store) Connected(ctx context.Context) {
 		s.printers = indexByID(printers, func(row Printer) string { return row.ID })
 		s.restAt[printersEntity] = now
 	}
+	s.rememberRead(printersEntity, printersErr)
 	if slotsErr == nil {
 		s.slots = indexByID(slots, func(row PrinterSlot) string { return row.ID })
 		s.restAt[printerSlotsEntity] = now
 	}
+	s.rememberRead(printerSlotsEntity, slotsErr)
 	if materialsErr == nil {
 		s.materials = indexByID(materials, func(row Material) string { return row.ID })
 		s.restAt[materialsEntity] = now
 	}
+	s.rememberRead(materialsEntity, materialsErr)
 	if variantsErr == nil {
 		s.variants = indexByID(variants, func(row MaterialVariant) string { return row.ID })
 		s.restAt[materialVariantsEntity] = now
 	}
+	s.rememberRead(materialVariantsEntity, variantsErr)
 	if jobsErr == nil {
 		s.jobs = indexByID(jobs, func(row PrintJob) string { return row.ID })
 		s.restAt[printJobsEntity] = now
 		s.partBuildAt = now
 	}
+	s.rememberRead(printJobsEntity, jobsErr)
 	if assignmentsErr == nil {
 		s.assignments = indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID })
 		s.restAt[partAssignmentsEntity] = now
