@@ -167,11 +167,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ## Batch 3: Stale line
-**Status:** in progress
+**Status:** done
 **Scope:** The status element, the socket frame, and `AGENTS.md`. Excludes: any further MQTT topic.
 
 ### Task 3.1: Script applies the data-status frame
-**Status:** in progress
+**Status:** done — `969d51e`
 - Files: Modify `internal/web/live_diff.go`, `internal/web/templates/live.js`, `internal/web/live_diff_test.go`, `internal/web/live_script_test.go`
 - TDD: yes
 - UI flow: Flow 1, Flow 4
@@ -186,7 +186,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.2: First paint of #data-status
-**Status:** pending
+**Status:** done — `effb7f5`
 - Files: Modify `internal/web/templates/queue.html`, `internal/web/handlers.go`, `internal/web/server.go`, `cmd/printago-buddy/main.go`, `internal/web/queue_page_test.go`
 - TDD: yes
 - UI flow: Flow 1, Flow 4, Flow 5
@@ -201,7 +201,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.3: Hub sends data-status
-**Status:** pending
+**Status:** done — `f0f1c47` (+ review fixes: `5a7431b`)
 - Files: Modify `internal/web/live_hub.go`, `internal/web/live_hub_test.go`
 - TDD: yes
 - UI flow: Flow 4
@@ -215,7 +215,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.4: Document the store in AGENTS.md
-**Status:** pending
+**Status:** done — `38cf14b`
 - Files: Modify `AGENTS.md`, `docs/design/mqtt-store/testing-strategy.md`
 - TDD: no
 - UI flow: N/A
