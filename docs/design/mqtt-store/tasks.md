@@ -9,7 +9,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 **Scope:** The store, MQTT apply, the snapshot, and a queue row update from an applied job. Excludes: the background refresh loops, `#data-status`, and deleting `CachingClient`.
 
 ### Task 1.1: Apply print-job messages
-**Status:** in progress
+**Status:** done — `48e7b6b`
 - Files: Create `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 2
@@ -25,7 +25,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.2: Apply the other collections and drop bad messages
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
