@@ -7,8 +7,7 @@ Buddy keeps one in-memory store of the Printago collections it reads. MQTT entit
 This design supersedes the live-updates decisions that entity messages only refetch REST and that `CachingClient.Invalidate` runs before that refetch. Completed live-updates flows for the socket, the forms, and the row diff stay in force. Where this directory and `docs/design/live-updates/` disagree about entity messages, cache invalidation, or `#data-status`, this directory wins.
 
 ## Implementation status
-**Status:** ready
-**Progress:** not started
+**Status:** in progress — Batch 1 of 3
 
 ## Read this first
 
@@ -30,7 +29,7 @@ Entity MQTT messages already carry the changed rows, and the session throws thos
 1. **One store.** `printago.Store` is the `ClientInterface` passed to the web server, the smart queue scheduler, and the filament tagger. It wraps the REST `Client`.
 2. **Pause, buffer, snapshot, apply.** On process start and on every MQTT connection loss, apply pauses, the session connects and buffers, REST writes the snapshot, then the buffer is applied in arrival order.
 3. **Full `entities` win.** An INSERT or UPDATE replaces each id in `entities`. `changes` is `{field: {old, new}}` and is applied only for an id that is absent from `entities`.
-4. **`partBuild` stays when the key is absent.** A print-job MQTT object without `partBuild` keeps the stored `partBuild`.
+4. **`partBuild` stays when the key is absent.** A print-job MQTT object without `partBuild` keeps the stored `partBuild`. The same absent-key rule applies to `buildThumbnailUri` and `thumbnailUri`, so the preview stays until the next successful print-job REST read.
 5. **Refresh never clears a failure.** A background REST refresh replaces a collection only after that call succeeds. A failure keeps the previous rows and the previous timestamps.
 6. **Stale is a separate line.** `#data-status` is outside `#queue-live`. The text is empty or `Data is stale`. The load-error banner stays the banner for a collection that has never loaded.
 7. **MQTT TLS verification is off.** The session dials with `InsecureSkipVerify: true` until Printago renews the certificate. REST keeps normal TLS verification. There is no environment flag.
@@ -42,7 +41,7 @@ Entity MQTT messages already carry the changed rows, and the session throws thos
 - A DELETE with a non-empty `entities` map removes those ids. A DELETE with an empty `entities` map removes the ids in `changes`.
 - Apply order is the order in which handlers take the store lock. The last applied message for an id wins. There is no `updatedAt` comparison.
 - An unknown `action`, a mismatched `entityType`, or a JSON body that is not the envelope is dropped. The stored rows and clocks stay.
-- Zero-value decoding replaces a stored row for every field except print-job `partBuild` when that key is absent.
+- Zero-value decoding replaces a stored row for every field except print-job `partBuild`, `buildThumbnailUri`, and `thumbnailUri` when that key is absent. A present value, including null, replaces the stored value.
 - Part-assignment documents decode as `PartMaterialAssignment` and are stored by assignment `id`. A document with an empty `partId` is dropped.
 - Getter errors before the first attempt are `print jobs not loaded`, `printers not loaded`, `printer slots not loaded`, `materials not loaded`, and `material variants not loaded`. After a failed first attempt, the getter returns that REST error.
 - `GetPartMaterialAssignments` for an unknown part returns an empty slice and a nil error.

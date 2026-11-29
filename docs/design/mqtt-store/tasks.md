@@ -5,24 +5,27 @@ Batches run in order. Tasks inside a batch run in order. `user-flows.md` wins if
 Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `testing-strategy.md` describes.
 
 ## Batch 1: Store and apply
+**Status:** in progress
 **Scope:** The store, MQTT apply, the snapshot, and a queue row update from an applied job. Excludes: the background refresh loops, `#data-status`, and deleting `CachingClient`.
 
 ### Task 1.1: Apply print-job messages
+**Status:** in progress
 - Files: Create `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 2
 - Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreApplyPrintJob'`
 - Acceptance:
-  - An UPDATE `entities` object for `job1` with `partName` `hook`, `queueOrder` `2`, and no `partBuild` key replaces those fields and keeps the stored `partBuild`
-  - A present `partBuild` of null clears the stored `partBuild`
-  - An UPDATE with empty `entities` and `changes.job1.label.new` of `b` sets the label and keeps `partBuild`
+  - An UPDATE `entities` object for `job1` with `partName` `hook`, `queueOrder` `2`, and no `partBuild`, `buildThumbnailUri`, or `thumbnailUri` key replaces `partName` and `queueOrder` and keeps the stored `partBuild`, `buildThumbnailUri`, and `thumbnailUri`
+  - A present `partBuild` of null clears the stored `partBuild`. A present `buildThumbnailUri` or `thumbnailUri` of null clears that stored URI
+  - An UPDATE with empty `entities` and `changes.job1.label.new` of `b` sets the label and keeps `partBuild`, `buildThumbnailUri`, and `thumbnailUri`
   - A DELETE with `entities.job1` removes `job1` and leaves `job2`
   - A DELETE with empty `entities` and `changes.job1` removes `job1`
-  - `PreviewURI` and `effectiveMaterialAssignments` still read the kept `partBuild` (`internal/printago/types.go`, `internal/web/matcher.go`)
+  - `PreviewURI` reads the kept thumbnail fields (`internal/printago/types.go`). `effectiveMaterialAssignments` reads the kept `partBuild` (`internal/web/matcher.go`)
 - Out of scope: Printers, the snapshot, the hub
 - Domain skills: none
 
 ### Task 1.2: Apply the other collections and drop bad messages
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -32,12 +35,14 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
   - A part assignment with an empty `partId` is not stored
   - DELETE removes that id from its collection only
   - `action` `PATCH`, a `print_jobs` body on the printers topic, empty bytes, and `{` leave the previous row in place
+  - A dropped message is logged with the topic and the reason, and the log does not include the body
   - A dropped message does not change `mqttAt`
   - An apply that changes a row sets that collection's `mqttAt` to the injected `now`
 - Out of scope: REST snapshot, getters used by the web server
 - Domain skills: none
 
 ### Task 1.3: REST snapshot while apply is paused
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
@@ -52,19 +57,21 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.4: Buffer, then apply after the snapshot
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 3
 - Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreConnectedAppliesBuffer|TestStoreConnectionLost'`
 - Acceptance:
   - Messages enqueued before `Connected` and during its REST read are applied after the snapshot, in enqueue order
-  - A job field from that buffer wins over the snapshot field. The snapshot `partBuild` remains when the buffer message omits `partBuild`
+  - A job field from that buffer wins over the snapshot field. The snapshot `partBuild`, `buildThumbnailUri`, and `thumbnailUri` remain when the buffer message omits those keys
   - `ConnectionLost` pauses apply. A message enqueued while paused is not visible from the getter until the next `Connected` finishes
   - `OnChange` runs once the apply loop has been idle for the injected coalesce duration, and it does not run while paused
 - Out of scope: The real MQTT dial, the HTML page
 - Domain skills: none
 
 ### Task 1.5: Getters and cancel
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -81,6 +88,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.6: Session feeds the store
+**Status:** pending
 - Files: Modify `internal/realtime/session.go`, `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -96,6 +104,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 1.7: Wire the store into the process and the queue row
+**Status:** pending
 - Files: Modify `cmd/printago-buddy/main.go`, `internal/web/live_hub_test.go`
 - TDD: no
 - UI flow: Flow 2
@@ -104,22 +113,24 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
   - `main` constructs `printago.NewStore` around `printago.NewClient` and passes that store to the session, the scheduler, the filament tagger, and the web server
   - `OnChange` is `Hub.Refresh`
   - Applying a print-job UPDATE through the store and refreshing the hub sends an `upsert` for that job id
-  - The upsert HTML still shows the pre-update filament label from the kept `partBuild`
+  - The upsert HTML still shows the pre-update filament label from the kept `partBuild` and the pre-update preview URL from the kept thumbnail URI
   - Production readers of `GetPrintJobs` are `BuildQueueView` and the smart-queue scheduler. Production readers of `GetPrinters` and `GetPrinterSlots` are those two plus the filament tagger. `GetMaterials` and `GetMaterialVariants` are read by `BuildQueueView` and the filament tagger. `GetPartMaterialAssignments` is read by `fetchAllPartAssignments`. They read the store once `main` is wired
 - Out of scope: `#data-status`, deleting `CachingClient`
 - Domain skills: none
 
 ## Batch 2: Background refresh
+**Status:** pending
 **Scope:** In-place refresh, the stale clock, and removal of the old cache. Excludes: the HTML element and the socket frame.
 
 ### Task 2.1: Refresh merge
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4
 - Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreRefresh'`
 - Acceptance:
   - A quiet successful print-job refresh replaces jobs and sets `restAt` and `partBuildAt`
-  - A job id applied from MQTT during that fetch keeps the MQTT fields and copies `partBuild` from the REST job
+  - A job id applied from MQTT during that fetch keeps the MQTT fields and copies `partBuild`, `buildThumbnailUri`, and `thumbnailUri` from the REST job
   - A failed refresh keeps the previous jobs and the previous timestamps
   - A part-assignment refresh that fails one part id keeps the previous assignment map and `restAt`
   - A successful assignment refresh replaces the map with the returned assignments
@@ -127,11 +138,13 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 2.2: Refresh loops and stale text
-- Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
+**Status:** pending
+- Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`, `cmd/printago-buddy/main.go`
 - TDD: yes
 - UI flow: Flow 4
-- Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreDataStatus|TestStoreRefreshLoop'`
+- Verify: `go test ./internal/printago/ -count=1 -run 'TestStoreDataStatus|TestStoreRefreshLoop' && go build -o /dev/null ./cmd/printago-buddy`
 - Acceptance:
+  - `main` calls `store.Run` with the same context it passes to the scheduler
   - Production short interval is 1 minute and the long interval is 5 minutes. The status check is 1 second. Tests inject shorter values and a clock
   - `DataStatusText` is `""` until print jobs, printers, slots, materials, and variants have each succeeded
   - With those successes, text is `Data is stale` when printers, slots, or a started part-assignment clock is more than 1 minute old, materials or variants are more than 5 minutes old, or `partBuildAt` is more than 1 minute old. An age equal to the interval stays `""`
@@ -141,6 +154,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 2.3: Remove CachingClient
+**Status:** pending
 - Files: Delete `internal/printago/caching_client.go`, `internal/printago/caching_client_test.go`. Modify any remaining production caller.
 - TDD: no
 - UI flow: N/A
@@ -153,9 +167,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ## Batch 3: Stale line
+**Status:** pending
 **Scope:** The status element, the socket frame, and `AGENTS.md`. Excludes: any further MQTT topic.
 
 ### Task 3.1: Script applies the data-status frame
+**Status:** pending
 - Files: Modify `internal/web/live_diff.go`, `internal/web/templates/live.js`, `internal/web/live_diff_test.go`, `internal/web/live_script_test.go`
 - TDD: yes
 - UI flow: Flow 1, Flow 4
@@ -170,10 +186,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.2: First paint of #data-status
+**Status:** pending
 - Files: Modify `internal/web/templates/queue.html`, `internal/web/handlers.go`, `internal/web/server.go`, `cmd/printago-buddy/main.go`, `internal/web/queue_page_test.go`
 - TDD: yes
 - UI flow: Flow 1, Flow 4, Flow 5
-- Verify: `go test ./internal/web/ -count=1 -run 'TestQueuePageDataStatus'`
+- Verify: `go test ./internal/web/ -count=1 -run 'TestQueuePageDataStatus|TestQueuePageJobLoadError'`
 - Acceptance:
   - `Server.SetDataStatus` supplies the text. A nil function renders an empty span. `main` sets it to `store.DataStatusText`
   - A fresh queue response contains `<span id="data-status"></span>` immediately after `#live-status`, outside `#queue-live`, and the span's text is empty
@@ -184,6 +201,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.3: Hub sends data-status
+**Status:** pending
 - Files: Modify `internal/web/live_hub.go`, `internal/web/live_hub_test.go`
 - TDD: yes
 - UI flow: Flow 4
@@ -197,6 +215,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - Domain skills: none
 
 ### Task 3.4: Document the store in AGENTS.md
+**Status:** pending
 - Files: Modify `AGENTS.md`, `docs/design/mqtt-store/testing-strategy.md`
 - TDD: no
 - UI flow: N/A

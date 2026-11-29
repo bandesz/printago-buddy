@@ -37,8 +37,8 @@ The topic suffix selects the collection, and `entityType` must equal that suffix
 
 One loop owns the queue. It waits while apply is paused or the queue is empty. `Enqueue` appends under the store mutex.
 
-- INSERT or UPDATE: for each id in `entities`, replace that id. For a print job, when the object has no `partBuild` key, copy `partBuild` from the previously stored job. A present `partBuild`, including null, replaces it.
-- UPDATE ids that are in `changes` and not in `entities`: when the id is already stored, set each field from `new` by merging onto the stored JSON and decoding again. Then apply the same `partBuild` rule when `partBuild` was not one of those fields. An id that is not stored is skipped.
+- INSERT or UPDATE: for each id in `entities`, replace that id. For a print job, when the object has no `partBuild` key, copy `partBuild` from the previously stored job. A present `partBuild`, including null, replaces it. The same absent-key rule applies to `buildThumbnailUri` and `thumbnailUri`.
+- UPDATE ids that are in `changes` and not in `entities`: when the id is already stored, set each field from `new` by merging onto the stored JSON and decoding again. Then apply the same absent-key rule for `partBuild`, `buildThumbnailUri`, and `thumbnailUri` when that field was not one of the changed fields. An id that is not stored is skipped.
 - DELETE: remove the ids in `entities`. When `entities` is empty, remove the ids in `changes`.
 - A part assignment with an empty `partId` is not stored.
 - A dropped message does not change rows or clocks.
@@ -68,7 +68,7 @@ Print jobs:
 
 - Remember job ids applied from MQTT since the fetch started (`touched`).
 - A REST job whose id is not in `touched` replaces the stored job.
-- A REST job whose id is in `touched` copies `partBuild` onto the stored job and leaves the other fields.
+- A REST job whose id is in `touched` copies `partBuild`, `buildThumbnailUri`, and `thumbnailUri` onto the stored job and leaves the other fields.
 - A stored job that is absent from the REST result and absent from `touched` is removed.
 - Success sets `restAt` and `partBuildAt`.
 
@@ -83,7 +83,7 @@ A failed collection read keeps the previous rows and the previous timestamps. Th
 
 ## Refresh and stale text
 
-`Run(ctx)` starts three loops:
+`main` calls `Run` with the same context it passes to the scheduler. `Run(ctx)` starts three loops:
 
 - Every 1 minute: refresh printers, slots, print jobs, and part assignments.
 - Every 5 minutes: refresh materials and variants.
