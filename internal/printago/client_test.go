@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
 )
@@ -915,5 +918,134 @@ func assertPrinterTags(t *testing.T, tags any, want map[string]string) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("tags = %s, want %#v", encoded, want)
+	}
+}
+
+func TestClientRequestLog(t *testing.T) {
+	const apiKey = "super-secret-key"
+
+	t.Run("success", func(t *testing.T) {
+		logs := captureLogs(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery != "" {
+				t.Errorf("query = %q, want none", r.URL.RawQuery)
+			}
+			writeJSON(t, w, []printago.Printer{})
+		}))
+		t.Cleanup(srv.Close)
+		client := printago.NewClientWithBaseURL(apiKey, "test-store", srv.URL)
+
+		if _, err := client.GetPrinters(context.Background()); err != nil {
+			t.Fatalf("GetPrinters: %v", err)
+		}
+		method, path, status, errText := oneRequestLog(t, logs)
+		if method != http.MethodGet || path != "/v1/printers" || status != 200 {
+			t.Fatalf("log = %s %s status %d, want GET /v1/printers 200", method, path, status)
+		}
+		if errText != "" {
+			t.Fatalf("error = %q, want none", errText)
+		}
+		assertLogOmitsSecrets(t, logs, apiKey)
+	})
+
+	t.Run("api error", func(t *testing.T) {
+		const body = `secret-body-token`
+		logs := captureLogs(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(srv.Close)
+		client := printago.NewClientWithBaseURL(apiKey, "test-store", srv.URL)
+
+		_, err := client.GetPrinters(context.Background())
+		if err == nil || !strings.Contains(err.Error(), body) {
+			t.Fatalf("error = %v, want the response body", err)
+		}
+		method, path, status, errText := oneRequestLog(t, logs)
+		if method != http.MethodGet || path != "/v1/printers" || status != http.StatusUnauthorized {
+			t.Fatalf("log = %s %s status %d, want GET /v1/printers 401", method, path, status)
+		}
+		if errText != "" || strings.Contains(logText(logs), body) {
+			t.Fatalf("log included the response body: %s", logText(logs))
+		}
+		assertLogOmitsSecrets(t, logs, apiKey)
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		logs := captureLogs(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		base := srv.URL
+		srv.Close()
+		client := printago.NewClientWithBaseURL(apiKey, "test-store", base)
+
+		_, err := client.GetPrinters(context.Background())
+		if err == nil {
+			t.Fatal("expected a transport error")
+		}
+		_, _, status, errText := oneRequestLog(t, logs)
+		if status != 0 || errText == "" {
+			t.Fatalf("status = %d, error = %q, want status 0 and an error", status, errText)
+		}
+		assertLogOmitsSecrets(t, logs, apiKey)
+	})
+}
+
+func oneRequestLog(t *testing.T, logs *logCapture) (method, path string, status int64, errText string) {
+	t.Helper()
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	if len(logs.records) != 1 {
+		t.Fatalf("log records = %d, want 1", len(logs.records))
+	}
+	record := logs.records[0]
+	if record.Level != slog.LevelInfo || record.Message != "printago: request" {
+		t.Fatalf("log = %s %q, want INFO printago: request", record.Level, record.Message)
+	}
+	var duration time.Duration
+	var sawDuration bool
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "method":
+			method = attr.Value.String()
+		case "path":
+			path = attr.Value.String()
+		case "status":
+			status = attr.Value.Int64()
+		case "duration":
+			duration = attr.Value.Duration()
+			sawDuration = true
+		case "error":
+			errText = attr.Value.String()
+		}
+		return true
+	})
+	if !sawDuration || duration < 0 {
+		t.Fatalf("duration = %s, present %v, want a duration", duration, sawDuration)
+	}
+	return method, path, status, errText
+}
+
+func logText(logs *logCapture) string {
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	var b strings.Builder
+	for _, record := range logs.records {
+		b.WriteString(record.Message)
+		record.Attrs(func(attr slog.Attr) bool {
+			b.WriteByte(' ')
+			b.WriteString(attr.Key)
+			b.WriteByte('=')
+			b.WriteString(attr.Value.String())
+			return true
+		})
+	}
+	return b.String()
+}
+
+func assertLogOmitsSecrets(t *testing.T, logs *logCapture, apiKey string) {
+	t.Helper()
+	if text := logText(logs); strings.Contains(text, apiKey) {
+		t.Fatalf("log contains the API key: %s", text)
 	}
 }

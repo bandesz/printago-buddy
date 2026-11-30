@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -83,11 +84,25 @@ func (c *Client) do(ctx context.Context, method, path string, body any, dst any)
 		req.Header.Set("content-type", "application/json")
 	}
 
+	start := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		slog.Info("printago: request",
+			"method", method,
+			"path", path,
+			"status", 0,
+			"duration", time.Since(start),
+			"error", err.Error(),
+		)
 		return fmt.Errorf("execute request %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
+	slog.Info("printago: request",
+		"method", method,
+		"path", path,
+		"status", resp.StatusCode,
+		"duration", time.Since(start),
+	)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
