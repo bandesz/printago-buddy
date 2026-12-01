@@ -62,7 +62,7 @@ A common positive scale factor may be applied inside a stage. It must be the sam
 
 Pending jobs with an empty `parentJobId` and a parseable `createdAt` are job vertices.
 
-A printer is eligible when group matching reports it and its first failed check is not `enabled`, `online`, `available`, or `in-maintenance`. A printer missing from the verdict is not eligible.
+A printer is eligible when group matching reports it and its first failed check is not `enabled`, `online`, `in-maintenance`, or `available`. `available` means the printer is busy with another job and removes it. A printer missing from the verdict is not eligible.
 
 An edge exists when the printer is eligible and any of these is true:
 
@@ -72,7 +72,7 @@ An edge exists when the printer is eligible and any of these is true:
 
 `compatible` true does not create an edge by itself. `profiles-configured`, `slots-loaded`, `routing-rules`, `material-match`, `filament-profiles`, and `bed-fits` make the printer eligible and create no edge, even when `compatible` is true.
 
-A troubleshoot check has `code`, `passed`, and `comparisons`. Each comparison has `key`, `requirement`, and `matched`. A failing comparison is a reservation comparison when `key` is `printer.id` or `buddy-hold`. Any other failing comparison blocks the edge.
+A troubleshoot check has `code`, `passed`, and tag comparisons. Comparisons are `context.tagComparisons`, or a top-level `comparisons` list. Each comparison has `key`, `requirement`, and `matched`. A failing comparison is a reservation comparison when `key` is `printer.id` or `buddy-hold`. Any other failing comparison blocks the edge.
 
 Group matching is called with `use: "direct"` so routing preferences are not edges. Routing requirements still appear as `routing-rules`.
 

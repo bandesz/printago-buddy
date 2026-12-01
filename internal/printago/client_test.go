@@ -807,6 +807,47 @@ func TestRunQueue(t *testing.T) {
 	assertJSON(t, body, `{"manual":true}`)
 }
 
+func TestMatchingTroubleshootContextTagComparisons(t *testing.T) {
+	response := `{
+		"printers": [
+			{
+				"printerId": "printer-1",
+				"checks": [
+					{
+						"code": "tags-match",
+						"passed": false,
+						"context": {
+							"tagComparisons": [
+								{"key": "user.tags", "requirement": "All: build_plate_biqu_blue", "matched": false},
+								{"key": "printer.nozzleDiameter", "requirement": "0.4", "matched": true}
+							]
+						}
+					}
+				]
+			}
+		]
+	}`
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(response))
+	}))
+
+	got, err := client.MatchingTroubleshoot(context.Background(), "job-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []printago.TroubleshootComparison{
+		{Key: "user.tags", Requirement: "All: build_plate_biqu_blue", Matched: false},
+		{Key: "printer.nozzleDiameter", Requirement: "0.4", Matched: true},
+	}
+	if len(got.Printers) != 1 || len(got.Printers[0].Checks) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if !reflect.DeepEqual(got.Printers[0].Checks[0].Comparisons, want) {
+		t.Fatalf("comparisons = %+v, want %+v", got.Printers[0].Checks[0].Comparisons, want)
+	}
+}
+
 func TestMatchingTroubleshoot(t *testing.T) {
 	const jobID = "job-1"
 	response := `{

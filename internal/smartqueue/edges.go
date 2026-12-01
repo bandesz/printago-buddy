@@ -25,7 +25,8 @@ type Comparison struct {
 
 // Eligible reports whether printerID is a graph vertex.
 // A printer missing from verdicts is not eligible.
-// enabled, online, available, and in-maintenance remove the printer.
+// enabled, online, in-maintenance, and available remove the printer.
+// available means the printer is busy with another job.
 func Eligible(verdicts []Verdict, printerID string) bool {
 	v, ok := findVerdict(verdicts, printerID)
 	if !ok {
@@ -58,7 +59,7 @@ func findVerdict(verdicts []Verdict, printerID string) (Verdict, bool) {
 
 func verdictEligible(v Verdict) bool {
 	switch v.FirstFailedCheck {
-	case "enabled", "online", "available", "in-maintenance":
+	case "enabled", "online", "in-maintenance", "available":
 		return false
 	default:
 		return true
@@ -79,6 +80,7 @@ func printerHasEdge(v Verdict, checks []Check) bool {
 // tagsMatchEdge is true when every failing comparison is a reservation
 // comparison (printer.id or buddy-hold) and every other check passed or is
 // ready, staggered-start-hold, or subscription-slots.
+// available removes the printer, the same as enabled, online, and in-maintenance.
 func tagsMatchEdge(checks []Check) bool {
 	for _, check := range checks {
 		if check.Code != "tags-match" && !check.Passed && !nonBlockingFailure(check.Code) {

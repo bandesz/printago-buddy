@@ -174,6 +174,7 @@ func digestSlots(slots []SignatureSlot) []digestSlot {
 
 // eligibilityChecks keeps checks that change which printer a job can use.
 // ready, staggered-start-hold, and subscription-slots stay out.
+// available removes the printer, so a failed available check stays in.
 // tags-match is included only for unmatched comparisons other than printer.id and buddy-hold.
 func eligibilityChecks(checks []Check) []digestCheck {
 	out := make([]digestCheck, 0, len(checks))

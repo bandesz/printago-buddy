@@ -206,23 +206,31 @@ type TroubleshootComparison struct {
 	Matched     bool   `json:"matched"`
 }
 
-// UnmarshalJSON decodes a check. A missing or null comparisons list becomes empty.
+// UnmarshalJSON decodes a check. Tag comparisons live on context.tagComparisons.
+// A top-level comparisons list is still accepted. A missing list becomes empty.
 func (c *TroubleshootCheck) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Code        string                   `json:"code"`
 		Passed      bool                     `json:"passed"`
 		Comparisons []TroubleshootComparison `json:"comparisons"`
+		Context     struct {
+			TagComparisons []TroubleshootComparison `json:"tagComparisons"`
+		} `json:"context"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if raw.Comparisons == nil {
-		raw.Comparisons = []TroubleshootComparison{}
+	comparisons := raw.Comparisons
+	if len(comparisons) == 0 {
+		comparisons = raw.Context.TagComparisons
+	}
+	if comparisons == nil {
+		comparisons = []TroubleshootComparison{}
 	}
 	*c = TroubleshootCheck{
 		Code:        raw.Code,
 		Passed:      raw.Passed,
-		Comparisons: raw.Comparisons,
+		Comparisons: comparisons,
 	}
 	return nil
 }

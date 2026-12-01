@@ -47,7 +47,7 @@ Buddy instead weights each pending job by age, `2^(age / half-life)`, matches no
 - Invalid duration configuration fails process startup.
 - Docker Compose mounts a volume at `/data`. The image creates `/data` owned by `app`.
 - `ready`, `staggered-start-hold`, and `subscription-slots` do not remove an edge.
-- `enabled`, `online`, `available`, and `in-maintenance` remove the printer.
+- `enabled`, `online`, `in-maintenance`, and `available` remove the printer. `available` means the printer is busy with another job.
 - Merged-plate children (`parentJobId` set) are not pinned, parked, or matched. The column says `Part of a merged plate`.
 - A job whose `createdAt` cannot be parsed is left out of the matching. The column says `Unreadable job age`.
 - Turning off sets `automaticQueueMatching` to true even when it was already false before turn-on.

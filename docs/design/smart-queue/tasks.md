@@ -66,7 +66,7 @@ No Printago calls. No web UI.
 - Verify: `go test ./internal/smartqueue/ -count=1 -run 'TestEdge|TestEligible'`
 - Acceptance:
   - `firstFailedCheck` `ready` yields an eligible printer and an edge
-  - `enabled`, `online`, `available`, or `in-maintenance` yields an ineligible printer and no edge
+  - `enabled`, `online`, `in-maintenance`, or `available` yields an ineligible printer and no edge
   - `material-match` yields an eligible printer and no edge
   - The same no-edge result holds for `profiles-configured`, `slots-loaded`, `routing-rules`, `filament-profiles`, and `bed-fits`
   - `staggered-start-hold` and `subscription-slots` yield an edge

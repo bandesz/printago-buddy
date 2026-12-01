@@ -14,7 +14,7 @@ func TestEligibleReadyYieldsEdge(t *testing.T) {
 }
 
 func TestEligibleAvailabilityChecksYieldNoEdge(t *testing.T) {
-	for _, code := range []string{"enabled", "online", "available", "in-maintenance"} {
+	for _, code := range []string{"enabled", "online", "in-maintenance", "available"} {
 		t.Run(code, func(t *testing.T) {
 			// enabled is also matched, so a match does not restore a removed printer.
 			matched := code == "enabled"
@@ -24,6 +24,21 @@ func TestEligibleAvailabilityChecksYieldNoEdge(t *testing.T) {
 			assertEdge(t, smartqueue.Edges("job-1", verdicts, nil), "job-1", "p1", false)
 		})
 	}
+}
+
+func TestAvailablePrinterHasNoEdge(t *testing.T) {
+	verdicts := []smartqueue.Verdict{verdict("p1", false, false, "available")}
+	checks := map[string][]smartqueue.Check{
+		"p1": {
+			{Code: "available", Passed: false},
+			{Code: "ready", Passed: false},
+			{Code: "material-match", Passed: true},
+			{Code: "tags-match", Passed: true},
+		},
+	}
+
+	assertEligible(t, verdicts, "p1", false)
+	assertEdge(t, smartqueue.Edges("job-1", verdicts, checks), "job-1", "p1", false)
 }
 
 func TestEdgeMaterialMatchYieldsNoEdge(t *testing.T) {
