@@ -8,6 +8,8 @@ Buddy chooses the next job for each eligible printer by maximum-weight matching,
 **Status:** complete
 **Review fixes:** `b4d147d`, `4799574`
 
+Turn-on, turn-off, and tag writes are superseded by [smart-queue-reconcile](../smart-queue-reconcile/). Matching, lanes, prioritize, and the assignment column stay here.
+
 ## Read this first
 
 | File | What it decides |
