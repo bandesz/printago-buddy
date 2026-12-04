@@ -7,7 +7,7 @@ The smart queue switch is the desired state. Saving it and updating Printago mat
 This replaces the turn-on, turn-off, and tag-write rules in [smart-queue](../smart-queue/). Matching, lanes, prioritize, and the assignment column otherwise stay as that design describes.
 
 ## Implementation status
-**Status:** not started
+**Status:** in progress — Batch 1 of 4
 
 ## Read this first
 
