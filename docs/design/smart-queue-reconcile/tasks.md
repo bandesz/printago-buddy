@@ -25,10 +25,10 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 
 ## Batch 2: Tag diff
 **Scope:** Pure selection of add, remove, and pin writes. Excludes: HTTP and the scheduler loop.
-**Status:** in progress
+**Status:** done
 
 ### Task 2.1: TagDiff
-**Status:** in progress
+**Status:** done — `21f9412`
 - Files: Create `internal/smartqueue/tagdiff.go`, `internal/smartqueue/tagdiff_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -44,10 +44,10 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 
 ## Batch 3: Scheduler
 **Scope:** Desired switch, settings, and background tag reconcile. Excludes: confirm copy.
-**Status:** pending
+**Status:** in progress
 
 ### Task 3.1: Desired switch and reconcile
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/smartqueue/scheduler.go`, `internal/smartqueue/scheduler_test.go`, `AGENTS.md`
 - TDD: yes
 - UI flow: N/A
