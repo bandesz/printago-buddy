@@ -69,7 +69,7 @@ A pending job that is missing from the group-matching groups has no edge.
 `PreviewEdges` returns every edge `Edges` returns, plus an edge `Edges` refuses when the only reason is tags that this preview ignores:
 
 - A failing comparison whose key starts with `build_plate_` is ignored.
-- A failing comparison whose key is `user.tags` is ignored when the requirement is an `&=` list and every token the printer's `Tags` do not contain starts with `build_plate_`. Tokens are the comma-separated pieces after `&=`. A token the printer lacks that does not start with `build_plate_` still fails the comparison.
+- A failing comparison whose key is `user.tags` is ignored when the requirement is an `&=` list and every token the printer's `Tags` do not contain starts with `build_plate_`. Tokens are the `|`-separated pieces after `&=`. A token the printer lacks that does not start with `build_plate_` still fails the comparison.
 - A `user.tags` value that is not empty and does not start with `&=` is not ignored.
 
 Material, bed, profile, and the other non-tag failures still refuse the edge. `enabled`, `online`, `in-maintenance`, and `available` still remove the printer. `available` means the printer is busy with another job. `ready`, `staggered-start-hold`, and `subscription-slots` still allow an edge, as they do for `Edges`.

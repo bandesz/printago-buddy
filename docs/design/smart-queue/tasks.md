@@ -49,9 +49,9 @@ No Printago calls. No web UI.
 - Verify: `go test ./internal/smartqueue/ -count=1 -run 'TestPark|TestPin|TestClearTags'`
 - Acceptance:
   - Empty `user.tags` plus park becomes `&=buddy-hold`. Nozzle, model, and filament keys are copied
-  - `&=a,b` plus park becomes `&=a,b,buddy-hold`
-  - Parking twice stays `&=a,b,buddy-hold`
-  - Removing park from `&=a,buddy-hold` leaves `&=a`
+  - `&=a|b` plus park becomes `&=a|b|buddy-hold`
+  - Parking twice stays `&=a|b|buddy-hold`
+  - Removing park from `&=a|buddy-hold` leaves `&=a`
   - Removing park from `&=buddy-hold` omits `user.tags`
   - Pinning sets `printer.id` to the given id and removes `buddy-hold`
   - Clearing removes `printer.id` and `buddy-hold` and leaves the other keys

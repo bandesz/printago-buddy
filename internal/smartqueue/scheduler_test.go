@@ -701,7 +701,7 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 					"filament.type": "PLA",
 					"nozzle.size":   "0.4",
 					"printer.id":    "p-old",
-					"user.tags":     "&=nozzle,buddy-hold",
+					"user.tags":     "&=nozzle|buddy-hold",
 				}),
 				taggedJob("parked", map[string]string{
 					"filament.type": "PLA",

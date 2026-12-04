@@ -53,7 +53,7 @@ Block markup, on every flow that renders a printer:
 2. A job whose `printer.id` tag names one printer shows only on that printer. The other printer shows the next later job it can run, or Flow 5 when there is none.
 3. A printer that only partly matches the job's filaments has `data-status="unmatched"`.
 4. A job whose only failing tag comparison has key `build_plate_textured`, or whose only missing `user.tags` token is `build_plate_textured`, shows on that printer.
-5. A job that requires `&=build_plate_textured,nozzle_0.4` does not show on a printer that lacks `nozzle_0.4`.
+5. A job that requires `&=build_plate_textured|nozzle_0.4` does not show on a printer that lacks `nozzle_0.4`.
 **Error paths:**
 - Group matching or troubleshoot fails → `error-handling.md`. The idle printers render as Flow 5.
 

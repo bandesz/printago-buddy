@@ -81,13 +81,13 @@ func TestAssignmentSignatureIgnoresPrinterIDAndBuddyHold(t *testing.T) {
 			"filament.type":          "PLA",
 			"printer.modelName":      "X1 Carbon",
 			"printer.nozzleDiameter": "0.4",
-			"user.tags":              "&=pla,buddy-hold",
+			"user.tags":              "&=pla|buddy-hold",
 		},
 		{
 			"filament.type":          "PLA",
 			"printer.modelName":      "X1 Carbon",
 			"printer.nozzleDiameter": "0.4",
-			"user.tags":              "&=buddy-hold,pla",
+			"user.tags":              "&=buddy-hold|pla",
 		},
 	} {
 		in := sampleInput()
@@ -102,7 +102,7 @@ func TestAssignmentSignatureIgnoresPrinterIDAndBuddyHold(t *testing.T) {
 		"filament.type":          "PLA",
 		"printer.modelName":      "X1 Carbon",
 		"printer.nozzleDiameter": "0.4",
-		"user.tags":              "&=a,buddy-hold,b",
+		"user.tags":              "&=a|buddy-hold|b",
 	}
 	cleared := sampleInput()
 	cleared.Jobs[0].RequiredTags = map[string]string{
@@ -110,7 +110,7 @@ func TestAssignmentSignatureIgnoresPrinterIDAndBuddyHold(t *testing.T) {
 		"filament.type":          "PLA",
 		"printer.modelName":      "X1 Carbon",
 		"printer.nozzleDiameter": "0.4",
-		"user.tags":              "&=a,b",
+		"user.tags":              "&=a|b",
 	}
 	if smartqueue.AssignmentSignature(parked) != smartqueue.AssignmentSignature(cleared) {
 		t.Fatal("adding or removing buddy-hold changed the assignment signature")
@@ -129,12 +129,12 @@ func TestAssignmentSignatureIgnoresPrinterIDAndBuddyHold(t *testing.T) {
 
 	original := map[string]string{
 		"printer.id": "printer-a",
-		"user.tags":  "&=pla,buddy-hold",
+		"user.tags":  "&=pla|buddy-hold",
 	}
 	in := sampleInput()
 	in.Jobs[0].RequiredTags = original
 	smartqueue.AssignmentSignature(in)
-	if original["printer.id"] != "printer-a" || original["user.tags"] != "&=pla,buddy-hold" {
+	if original["printer.id"] != "printer-a" || original["user.tags"] != "&=pla|buddy-hold" {
 		t.Fatalf("signature mutated required tags: %#v", original)
 	}
 }

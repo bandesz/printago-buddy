@@ -91,7 +91,7 @@ Managed pending jobs, while the switch is on:
 
 `PATCH` sends the whole `requiredPrinterTags` object. Other keys are copied. `printer.id` is omitted to clear it. `user.tags` is omitted when the AND-list would be empty.
 
-`&=a,buddy-hold` removes to `&=a`. `&=buddy-hold` removes `user.tags`. `&=a,b` gains `&=a,b,buddy-hold`. Empty gains `&=buddy-hold`. Repeating an edit that is already done does not PATCH.
+`&=a|buddy-hold` removes to `&=a`. `&=buddy-hold` removes `user.tags`. `&=a|b` gains `&=a|b|buddy-hold`. Empty gains `&=buddy-hold`. Repeating an edit that is already done does not PATCH.
 
 A `user.tags` value that is not empty and does not start with `&=` fails the pass. The job is not given a rewritten expression.
 

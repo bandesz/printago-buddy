@@ -91,8 +91,8 @@ Adding a `ClientInterface` method updates `CachingClient`, `stubClient` in `inte
   - `PreviewEdges` includes every edge `Edges` includes
   - A failing comparison whose key is `build_plate_textured` does not by itself refuse a preview edge
   - `user.tags` `&=build_plate_textured` does not refuse a preview edge when the printer tags omit `build_plate_textured`
-  - `user.tags` `&=build_plate_textured,nozzle_0.4` refuses a preview edge when the printer tags omit `nozzle_0.4`
-  - `user.tags` `&=build_plate_textured,nozzle_0.4` allows a preview edge when the printer tags contain `nozzle_0.4` and omit `build_plate_textured`
+  - `user.tags` `&=build_plate_textured|nozzle_0.4` refuses a preview edge when the printer tags omit `nozzle_0.4`
+  - `user.tags` `&=build_plate_textured|nozzle_0.4` allows a preview edge when the printer tags contain `nozzle_0.4` and omit `build_plate_textured`
   - `user.tags` value `plain` still refuses a preview edge
   - `material-match` still refuses a preview edge
 - Out of scope: Calling group matching, the printers page
@@ -180,7 +180,7 @@ Adding a `ClientInterface` method updates `CachingClient`, `stubClient` in `inte
   - A `printer.id` pin renders that job only on the named printer
   - A partial filament match renders `data-status="unmatched"`
   - A failing tag whose key is `build_plate_textured` still renders `data-status="ready"`
-  - `user.tags` `&=build_plate_textured,nozzle_0.4` renders `unmatched` on a printer whose tags omit `nozzle_0.4`
+  - `user.tags` `&=build_plate_textured|nozzle_0.4` renders `unmatched` on a printer whose tags omit `nozzle_0.4`
   - Group matching is called on this request. It is not called when every printer is offline or already has a current job
   - A truncated group-matching response is retried with the missing member ids, and the preview uses the combined groups
 - Out of scope: Changing `Edges` or the plan, the ready post

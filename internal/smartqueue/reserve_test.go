@@ -67,7 +67,7 @@ func TestReserveAssignedPatchesOnlyWhenPinDiffers(t *testing.T) {
 			RequiredTags: map[string]string{
 				"printer.id":    "printer-2",
 				"filament.type": "PETG",
-				"user.tags":     "&=nozzle,buddy-hold",
+				"user.tags":     "&=nozzle|buddy-hold",
 			},
 		},
 		{
@@ -119,7 +119,7 @@ func TestReserveUnassignedPatchesOnlyWhenParkDiffers(t *testing.T) {
 			ID: "waiting-parked",
 			RequiredTags: map[string]string{
 				"filament.type": "PLA",
-				"user.tags":     "&=a,buddy-hold",
+				"user.tags":     "&=a|buddy-hold",
 			},
 		},
 		{
@@ -127,14 +127,14 @@ func TestReserveUnassignedPatchesOnlyWhenParkDiffers(t *testing.T) {
 			RequiredTags: map[string]string{
 				"printer.id":    "printer-1",
 				"filament.type": "PLA",
-				"user.tags":     "&=a,buddy-hold",
+				"user.tags":     "&=a|buddy-hold",
 			},
 		},
 		{
 			ID: "incompatible-open",
 			RequiredTags: map[string]string{
 				"filament.type": "PETG",
-				"user.tags":     "&=a,b",
+				"user.tags":     "&=a|b",
 			},
 		},
 		{
@@ -159,11 +159,11 @@ func TestReserveUnassignedPatchesOnlyWhenParkDiffers(t *testing.T) {
 	assertPatches(t, log.calls, []patchCall{
 		{id: "waiting-pinned", tags: map[string]string{
 			"filament.type": "PLA",
-			"user.tags":     "&=a,buddy-hold",
+			"user.tags":     "&=a|buddy-hold",
 		}},
 		{id: "incompatible-open", tags: map[string]string{
 			"filament.type": "PETG",
-			"user.tags":     "&=a,b,buddy-hold",
+			"user.tags":     "&=a|b|buddy-hold",
 		}},
 		{id: "waiting-needs-hold", tags: map[string]string{
 			"printer.modelName": "X1 Carbon",

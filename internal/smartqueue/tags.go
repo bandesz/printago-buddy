@@ -13,6 +13,7 @@ const (
 	printerIDKey = "printer.id"
 	parkTag      = "buddy-hold"
 	andPrefix    = "&="
+	tagSep       = "|" // Printago splits an &= list on this. A comma stays inside one tag name.
 )
 
 func Park(tags map[string]string) (map[string]string, error) {
@@ -78,7 +79,7 @@ func formatAndList(list []string) (string, bool) {
 	if len(list) == 0 {
 		return "", false
 	}
-	return andPrefix + strings.Join(list, ","), true
+	return andPrefix + strings.Join(list, tagSep), true
 }
 
 func parseAndList(raw string) ([]string, error) {
@@ -92,7 +93,32 @@ func parseAndList(raw string) ([]string, error) {
 	if body == "" {
 		return nil, nil
 	}
-	return strings.Split(body, ","), nil
+	var list []string
+	for _, part := range strings.Split(body, tagSep) {
+		list = append(list, expandCommaJoinedPark(part)...)
+	}
+	return list, nil
+}
+
+// expandCommaJoinedPark splits a tag written by the old comma join when one
+// piece is buddy-hold. A comma that is part of a tag name stays in that name.
+func expandCommaJoinedPark(part string) []string {
+	pieces := strings.Split(part, ",")
+	if len(pieces) == 1 {
+		return []string{part}
+	}
+	for _, piece := range pieces {
+		if piece == parkTag {
+			out := make([]string, 0, len(pieces))
+			for _, item := range pieces {
+				if item != "" {
+					out = append(out, item)
+				}
+			}
+			return out
+		}
+	}
+	return []string{part}
 }
 
 func cloneTags(tags map[string]string) map[string]string {
