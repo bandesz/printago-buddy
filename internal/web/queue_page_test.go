@@ -210,7 +210,6 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	got := assignmentCells(t, html)
 	want := []string{
 		"Alpha",
-		"Waiting for a printer",
 		"printer-blank",
 		"No compatible printer",
 		"Part of a merged plate",
@@ -219,11 +218,14 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("assignment cells = %#v, want %#v\n%s", got, want, html)
 	}
-	if strings.Count(html, ">Widget<") != 2 || strings.Count(html, ">Plate 1<") != 2 || strings.Count(html, ">Crimson<") != 2 {
-		t.Fatalf("copies that share a part, label, and color were collapsed:\n%s", html)
+	if strings.Count(html, ">Widget<") != 1 || strings.Count(html, ">Plate 1<") != 1 || strings.Count(html, ">Crimson<") != 1 {
+		t.Fatalf("copies that share a part, label, and color stayed separate:\n%s", html)
 	}
-	if strings.Contains(html, "job-count") || strings.Contains(html, ">x2<") || strings.Contains(html, ">x1<") {
-		t.Fatalf("xN badge present:\n%s", html)
+	if !strings.Contains(html, `class="job-count">x2<`) || strings.Contains(html, `class="job-count">x1<`) {
+		t.Fatalf("quantity badge missing:\n%s", html)
+	}
+	if strings.Contains(html, `id="job-copy-young"`) {
+		t.Fatalf("younger copy rendered its own row:\n%s", html)
 	}
 }
 
@@ -240,9 +242,12 @@ func TestQueuePageNilSnapshotShowsCalculating(t *testing.T) {
 	html := renderQueue(t, srv)
 	assertRenderDidNotMatch(t, api.calls)
 	got := assignmentCells(t, html)
-	want := []string{"Calculating…", "Calculating…"}
+	want := []string{"Calculating…"}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("assignment cells = %#v, want %#v\n%s", got, want, html)
+	}
+	if !strings.Contains(html, `class="job-count">x2<`) {
+		t.Fatalf("quantity badge missing:\n%s", html)
 	}
 	if strings.Contains(got[0], "...") {
 		t.Fatal("calculating text uses three dots, want …")
@@ -904,10 +909,14 @@ func queueFixture() *recordingClient {
 }
 
 func sharedCopy(id string, age time.Duration) printago.PrintJob {
+	return distinctCopy(id, age, "Plate 1")
+}
+
+func distinctCopy(id string, age time.Duration, label string) printago.PrintJob {
 	return printago.PrintJob{
 		ID:        id,
 		PartName:  "Widget",
-		Label:     "Plate 1",
+		Label:     label,
 		Priority:  100,
 		CreatedAt: time.Now().UTC().Add(-age).Format(time.RFC3339),
 		MaterialAssignments: printago.MaterialAssignments{
@@ -1235,8 +1244,8 @@ func TestPrioritizeInlineRejected(t *testing.T) {
 
 func TestCancelInline(t *testing.T) {
 	api := &recordingClient{jobs: []printago.PrintJob{
-		sharedCopy(inlineOldID, 2*time.Hour),
-		sharedCopy(inlineYoungID, time.Hour),
+		distinctCopy(inlineOldID, 2*time.Hour, "Plate 1"),
+		distinctCopy(inlineYoungID, time.Hour, "Plate 2"),
 	}}
 	srv, _ := newQueuePage(t, api)
 	ts := serveQueue(t, srv, nil)
@@ -1357,8 +1366,8 @@ func assertNoLoadError(t *testing.T, frames []LiveMessage) {
 func TestCancelRefreshIgnoresAbortedRequest(t *testing.T) {
 	t.Run("inline remove", func(t *testing.T) {
 		api := &recordingClient{jobs: []printago.PrintJob{
-			sharedCopy(inlineOldID, 2*time.Hour),
-			sharedCopy(inlineYoungID, time.Hour),
+			distinctCopy(inlineOldID, 2*time.Hour, "Plate 1"),
+			distinctCopy(inlineYoungID, time.Hour, "Plate 2"),
 		}}
 		srv := newContextJobServer(t, api)
 		ts := serveQueue(t, srv, nil)
@@ -1577,11 +1586,10 @@ func TestSmartQueueInline(t *testing.T) {
 		if !strings.Contains(offHTML, "<th>Assignment</th>") {
 			t.Fatalf("assignment column missing:\n%s", offHTML)
 		}
-		for id := range snap.Rows {
-			label := assignmentLabel(snap, id)
-			if !strings.Contains(offHTML, `class="assignment">`+label) {
-				t.Fatalf("assignment %s = %q missing from cached plan:\n%s", id, label, offHTML)
-			}
+		got := assignmentCells(t, offHTML)
+		want := []string{"Alpha", "printer-blank", "No compatible printer", "Part of a merged plate", "Unreadable job age"}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("assignment cells = %#v, want %#v\n%s", got, want, offHTML)
 		}
 		if !strings.Contains(offHTML, `onsubmit="return confirm('`+confirmTurnOn+`')"`) {
 			t.Fatalf("turn-on confirm missing:\n%s", offHTML)
@@ -1696,8 +1704,8 @@ func prioritizeInlineClient() *recordingClient {
 	low.PartName = "Filler"
 	return &recordingClient{
 		jobs: []printago.PrintJob{
-			sharedCopy(inlineYoungID, time.Hour),
-			sharedCopy(inlineOldID, 2*time.Hour),
+			distinctCopy(inlineYoungID, time.Hour, "Plate 2"),
+			distinctCopy(inlineOldID, 2*time.Hour, "Plate 1"),
 			low,
 		},
 		printers: []printago.Printer{{ID: "p-alpha", Name: "Alpha"}},

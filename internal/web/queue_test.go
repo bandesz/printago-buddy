@@ -49,7 +49,7 @@ func TestQueueTemplate_rendersEachJobRow(t *testing.T) {
 	if strings.Count(html, ">Trains<") != 2 {
 		t.Fatalf("each copy should be its own row:\n%s", html)
 	}
-	if strings.Contains(html, "job-count") || strings.Contains(html, ">x2<") || strings.Contains(html, ">x1<") {
+	if strings.Contains(html, `class="job-count"`) {
 		t.Fatal("xN badge should be absent")
 	}
 	if !strings.Contains(html, `name="id" value="job-a"`) || !strings.Contains(html, `name="id" value="job-c"`) {

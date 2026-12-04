@@ -15,6 +15,24 @@
 {{define "content"}}
 <style>
     h1 { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
+    .queue-screen {
+        display: flex; flex-wrap: wrap; align-items: center;
+        column-gap: 16px; row-gap: 20px;
+    }
+    .queue-screen > h1 { order: 1; margin-bottom: 0; }
+    .queue-screen #queue-live { display: contents; }
+    .queue-screen #smart-queue-toggle { order: 2; display: flex; align-items: center; }
+    .queue-screen #half-life { order: 3; display: flex; align-items: center; gap: 8px; }
+    .queue-screen .queue-status {
+        order: 4; margin-left: auto;
+        display: flex; align-items: center; gap: 16px;
+    }
+    .queue-screen #queue-live > :not(#smart-queue-toggle) { order: 5; flex-basis: 100%; }
+    .half-life-label { font-size: 13px; color: #64748b; }
+    .half-life-input {
+        font-size: 13px; padding: 4px 8px;
+        border: 1px solid #e2e8f0; border-radius: 6px;
+    }
     .error {
         background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
         padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px;
@@ -44,7 +62,12 @@
     .job-thumbnail { width: 84px; height: 84px; object-fit: contain; border-radius: 6px; border: 1px solid #e2e8f0; background: #f8fafc; flex-shrink: 0; }
     .job-thumbnail-placeholder { width: 84px; height: 84px; flex-shrink: 0; }
     .job-name { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .job-count {
+        color: #475569; font-size: 12px; font-weight: 700;
+        background: #e2e8f0; border-radius: 999px; padding: 1px 7px;
+    }
     .job-label { color: #64748b; font-size: 12px; margin-top: 3px; }
+    .assignment-list { display: flex; flex-direction: column; gap: 4px; }
     .material-list { display: flex; flex-direction: column; gap: 6px; }
     .material-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
     .material-name { color: #334155; }
@@ -97,24 +120,19 @@
     .filament-chip:hover::after { opacity: 1; }
 </style>
 
-<div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:20px;">
-    <div style="display:flex; align-items:center; gap:16px;">
-        <h1 style="margin-bottom:0;">Print Queue</h1>
-        <form id="half-life" method="POST" action="/half-life" style="display:flex; align-items:center; gap:8px;">
-            <label for="half-life-input" style="font-size:13px; color:#64748b;">Half-life</label>
-            <input id="half-life-input" name="halfLife" value="{{.HalfLife}}" size="6" autocomplete="off" style="font-size:13px; padding:4px 8px; border:1px solid #e2e8f0; border-radius:6px;">
-            <button type="submit" class="btn-smart-queue">Save</button>
-        </form>
-    </div>
-    <span style="display:flex; align-items:center; gap:16px;">
+<div class="queue-screen">
+    <h1>Print Queue</h1>
+    <form id="half-life" method="POST" action="/half-life">
+        <label for="half-life-input" class="half-life-label">Half-life</label>
+        <input id="half-life-input" class="half-life-input" name="halfLife" value="{{.HalfLife}}" size="6" autocomplete="off">
+        <button type="submit" class="btn-smart-queue">Save</button>
+    </form>
+    <span class="queue-status">
         <span id="live-status">Connecting…</span>
         <span id="data-status">{{.DataStatus}}</span>
     </span>
+    {{if .QueueLive}}{{.QueueLive}}{{end}}
 </div>
-
-{{if .QueueLive}}
-{{.QueueLive}}
-{{end}}
 {{template "live-script"}}
 {{end}}
 
@@ -168,13 +186,14 @@
             <div>
                 <div class="job-name">
                     <span>{{.Job.PartName}}</span>
+                    {{if gt .Count 1}}<span class="job-count">x{{.Count}}</span>{{end}}
                 </div>
                 <div class="job-label">{{.Job.Label}}</div>
             </div>
         </div>
     </td>
     <td>{{template "materials" .JobMaterials}}</td>
-    <td class="assignment">{{.Assignment}}</td>
+    <td class="assignment">{{if gt (len .AssignedPrinters) 1}}<div class="assignment-list">{{range .AssignedPrinters}}<div>{{.}}</div>{{end}}</div>{{else}}{{.Assignment}}{{end}}</td>
     {{if not .SmartQueueOn}}
     <td>
         <div class="printer-list">

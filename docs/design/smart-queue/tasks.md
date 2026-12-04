@@ -330,7 +330,7 @@ UI and the tests below ship in this batch.
   - Status `assigned` renders the printer name, `waiting` renders `Waiting for a printer`, `incompatible` renders `No compatible printer`, `merged` renders `Part of a merged plate`, `unreadable` renders `Unreadable job age`
   - A nil snapshot renders `Calculating…` on every job row
   - `TestEmptyQueuePage`: no pending jobs renders `No pending print jobs.`
-  - Each visible pending job is its own table row, including copies that share a part, label, and colors. The xN badge is absent
+  - Copies that share a part, label, colors, and printer requirements render as one row with an xN badge. The assignment cell lists every printer assigned to that group. A single copy has no xN badge
   - While `Enabled` is false, the best-matching printers column is present
 - Out of scope: The switch POST
 

@@ -58,9 +58,11 @@ func TestRankPrinters_fullMatch(t *testing.T) {
 }
 
 func TestRankPrinters_partialMatch(t *testing.T) {
+	second := assignment("var-b", "mat-b")
+	second.Index = 1
 	assignments := []printago.PartMaterialAssignment{
 		assignment("var-a", "mat-a"),
-		assignment("var-b", "mat-b"),
+		second,
 	}
 	printers := []printago.Printer{printer("p1", "Alpha")}
 	sbp := slotMap(slotFor("p1", "var-a", "mat-a"))
@@ -120,9 +122,11 @@ func TestRankPrinters_maxThree(t *testing.T) {
 }
 
 func TestRankPrinters_fullBeforePartial(t *testing.T) {
+	second := assignment("var-b", "mat-b")
+	second.Index = 1
 	assignments := []printago.PartMaterialAssignment{
 		assignment("var-a", "mat-a"),
-		assignment("var-b", "mat-b"),
+		second,
 	}
 	printers := []printago.Printer{printer("p1", "Partial"), printer("p2", "Full")}
 	sbp := slotMap(
@@ -266,6 +270,27 @@ func TestJobFilaments_keepsAlternativeColorsOnOneLine(t *testing.T) {
 	}
 }
 
+func TestJobFilaments_channelOrderFollowsIndex(t *testing.T) {
+	variants, materials := skuColorVariants()
+	forward := []printago.PartMaterialAssignment{
+		{Index: 0, VariantID: "sku-red", MaterialID: "mat-pla"},
+		{Index: 1, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+	reverse := []printago.PartMaterialAssignment{forward[1], forward[0]}
+
+	gotForward := web.JobFilaments(printago.PrintJob{}, forward, variants, materials)
+	gotReverse := web.JobFilaments(printago.PrintJob{}, reverse, variants, materials)
+	if len(gotForward) != 2 || len(gotReverse) != 2 {
+		t.Fatalf("forward %d reverse %d, want 2 channels", len(gotForward), len(gotReverse))
+	}
+	if gotForward[0].Colors[0].Name != "Red" || gotForward[1].Colors[0].Name != "White" {
+		t.Fatalf("forward = %+v, want Red then White", gotForward)
+	}
+	if gotReverse[0].Colors[0].Name != "Red" || gotReverse[1].Colors[0].Name != "White" {
+		t.Fatalf("reverse = %+v, want Red then White", gotReverse)
+	}
+}
+
 func TestJobFilaments_groupsPartColorsOnTheSameChannel(t *testing.T) {
 	variants, materials := skuColorVariants()
 	part := []printago.PartMaterialAssignment{
@@ -311,5 +336,76 @@ func TestRankJobPrinters_matchesSKUVariantNotPartDefault(t *testing.T) {
 	}
 	if len(got[0].MatchedFilaments) != 1 || got[0].MatchedFilaments[0].Name != "Red" {
 		t.Errorf("matched filaments = %+v, want Red", got[0].MatchedFilaments)
+	}
+}
+
+func TestRankPrinters_sameChannelAlternativeIsFullMatch(t *testing.T) {
+	alternative := assignment("var-black", "mat-pla")
+	alternative.Priority = 1
+	assignments := []printago.PartMaterialAssignment{
+		assignment("var-charcoal", "mat-pla"),
+		alternative,
+	}
+	printers := []printago.Printer{printer("p-black", "Black"), printer("p-other", "Other")}
+	sbp := slotMap(
+		slotFor("p-black", "var-black", "mat-pla"),
+		slotFor("p-other", "var-other", "mat-other"),
+	)
+
+	got := web.RankPrinters(assignments, printers, sbp, nil, nil)
+	if len(got) != 1 {
+		t.Fatalf("got %d candidates, want the printer that has the alternative", len(got))
+	}
+	if got[0].Printer.ID != "p-black" || !got[0].IsFull() || got[0].Matched != 1 || got[0].Total != 1 {
+		t.Fatalf("candidate = %+v, want a full 1/1 match", got[0])
+	}
+}
+
+func TestRankJobPrinters_eitherAlternativeIsFullMatch(t *testing.T) {
+	variants, materials := skuColorVariants()
+	black := "#000000FF"
+	variants["sku-black"] = printago.MaterialVariant{ID: "sku-black", MaterialID: "mat-pla", Name: "Black", Color: &black}
+	part := []printago.PartMaterialAssignment{
+		{Index: 0, Priority: 0, VariantID: "sku-red", MaterialID: "mat-pla"},
+		{Index: 0, Priority: 1, VariantID: "sku-black", MaterialID: "mat-pla"},
+		{Index: 1, Priority: 0, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+	printers := []printago.Printer{
+		printer("p-black", "Black Printer"),
+		printer("p-both", "Both Printer"),
+		printer("p-white", "White Printer"),
+	}
+	sbp := slotMap(
+		slotFor("p-black", "sku-black", "mat-pla"),
+		slotFor("p-both", "sku-black", "mat-pla"),
+		slotFor("p-both", "default-white", "mat-pla"),
+		slotFor("p-white", "default-white", "mat-pla"),
+	)
+
+	got := web.RankJobPrinters(printago.PrintJob{}, part, printers, sbp, variants, materials)
+	byID := map[string]web.PrinterCandidate{}
+	for _, candidate := range got {
+		byID[candidate.Printer.ID] = candidate
+	}
+	blackPrinter, ok := byID["p-black"]
+	if !ok || blackPrinter.IsFull() || blackPrinter.Matched != 1 || blackPrinter.Total != 2 {
+		t.Fatalf("black-only = present %v full %v matched %d/%d, want partial 1/2", ok, blackPrinter.IsFull(), blackPrinter.Matched, blackPrinter.Total)
+	}
+	if len(blackPrinter.MatchedFilaments) != 1 || blackPrinter.MatchedFilaments[0].Name != "Black" {
+		t.Fatalf("black-only chip = %+v, want Black", blackPrinter.MatchedFilaments)
+	}
+	both, ok := byID["p-both"]
+	if !ok || !both.IsFull() || both.Matched != 2 || both.Total != 2 {
+		t.Fatalf("black and white = present %v full %v matched %d/%d, want full 2/2", ok, both.IsFull(), both.Matched, both.Total)
+	}
+	if len(both.MatchedFilaments) != 2 || both.MatchedFilaments[0].Name != "Black" || both.MatchedFilaments[1].Name != "White" {
+		t.Fatalf("both chips = %+v, want Black then White", both.MatchedFilaments)
+	}
+	white, ok := byID["p-white"]
+	if !ok || white.IsFull() || white.Matched != 1 || white.Total != 2 {
+		t.Fatalf("white-only = present %v full %v matched %d/%d, want partial 1/2", ok, white.IsFull(), white.Matched, white.Total)
+	}
+	if len(white.MatchedFilaments) != 1 || white.MatchedFilaments[0].Name != "White" {
+		t.Fatalf("white-only chip = %+v, want White", white.MatchedFilaments)
 	}
 }

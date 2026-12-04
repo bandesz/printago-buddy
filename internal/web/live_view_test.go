@@ -337,6 +337,110 @@ func TestBuildQueueView(t *testing.T) {
 	})
 }
 
+func TestBuildQueueViewCollapsesQuantity(t *testing.T) {
+	red := "#FF0000FF"
+	blue := "#0000FFFF"
+	partID := "part-lid"
+	otherPart := "part-other"
+	parent := "parent-plate"
+	lid := func(id, label, variant string) printago.PrintJob {
+		return printago.PrintJob{
+			ID:       id,
+			PartID:   &partID,
+			PartName: "Hexagon lid",
+			Label:    label,
+			Priority: 100,
+			MaterialAssignments: printago.MaterialAssignments{
+				"0": {{VariantID: variant, MaterialID: "mat-pla"}},
+			},
+		}
+	}
+	tagged := lid("job-tag", "9pcs", "var-red")
+	tagged.RequiredPrinterTags = map[string]string{"printer.id": "p9"}
+	other := lid("job-other-part", "9pcs", "var-red")
+	other.PartID = &otherPart
+	low := lid("job-low", "9pcs", "var-red")
+	low.Priority = 1000
+	child := lid("job-child", "9pcs", "var-red")
+	child.ParentJobID = &parent
+
+	api := &viewClient{
+		jobs: []printago.PrintJob{
+			lid("job-a", "9pcs", "var-red"),
+			{
+				ID: "job-b", PartName: "Hexagon bottom", Label: "bottom", Priority: 100,
+				MaterialAssignments: printago.MaterialAssignments{
+					"0": {{VariantID: "var-blue", MaterialID: "mat-pla"}},
+				},
+			},
+			lid("job-c", "9pcs", "var-red"),
+			low,
+			lid("job-d", "9pcs", "var-red"),
+			lid("job-e", "other", "var-red"),
+			lid("job-f", "9pcs", "var-blue"),
+			tagged,
+			other,
+			child,
+		},
+		materials: []printago.Material{{ID: "mat-pla", Name: "PLA Basic", Type: "PLA"}},
+		variants: []printago.MaterialVariant{
+			{ID: "var-red", MaterialID: "mat-pla", Name: "Red", Color: &red},
+			{ID: "var-blue", MaterialID: "mat-pla", Name: "Blue", Color: &blue},
+		},
+	}
+	plan := &smartqueue.Plan{Rows: map[string]smartqueue.Row{
+		"job-a":          {PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned},
+		"job-b":          {PrinterID: "p2", PrinterName: "Beta", Status: smartqueue.StatusAssigned},
+		"job-c":          {PrinterID: "p3", PrinterName: "Gamma", Status: smartqueue.StatusAssigned},
+		"job-d":          {Status: smartqueue.StatusWaiting},
+		"job-e":          {PrinterID: "p4", PrinterName: "Delta", Status: smartqueue.StatusAssigned},
+		"job-f":          {PrinterID: "p5", PrinterName: "Epsilon", Status: smartqueue.StatusAssigned},
+		"job-tag":        {PrinterID: "p9", PrinterName: "Tagged", Status: smartqueue.StatusAssigned},
+		"job-other-part": {PrinterID: "p8", PrinterName: "Other", Status: smartqueue.StatusAssigned},
+		"job-child":      {Status: smartqueue.StatusMerged},
+		"job-low":        {Status: smartqueue.StatusWaiting},
+	}}
+	srv := newViewServer(t, api, plan)
+
+	view := srv.BuildQueueView(context.Background(), nil)
+
+	assertQueueViewShape(t, view)
+	wantIDs := []string{"job-a", "job-b", "job-e", "job-f", "job-tag", "job-other-part", "job-child", "job-low"}
+	wantSections := []string{"normal", "normal", "normal", "normal", "normal", "normal", "normal", "low"}
+	if len(view.Rows) != len(wantIDs) {
+		t.Fatalf("rows = %d, want %d", len(view.Rows), len(wantIDs))
+	}
+	for i, row := range view.Rows {
+		if row.ID != wantIDs[i] || row.Section != wantSections[i] {
+			t.Fatalf("row %d = %s/%s, want %s/%s", i, row.ID, row.Section, wantIDs[i], wantSections[i])
+		}
+	}
+	group := rowByID(t, view, "job-a").HTML
+	if !strings.Contains(group, ">x3<") || strings.Contains(group, ">x1<") {
+		t.Fatalf("quantity badge missing:\n%s", group)
+	}
+	if !strings.Contains(group, `class="assignment-list"`) {
+		t.Fatalf("assignment list missing:\n%s", group)
+	}
+	alpha := strings.Index(group, ">Alpha<")
+	gamma := strings.Index(group, ">Gamma<")
+	if alpha < 0 || gamma < alpha {
+		t.Fatalf("assigned printers = %q, want Alpha then Gamma", group)
+	}
+	if strings.Contains(group, "Waiting for a printer") || strings.Contains(group, `value="job-c"`) || strings.Contains(group, `value="job-d"`) {
+		t.Fatalf("collapsed copies leaked into the row:\n%s", group)
+	}
+	if strings.Contains(rowByID(t, view, "job-b").HTML, "assignment-list") || strings.Contains(rowByID(t, view, "job-b").HTML, "job-count") {
+		t.Fatalf("single job rendered a quantity badge or printer list:\n%s", rowByID(t, view, "job-b").HTML)
+	}
+	if !strings.Contains(rowByID(t, view, "job-low").HTML, ">x1<") && strings.Contains(rowByID(t, view, "job-low").HTML, "job-count") {
+		t.Fatalf("low copy joined the normal quantity:\n%s", rowByID(t, view, "job-low").HTML)
+	}
+	if strings.Count(view.SnapshotHTML, ">Hexagon lid<") != 7 {
+		t.Fatalf("lid rows = %d, want the quantity group plus the distinct jobs", strings.Count(view.SnapshotHTML, ">Hexagon lid<"))
+	}
+}
+
 func assertQueueViewShape(t *testing.T, view *QueueView) {
 	t.Helper()
 	if view == nil {

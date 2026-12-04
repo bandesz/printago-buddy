@@ -55,7 +55,7 @@ Buddy instead weights each pending job by age, `2^(age / half-life)`, matches no
 - There is no confirm step on Prioritize. There is a confirm step on both switch directions.
 - A manual reload of `/queue` reads the cached plan and does not rematch. The 10-second timer reload is withdrawn by [live-updates](../live-updates/).
 - A priority other than `1000` is a normal job. `1000` is low.
-- The queue page lists one row per visible pending job. Copies that share a part, label, and colors are separate rows, each with its own assignment. The xN collapse is not rendered.
+- The queue page lists one row per visible pending job, except copies that share a part, label, colors, and printer requirements. Those copies are one row with an xN badge. The assignment cell lists every printer the plan assigned to that group. A single assignment stays one printer name. Merged-plate children stay separate rows.
 - `Plan.Enabled` matches the state file as soon as that file is saved. Assignment rows publish only after a finished recompute, and, when the switch is on, only after every reservation PATCH for that plan has succeeded.
 - Edge weight depends only on the job. All weights are positive.
 - Weights inside one stage are divided by that stage's maximum before the solver. The winning set of edges stays the same.

@@ -44,11 +44,10 @@ func (c PrinterCandidate) IsFull() bool { return c.Level == MatchFull }
 // matSpec identifies a material by variantId and/or materialId.
 type matSpec struct{ variantID, materialID string }
 
-// reqSlot pairs the match alternatives for a required slot with the source
-// assignment, so that filament display info can be looked up on a match.
+// reqSlot is one filament channel. options are acceptable filaments for that
+// channel, preferred first. A printer matches the channel by loading any one.
 type reqSlot struct {
-	alts       []matSpec
-	assignment printago.PartMaterialAssignment
+	options []printago.PartMaterialAssignment
 }
 
 // RankPrinters returns up to 3 best-matching printers for a job, ordered best
@@ -86,7 +85,7 @@ func RankJobPrinters(
 ) []PrinterCandidate {
 	var required []reqSlot
 	for _, slot := range requirementSlots(job, partAssignments) {
-		if len(slot.alts) == 0 {
+		if len(slot.options) == 0 {
 			continue
 		}
 		required = append(required, slot)
@@ -114,11 +113,13 @@ func RankJobPrinters(
 		matched := 0
 		var matchedFilaments []MatchedFilament
 		for _, req := range required {
-			if printerSatisfiesSlot(slotsByPrinter[p.ID], req.alts) {
-				matched++
-				matchedFilaments = append(matchedFilaments,
-					buildMatchedFilament(req.assignment, variantsByID, materialsByID))
+			option, ok := matchedOption(slotsByPrinter[p.ID], req.options)
+			if !ok {
+				continue
 			}
+			matched++
+			matchedFilaments = append(matchedFilaments,
+				buildMatchedFilament(option, variantsByID, materialsByID))
 		}
 
 		totalMatched := matched
@@ -197,6 +198,19 @@ func JobFilaments(
 		lines = append(lines, JobMaterial{Colors: colors})
 	}
 
+	for _, rows := range groupPartAssignments(partAssignments, overridden) {
+		colors := make([]MatchedFilament, 0, len(rows))
+		for _, assignment := range rows {
+			colors = append(colors, buildMatchedFilament(assignment, variantsByID, materialsByID))
+		}
+		lines = append(lines, JobMaterial{Colors: colors})
+	}
+	return lines
+}
+
+// groupPartAssignments returns one slice per filament channel. Assignments
+// that share an index are alternatives for that channel, preferred first.
+func groupPartAssignments(partAssignments []printago.PartMaterialAssignment, overridden map[int]struct{}) [][]printago.PartMaterialAssignment {
 	grouped := make([][]printago.PartMaterialAssignment, 0)
 	indexPos := make(map[int]int)
 	for _, assignment := range partAssignments {
@@ -218,13 +232,11 @@ func JobFilaments(
 		sort.SliceStable(rows, func(i, j int) bool {
 			return rows[i].Priority < rows[j].Priority
 		})
-		colors := make([]MatchedFilament, 0, len(rows))
-		for _, assignment := range rows {
-			colors = append(colors, buildMatchedFilament(assignment, variantsByID, materialsByID))
-		}
-		lines = append(lines, JobMaterial{Colors: colors})
 	}
-	return lines
+	sort.SliceStable(grouped, func(i, j int) bool {
+		return grouped[i][0].Index < grouped[j][0].Index
+	})
+	return grouped
 }
 
 func colorsFromSpecs(
@@ -278,48 +290,38 @@ func requirementSlots(job printago.PrintJob, partAssignments []printago.PartMate
 		overridden[idx] = struct{}{}
 		slots = append(slots, slot)
 	}
-	for _, a := range partAssignments {
-		if _, skip := overridden[a.Index]; skip {
-			continue
-		}
-		if a.VariantID == "" && a.MaterialID == "" {
-			continue
-		}
-		slots = append(slots, reqSlot{
-			alts:       []matSpec{{variantID: a.VariantID, materialID: a.MaterialID}},
-			assignment: a,
-		})
+	for _, options := range groupPartAssignments(partAssignments, overridden) {
+		slots = append(slots, reqSlot{options: options})
 	}
 	return slots
 }
 
 func slotFromSpecs(specs []printago.MaterialSpec) (reqSlot, bool) {
-	var alts []matSpec
-	var preferred *printago.MaterialSpec
-	for i := range specs {
-		spec := specs[i]
-		if spec.VariantID == "" && spec.MaterialID == "" && spec.MaterialType == "" {
+	var options []printago.PartMaterialAssignment
+	for _, spec := range specs {
+		if spec.VariantID == "" && spec.MaterialID == "" {
 			continue
 		}
-		if preferred == nil {
-			copied := spec
-			preferred = &copied
-		}
-		if spec.VariantID != "" || spec.MaterialID != "" {
-			alts = append(alts, matSpec{variantID: spec.VariantID, materialID: spec.MaterialID})
-		}
+		options = append(options, printago.PartMaterialAssignment{
+			VariantID:    spec.VariantID,
+			MaterialID:   spec.MaterialID,
+			MaterialType: spec.MaterialType,
+		})
 	}
-	if preferred == nil {
+	if len(options) == 0 {
 		return reqSlot{}, false
 	}
-	return reqSlot{
-		alts: alts,
-		assignment: printago.PartMaterialAssignment{
-			VariantID:    preferred.VariantID,
-			MaterialID:   preferred.MaterialID,
-			MaterialType: preferred.MaterialType,
-		},
-	}, true
+	return reqSlot{options: options}, true
+}
+
+// matchedOption returns the preferred loaded filament that satisfies the channel.
+func matchedOption(printerSlots []printago.PrinterSlot, options []printago.PartMaterialAssignment) (printago.PartMaterialAssignment, bool) {
+	for _, option := range options {
+		if printerSatisfiesSlot(printerSlots, []matSpec{{variantID: option.VariantID, materialID: option.MaterialID}}) {
+			return option, true
+		}
+	}
+	return printago.PartMaterialAssignment{}, false
 }
 
 func sortedChannelKeys(assignments printago.MaterialAssignments) []string {
