@@ -6,10 +6,10 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 
 ## Batch 1: Batch tag client
 **Scope:** `PATCH /v1/print-jobs/tags` on the Printago client and every `ClientInterface` implementor. Excludes: scheduler policy, queue-page copy.
-**Status:** in progress
+**Status:** done
 
 ### Task 1.1: SetPrintJobUserTags
-**Status:** in progress
+**Status:** done — `c47a1e5`
 - Files: Modify `internal/printago/client.go`, `internal/printago/client_test.go`, `internal/printago/store.go`, `internal/printago/store_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -25,10 +25,10 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 
 ## Batch 2: Tag diff
 **Scope:** Pure selection of add, remove, and pin writes. Excludes: HTTP and the scheduler loop.
-**Status:** pending
+**Status:** in progress
 
 ### Task 2.1: TagDiff
-**Status:** pending
+**Status:** in progress
 - Files: Create `internal/smartqueue/tagdiff.go`, `internal/smartqueue/tagdiff_test.go`
 - TDD: yes
 - UI flow: N/A
