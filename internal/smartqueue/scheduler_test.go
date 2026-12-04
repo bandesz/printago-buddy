@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,6 +57,7 @@ func TestEnableReadsSettingsSavesMergingSnapshotThenPausesMatching(t *testing.T)
 				PrioritizedJobIDs:  []string{"keep"},
 			})
 			assertEnabled(t, env.sched.Snapshot())
+			assertNoTagOrQueue(t, env.api.calls)
 		})
 	}
 }
@@ -84,6 +86,7 @@ func TestEnableKeepsSavedAutomaticMerging(t *testing.T) {
 		t.Fatalf("state at settings patch = %+v, want the saved merging snapshot", env.api.stateAtPatch)
 	}
 	assertMatchingPaused(t, env.api.updates[0])
+	assertNoTagOrQueue(t, env.api.calls)
 }
 
 func TestEnableTruncationRetriesMissingJobIDs(t *testing.T) {
@@ -117,7 +120,14 @@ func TestEnableTruncationRetriesMissingJobIDs(t *testing.T) {
 	if err := env.sched.Enable(context.Background()); err != nil {
 		t.Fatalf("Enable() error = %v", err)
 	}
+	assertNoTagOrQueue(t, env.api.calls)
+	if slices.Contains(env.api.calls, "group-matching") {
+		t.Fatalf("calls = %v, want Enable to return before group matching", env.api.calls)
+	}
 
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
 	if len(env.api.groupIDs) != 2 ||
 		!slices.Equal(env.api.groupIDs[0], []string{"a", "b"}) ||
 		!slices.Equal(env.api.groupIDs[1], []string{"b"}) {
@@ -139,15 +149,16 @@ func TestEnableNamedTruncationDoesNotParkOrRun(t *testing.T) {
 		{result: printago.GroupMatchingResult{Truncated: true}},
 	}
 
-	err := env.sched.Enable(context.Background())
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v, want the settings call to succeed", err)
+	}
+	assertNoTagOrQueue(t, env.api.calls)
+
+	err := env.sched.Poll(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "truncated") {
-		t.Fatalf("Enable() error = %v, want truncation", err)
+		t.Fatalf("Poll() error = %v, want truncation", err)
 	}
-	for _, call := range env.api.calls {
-		if call == "update-tags" || call == "run-queue" {
-			t.Fatalf("calls = %v, want no park and no queue run", env.api.calls)
-		}
-	}
+	assertNoTagOrQueue(t, env.api.calls)
 	if len(env.api.groupIDs) != 2 || !slices.Equal(env.api.groupIDs[1], []string{"job-1", "job-2"}) {
 		t.Fatalf("group matching ids = %#v, want a named retry of the omitted jobs", env.api.groupIDs)
 	}
@@ -165,6 +176,14 @@ func TestEnableWritesReservationsPublishesPlanAndRunsQueue(t *testing.T) {
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
 		}
+		assertNoTagOrQueue(t, env.api.calls)
+		if slices.Contains(env.api.calls, "get-slots") || slices.Contains(env.api.calls, "get-jobs") {
+			t.Fatalf("calls = %v, want Enable to return before reading the queue", env.api.calls)
+		}
+
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
 
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
@@ -174,22 +193,20 @@ func TestEnableWritesReservationsPublishesPlanAndRunsQueue(t *testing.T) {
 		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
 		assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-			"old":   {"filament.type": "PLA", "printer.id": "p1"},
-			"young": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
+			"old": {"filament.type": "PLA", "printer.id": "p1"},
 		})
+		assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"young"}, add: []string{"buddy-hold"}})
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 		}
-		if slices.Contains(env.api.calls, "get-slots") {
-			t.Fatal("Enable fetched printer slots")
-		}
 		if slices.Contains(env.api.calls, "troubleshoot") {
-			t.Fatal("Enable troubleshot a group with no tags-match failure")
+			t.Fatal("Poll troubleshot a group with no tags-match failure")
 		}
 		if len(env.api.groupIDs) != 1 || !slices.Equal(env.api.groupIDs[0], []string{"young", "old"}) {
 			t.Fatalf("group matching ids = %#v, want [young old]", env.api.groupIDs)
 		}
-		assertCallOrder(t, env.api.calls, "patch-settings", "update-tags")
+		assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+		assertCallOrder(t, env.api.calls, "set-user-tags", "update-tags")
 		assertCallOrder(t, env.api.calls, "update-tags", "run-queue")
 	})
 
@@ -199,6 +216,10 @@ func TestEnableWritesReservationsPublishesPlanAndRunsQueue(t *testing.T) {
 
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		assertNoTagOrQueue(t, env.api.calls)
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
@@ -217,6 +238,9 @@ func TestEnableDoesNotRunQueueWhenNoAssignedPrinterIsReady(t *testing.T) {
 
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 
 		snap := env.sched.Snapshot()
@@ -239,13 +263,17 @@ func TestEnableDoesNotRunQueueWhenNoAssignedPrinterIsReady(t *testing.T) {
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
 		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
 
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
 		assertRow(t, snap, "job-1", smartqueue.Row{Status: smartqueue.StatusIncompatible})
-		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-			"job-1": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
-		})
+		assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"job-1"}, add: []string{"buddy-hold"}})
+		if len(env.api.tagPatches) != 0 {
+			t.Fatalf("tag patches = %#v, want the park tag on the batch route", env.api.tagPatches)
+		}
 		if env.api.runCalls != 0 {
 			t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
 		}
@@ -259,6 +287,9 @@ func TestEnableTagsMatchReadyCheckGatesRunQueue(t *testing.T) {
 
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 
 		snap := env.sched.Snapshot()
@@ -283,6 +314,9 @@ func TestEnableTagsMatchReadyCheckGatesRunQueue(t *testing.T) {
 
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
@@ -321,9 +355,12 @@ func TestEnableRunQueueErrorPublishesPlanSetsErr(t *testing.T) {
 	env.api.setSingleJob("job-1", true, "")
 	env.api.runErr = errors.New("queue run failed")
 
-	err := env.sched.Enable(context.Background())
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v, want the settings call to succeed", err)
+	}
+	err := env.sched.Poll(context.Background())
 	if !errors.Is(err, env.api.runErr) {
-		t.Fatalf("Enable() error = %v, want %v", err, env.api.runErr)
+		t.Fatalf("Poll() error = %v, want %v", err, env.api.runErr)
 	}
 
 	snap := env.sched.Snapshot()
@@ -354,7 +391,7 @@ func TestEnableStateFileErrorLeavesEnabledFalseAndSkipsSettingsPatch(t *testing.
 	if err == nil {
 		t.Fatal("Enable() error = nil, want a state file error")
 	}
-	if slices.Contains(api.calls, "patch-settings") || slices.Contains(api.calls, "update-tags") || slices.Contains(api.calls, "run-queue") {
+	if slices.Contains(api.calls, "patch-settings") || slices.Contains(api.calls, "update-tags") || slices.Contains(api.calls, "set-user-tags") || slices.Contains(api.calls, "run-queue") {
 		t.Fatalf("calls = %v, want no settings patch, reservation, or queue run", api.calls)
 	}
 	snap := sched.Snapshot()
@@ -388,7 +425,7 @@ func TestEnableSettingsPatchErrorLeavesEnabledTrue(t *testing.T) {
 	}
 	for _, call := range env.api.calls {
 		switch call {
-		case "get-jobs", "get-printers", "get-slots", "group-matching", "troubleshoot", "update-tags", "run-queue":
+		case "get-jobs", "get-printers", "get-slots", "group-matching", "troubleshoot", "update-tags", "set-user-tags", "run-queue":
 			t.Fatalf("calls = %v, want no recompute after the settings patch failed", env.api.calls)
 		}
 	}
@@ -399,6 +436,9 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		env := newEnableEnv(t)
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 		env.api.updateErr = errors.New("patch settings")
 		env.api.printers = []printago.Printer{{ID: "p2", Name: "Beta"}}
@@ -418,6 +458,7 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 		}
+		assertNoTagOrQueue(t, callsAfter(env.api.calls, "patch-settings"))
 	})
 
 	t.Run("reservation write", func(t *testing.T) {
@@ -425,14 +466,17 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
 		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
 		env.api.tagErr = errors.New("tag patch")
 		env.api.printers = []printago.Printer{{ID: "p2", Name: "Beta"}}
 		env.api.setSingleJob("beta", true, "")
-		tagsBefore := len(env.api.tagPatches)
+		env.api.resetCalls()
 
-		err := env.sched.Enable(context.Background())
+		err := env.sched.Poll(context.Background())
 		if !errors.Is(err, env.api.tagErr) {
-			t.Fatalf("Enable() error = %v, want %v", err, env.api.tagErr)
+			t.Fatalf("Poll() error = %v, want %v", err, env.api.tagErr)
 		}
 
 		snap := env.sched.Snapshot()
@@ -441,10 +485,10 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		if _, ok := snap.Rows["beta"]; ok {
 			t.Fatalf("rows = %#v, want the previous plan", snap.Rows)
 		}
-		if env.api.runCalls != 1 {
-			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
+		if env.api.runCalls != 0 {
+			t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
 		}
-		if len(env.api.tagPatches) <= tagsBefore {
+		if len(env.api.tagPatches) == 0 && len(env.api.userTags) == 0 {
 			t.Fatal("reservation write was not attempted")
 		}
 	})
@@ -454,13 +498,17 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
 		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
 		env.api.runErr = errors.New("queue run failed")
 		env.api.printers = []printago.Printer{{ID: "p2", Name: "Beta"}}
 		env.api.setSingleJob("beta", true, "")
+		env.api.resetCalls()
 
-		err := env.sched.Enable(context.Background())
+		err := env.sched.Poll(context.Background())
 		if !errors.Is(err, env.api.runErr) {
-			t.Fatalf("Enable() error = %v, want %v", err, env.api.runErr)
+			t.Fatalf("Poll() error = %v, want %v", err, env.api.runErr)
 		}
 
 		snap := env.sched.Snapshot()
@@ -515,15 +563,19 @@ func TestEnableFailureBeforeReserveIsRetriedWhenSignaturesMatch(t *testing.T) {
 			if err := env.sched.Poll(context.Background()); err != nil {
 				t.Fatalf("Poll() error = %v", err)
 			}
-			if len(env.api.tagPatches) != 0 || len(env.api.updates) != 0 {
-				t.Fatalf("patches while off: tags %#v settings %#v", env.api.tagPatches, env.api.updates)
+			if len(env.api.tagPatches) != 0 || len(env.api.userTags) != 0 || len(env.api.updates) != 0 {
+				t.Fatalf("patches while off: tags %#v user %#v settings %#v", env.api.tagPatches, env.api.userTags, env.api.updates)
 			}
 			before := env.sched.Snapshot()
 
+			if err := env.sched.Enable(context.Background()); err != nil {
+				t.Fatalf("Enable() error = %v, want the switch saved before reconcile", err)
+			}
+			assertNoTagOrQueue(t, env.api.calls)
 			tc.fail(env.api)
-			err := env.sched.Enable(context.Background())
+			err := env.sched.Poll(context.Background())
 			if err == nil {
-				t.Fatal("Enable() error = nil, want a failure before reserve succeeded")
+				t.Fatal("Poll() error = nil, want a failure before reserve succeeded")
 			}
 			failed := env.sched.Snapshot()
 			assertEnabled(t, failed)
@@ -542,7 +594,7 @@ func TestEnableFailureBeforeReserveIsRetriedWhenSignaturesMatch(t *testing.T) {
 			if err = env.sched.Poll(context.Background()); err != nil {
 				t.Fatalf("Poll() error = %v", err)
 			}
-			if len(env.api.tagPatches) == 0 {
+			if len(env.api.tagPatches) == 0 && len(env.api.userTags) == 0 {
 				t.Fatal("reservation diff was not retried")
 			}
 			if slices.Contains(env.api.calls, "patch-settings") {
@@ -557,12 +609,15 @@ func TestEnableRunQueueErrorIsRetriedWhenSignaturesMatch(t *testing.T) {
 	if err := env.sched.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll() error = %v", err)
 	}
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
 	env.api.runErr = errors.New("queue run failed")
 	env.api.resetCalls()
 
-	err := env.sched.Enable(context.Background())
+	err := env.sched.Poll(context.Background())
 	if !errors.Is(err, env.api.runErr) {
-		t.Fatalf("Enable() error = %v, want %v", err, env.api.runErr)
+		t.Fatalf("Poll() error = %v, want %v", err, env.api.runErr)
 	}
 	snap := env.sched.Snapshot()
 	assertEnabled(t, snap)
@@ -571,8 +626,8 @@ func TestEnableRunQueueErrorIsRetriedWhenSignaturesMatch(t *testing.T) {
 	}
 	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
 	assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
-	if len(env.api.tagPatches) == 0 {
-		t.Fatal("Enable did not write reservations")
+	if len(env.api.tagPatches) == 0 && len(env.api.userTags) == 0 {
+		t.Fatal("Poll did not write reservations")
 	}
 
 	env.api.runErr = nil
@@ -598,6 +653,10 @@ func TestEnableSuccessLeavesUnchangedPollIdle(t *testing.T) {
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
 		}
+		assertNoTagOrQueue(t, env.api.calls)
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 		}
@@ -621,6 +680,9 @@ func TestEnableSuccessLeavesUnchangedPollIdle(t *testing.T) {
 		}
 		if err := env.sched.Enable(context.Background()); err != nil {
 			t.Fatalf("Enable() error = %v", err)
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
 		}
 		if env.api.runCalls != 0 {
 			t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
@@ -657,15 +719,20 @@ func TestEnableTroubleshootsRepresentativeTagsMatch(t *testing.T) {
 	if err := env.sched.Enable(context.Background()); err != nil {
 		t.Fatalf("Enable() error = %v", err)
 	}
+	assertNoTagOrQueue(t, env.api.calls)
+	if slices.Contains(env.api.calls, "troubleshoot") {
+		t.Fatalf("calls = %v, want Enable to return before troubleshoot", env.api.calls)
+	}
 
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
 	if !slices.Equal(env.api.troubleIDs, []string{"job-1"}) {
 		t.Fatalf("troubleshoot ids = %#v, want [job-1]", env.api.troubleIDs)
 	}
 	snap := env.sched.Snapshot()
 	assertRow(t, snap, "job-1", smartqueue.Row{Status: smartqueue.StatusIncompatible})
-	assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-		"job-1": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
-	})
+	assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"job-1"}, add: []string{"buddy-hold"}})
 	if env.api.runCalls != 0 {
 		t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
 	}
@@ -719,25 +786,13 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 				t.Fatalf("Disable() error = %v", err)
 			}
 
-			assertPatchIDs(t, env.api.tagPatches, "pinned", "parked", "unreadable")
-			assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-				"pinned": {
-					"filament.type": "PLA",
-					"nozzle.size":   "0.4",
-					"user.tags":     "&=nozzle",
-				},
-				"parked": {"filament.type": "PLA"},
-				"unreadable": {
-					"filament.type": "PLA",
-				},
-			})
+			assertNoTagOrQueue(t, env.api.calls)
 			if len(env.api.updates) != 1 {
 				t.Fatalf("settings patches = %d, want 1", len(env.api.updates))
 			}
 			assertMatchingRestored(t, env.api.updates[0], tc.merging)
-			assertCallOrder(t, env.api.calls, "update-tags", "patch-settings")
-			if !env.api.stateAtPatch.Enabled || !env.api.stateAtPatch.HasMergingSnapshot {
-				t.Fatalf("state when settings were patched = %+v, want still enabled with a merging snapshot", env.api.stateAtPatch)
+			if env.api.stateAtPatch.Enabled || !env.api.stateAtPatch.HasMergingSnapshot || env.api.stateAtPatch.AutomaticMerging != tc.merging {
+				t.Fatalf("state when settings were patched = %+v, want enabled false with merging %v", env.api.stateAtPatch, tc.merging)
 			}
 			assertState(t, env.path, smartqueue.State{
 				Enabled:            false,
@@ -748,6 +803,26 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 			assertDisabledKeepsRows(t, before, env.sched.Snapshot())
 			if env.api.runCalls != 0 {
 				t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
+			}
+
+			env.api.resetCalls()
+			if err := env.sched.Poll(context.Background()); err != nil {
+				t.Fatalf("Poll() error = %v", err)
+			}
+			assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"parked"}, remove: []string{"buddy-hold"}})
+			assertPatchIDs(t, env.api.tagPatches, "unreadable", "pinned")
+			assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
+				"pinned": {
+					"filament.type": "PLA",
+					"nozzle.size":   "0.4",
+					"user.tags":     "&=nozzle",
+				},
+				"unreadable": {
+					"filament.type": "PLA",
+				},
+			})
+			if slices.Contains(env.api.calls, "patch-settings") {
+				t.Fatalf("calls = %v, want clears without another settings patch", env.api.calls)
 			}
 		})
 	}
@@ -775,6 +850,7 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 			t.Fatalf("settings patches = %d, want 1", len(env.api.updates))
 		}
 		assertMatchingRestored(t, env.api.updates[0], false)
+		assertNoTagOrQueue(t, env.api.calls)
 		assertState(t, env.path, smartqueue.State{
 			Enabled:            false,
 			HasMergingSnapshot: false,
@@ -785,57 +861,28 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 	})
 }
 
-func TestDisableTagOrSettingsErrorLeavesEnabledTrue(t *testing.T) {
-	t.Run("invalid user tags", func(t *testing.T) {
-		env := enabledScheduler(t, true)
-		before := env.sched.Snapshot()
-		env.api.jobs = []printago.PrintJob{
-			taggedJob("first", map[string]string{"filament.type": "PLA", "printer.id": "p1"}),
-			taggedJob("bad", map[string]string{"filament.type": "PLA", "user.tags": "not-an-and-list"}),
-			taggedJob("later", map[string]string{"filament.type": "PLA", "printer.id": "p2"}),
-		}
-
-		err := env.sched.Disable(context.Background())
-		if !errors.Is(err, smartqueue.ErrUserTags) {
-			t.Fatalf("Disable() error = %v, want ErrUserTags", err)
-		}
-
-		assertPatchIDs(t, env.api.tagPatches, "first")
-		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-			"first": {"filament.type": "PLA"},
-		})
-		assertStillEnabled(t, env, before)
-	})
-
-	t.Run("tag patch", func(t *testing.T) {
-		env := enabledScheduler(t, true)
-		before := env.sched.Snapshot()
-		env.api.tagErr = errors.New("tag patch")
-		env.api.jobs = []printago.PrintJob{
-			taggedJob("first", map[string]string{"filament.type": "PLA", "printer.id": "p1"}),
-			taggedJob("later", map[string]string{"filament.type": "PLA", "user.tags": "&=buddy-hold"}),
-		}
-
-		err := env.sched.Disable(context.Background())
-		if !errors.Is(err, env.api.tagErr) {
-			t.Fatalf("Disable() error = %v, want %v", err, env.api.tagErr)
-		}
-
-		assertPatchIDs(t, env.api.tagPatches, "first")
-		assertStillEnabled(t, env, before)
-	})
-
-	t.Run("job list", func(t *testing.T) {
+func TestDisableSettingsErrorLeavesSwitchOff(t *testing.T) {
+	t.Run("dirty jobs do not block the switch", func(t *testing.T) {
 		env := enabledScheduler(t, true)
 		before := env.sched.Snapshot()
 		env.api.jobsErr = errors.New("jobs")
-
-		err := env.sched.Disable(context.Background())
-		if !errors.Is(err, env.api.jobsErr) {
-			t.Fatalf("Disable() error = %v, want %v", err, env.api.jobsErr)
+		env.api.tagErr = errors.New("tag patch")
+		env.api.jobs = []printago.PrintJob{
+			taggedJob("bad", map[string]string{"filament.type": "PLA", "user.tags": "not-an-and-list"}),
+			taggedJob("pinned", map[string]string{"filament.type": "PLA", "printer.id": "p1"}),
 		}
 
-		assertStillEnabled(t, env, before)
+		if err := env.sched.Disable(context.Background()); err != nil {
+			t.Fatalf("Disable() error = %v, want the switch saved without reading jobs", err)
+		}
+		assertNoTagOrQueue(t, env.api.calls)
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: false,
+			AutomaticMerging:   true,
+			PrioritizedJobIDs:  []string{"keep"},
+		})
+		assertDisabledKeepsRows(t, before, env.sched.Snapshot())
 	})
 
 	t.Run("settings patch", func(t *testing.T) {
@@ -851,12 +898,23 @@ func TestDisableTagOrSettingsErrorLeavesEnabledTrue(t *testing.T) {
 			t.Fatalf("Disable() error = %v, want %v", err, env.api.updateErr)
 		}
 
-		assertPatchIDs(t, env.api.tagPatches, "pinned")
-		assertCallOrder(t, env.api.calls, "update-tags", "patch-settings")
-		if !env.api.stateAtPatch.Enabled {
-			t.Fatalf("state when settings were patched = %+v, want enabled true", env.api.stateAtPatch)
+		if env.api.stateAtPatch.Enabled || !env.api.stateAtPatch.HasMergingSnapshot {
+			t.Fatalf("state when settings were patched = %+v, want enabled false with the merging snapshot kept", env.api.stateAtPatch)
 		}
-		assertStillEnabled(t, env, before)
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+			PrioritizedJobIDs:  []string{"keep"},
+		})
+		snap := env.sched.Snapshot()
+		if snap == nil || snap.Enabled {
+			t.Fatalf("Snapshot() = %+v, want the saved off switch", snap)
+		}
+		if before == nil || !maps.Equal(before.Rows, snap.Rows) {
+			t.Fatalf("rows = %#v, want %#v", snap, before)
+		}
+		assertNoTagOrQueue(t, env.api.calls)
 	})
 }
 
@@ -885,24 +943,6 @@ func assertDisabledKeepsRows(t *testing.T, before, after *smartqueue.Plan) {
 	}
 	if before == nil || !maps.Equal(before.Rows, after.Rows) {
 		t.Fatalf("rows = %#v, want %#v", after, before)
-	}
-}
-
-func assertStillEnabled(t *testing.T, env *enableEnv, before *smartqueue.Plan) {
-	t.Helper()
-	if slices.Contains(env.api.calls, "patch-settings") && env.api.updateErr == nil {
-		t.Fatalf("calls = %v, want no settings patch", env.api.calls)
-	}
-	assertState(t, env.path, smartqueue.State{
-		Enabled:            true,
-		HasMergingSnapshot: true,
-		AutomaticMerging:   true,
-		PrioritizedJobIDs:  []string{"keep"},
-	})
-	snap := env.sched.Snapshot()
-	assertEnabled(t, snap)
-	if before == nil || !maps.Equal(before.Rows, snap.Rows) {
-		t.Fatalf("rows = %#v, want %#v", snap, before)
 	}
 }
 
@@ -1026,6 +1066,18 @@ type tagPatch struct {
 	tags map[string]string
 }
 
+type userTagCall struct {
+	ids    []string
+	add    []string
+	remove []string
+}
+
+type observedDeadline struct {
+	call     string
+	deadline time.Time
+	at       time.Time
+}
+
 type enableAPI struct {
 	settings             printago.StoreSettings
 	settingsErr          error
@@ -1041,10 +1093,14 @@ type enableAPI struct {
 	troubleErr           error
 	troubleIDs           []string
 	tagPatches           []tagPatch
+	userTags             []userTagCall
 	tagErr               error
 	runErr               error
 	runCalls             int
 	calls                []string
+	deadlines            []observedDeadline
+	duringTag            func()
+	userTagSeen          chan struct{}
 	statePath            string
 	enabledAtGet         bool
 	enabledAtPatch       bool
@@ -1059,6 +1115,7 @@ type enableAPI struct {
 	stateAtMove          smartqueue.State
 	prioritizedAtReserve []string
 	jobsSeen             chan struct{}
+	mu                   sync.Mutex
 }
 
 type scriptedMatch struct {
@@ -1067,9 +1124,13 @@ type scriptedMatch struct {
 }
 
 func (a *enableAPI) resetCalls() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = nil
 	a.updates = nil
 	a.tagPatches = nil
+	a.userTags = nil
+	a.deadlines = nil
 	a.runCalls = 0
 	a.enabledAtPatch = false
 	a.stateAtPatch = smartqueue.State{}
@@ -1118,6 +1179,8 @@ func oneGroup(rep string, members []string, printerID string, matched bool, fail
 }
 
 func (a *enableAPI) GetPrinters(context.Context) ([]printago.Printer, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "get-printers")
 	if a.printersErr != nil {
 		return nil, a.printersErr
@@ -1126,6 +1189,8 @@ func (a *enableAPI) GetPrinters(context.Context) ([]printago.Printer, error) {
 }
 
 func (a *enableAPI) GetPrinterSlots(context.Context) ([]printago.PrinterSlot, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "get-slots")
 	if a.slotsErr != nil {
 		return nil, a.slotsErr
@@ -1146,6 +1211,8 @@ func (a *enableAPI) UpdatePrinterTags(context.Context, string, []string) error {
 }
 
 func (a *enableAPI) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "get-jobs")
 	if a.jobsSeen != nil {
 		close(a.jobsSeen)
@@ -1154,7 +1221,7 @@ func (a *enableAPI) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	if a.jobsErr != nil {
 		return nil, a.jobsErr
 	}
-	return a.jobs, nil
+	return append([]printago.PrintJob(nil), a.jobs...), nil
 }
 
 func (a *enableAPI) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
@@ -1164,6 +1231,8 @@ func (a *enableAPI) GetPartMaterialAssignments(context.Context, string) ([]print
 func (a *enableAPI) CancelPrintJob(context.Context, string) error { return nil }
 
 func (a *enableAPI) PrioritizePrintJob(_ context.Context, id string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "move-to-front")
 	a.moved = append(a.moved, id)
 	if a.statePath != "" {
@@ -1174,22 +1243,63 @@ func (a *enableAPI) PrioritizePrintJob(_ context.Context, id string) error {
 	return a.moveErr
 }
 
-func (a *enableAPI) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
-	return nil
+func (a *enableAPI) SetPrintJobUserTags(ctx context.Context, ids, add, remove []string) error {
+	a.mu.Lock()
+	a.noteDeadlineLocked(ctx, "set-user-tags")
+	a.calls = append(a.calls, "set-user-tags")
+	a.userTags = append(a.userTags, userTagCall{
+		ids:    append([]string(nil), ids...),
+		add:    append([]string(nil), add...),
+		remove: append([]string(nil), remove...),
+	})
+	err := a.tagErr
+	hook := a.duringTag
+	seen := a.userTagSeen
+	if err == nil {
+		for _, id := range ids {
+			a.addRemoveUserTagsLocked(id, add, remove)
+		}
+	}
+	a.mu.Unlock()
+	if seen != nil {
+		select {
+		case seen <- struct{}{}:
+		default:
+		}
+	}
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
-func (a *enableAPI) UpdatePrintJobTags(_ context.Context, id string, tags map[string]string) error {
+func (a *enableAPI) UpdatePrintJobTags(ctx context.Context, id string, tags map[string]string) error {
+	a.mu.Lock()
+	a.noteDeadlineLocked(ctx, "update-tags")
 	a.calls = append(a.calls, "update-tags")
-	a.tagPatches = append(a.tagPatches, tagPatch{id: id, tags: maps.Clone(tags)})
+	cloned := maps.Clone(tags)
+	a.tagPatches = append(a.tagPatches, tagPatch{id: id, tags: cloned})
 	if a.prioritizedAtReserve == nil && a.statePath != "" {
 		if state, err := smartqueue.LoadState(a.statePath); err == nil {
 			a.prioritizedAtReserve = append([]string(nil), state.PrioritizedJobIDs...)
 		}
 	}
-	return a.tagErr
+	err := a.tagErr
+	hook := a.duringTag
+	if err == nil {
+		a.writeJobTagsLocked(id, cloned)
+	}
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
-func (a *enableAPI) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
+func (a *enableAPI) GetStoreSettings(ctx context.Context) (printago.StoreSettings, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.noteDeadlineLocked(ctx, "get-settings")
 	a.calls = append(a.calls, "get-settings")
 	if a.statePath != "" {
 		if state, err := smartqueue.LoadState(a.statePath); err == nil {
@@ -1202,7 +1312,10 @@ func (a *enableAPI) GetStoreSettings(context.Context) (printago.StoreSettings, e
 	return a.settings, nil
 }
 
-func (a *enableAPI) UpdateStoreSettings(_ context.Context, update printago.StoreSettingsUpdate) error {
+func (a *enableAPI) UpdateStoreSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.noteDeadlineLocked(ctx, "patch-settings")
 	a.calls = append(a.calls, "patch-settings")
 	a.updates = append(a.updates, update)
 	if a.statePath != "" {
@@ -1215,6 +1328,8 @@ func (a *enableAPI) UpdateStoreSettings(_ context.Context, update printago.Store
 }
 
 func (a *enableAPI) GroupMatching(_ context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "group-matching")
 	a.groupIDs = append(a.groupIDs, append([]string(nil), ids...))
 	if a.statePath != "" {
@@ -1237,6 +1352,8 @@ func (a *enableAPI) GroupMatching(_ context.Context, ids []string) (printago.Gro
 }
 
 func (a *enableAPI) MatchingTroubleshoot(_ context.Context, id string) (printago.MatchingTroubleshootResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls = append(a.calls, "troubleshoot")
 	a.troubleIDs = append(a.troubleIDs, id)
 	if a.troubleErr != nil {
@@ -1245,10 +1362,78 @@ func (a *enableAPI) MatchingTroubleshoot(_ context.Context, id string) (printago
 	return a.trouble, nil
 }
 
-func (a *enableAPI) RunQueue(context.Context) error {
+func (a *enableAPI) RunQueue(ctx context.Context) error {
+	a.mu.Lock()
+	a.noteDeadlineLocked(ctx, "run-queue")
 	a.calls = append(a.calls, "run-queue")
 	a.runCalls++
-	return a.runErr
+	err := a.runErr
+	a.mu.Unlock()
+	return err
+}
+
+func (a *enableAPI) noteDeadlineLocked(ctx context.Context, call string) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return
+	}
+	a.deadlines = append(a.deadlines, observedDeadline{call: call, deadline: deadline, at: time.Now()})
+}
+
+func (a *enableAPI) writeJobTagsLocked(id string, tags map[string]string) {
+	for i := range a.jobs {
+		if a.jobs[i].ID != id {
+			continue
+		}
+		a.jobs[i].RequiredPrinterTags = maps.Clone(tags)
+		return
+	}
+}
+
+func (a *enableAPI) addRemoveUserTagsLocked(id string, add, remove []string) {
+	for i := range a.jobs {
+		if a.jobs[i].ID != id {
+			continue
+		}
+		tags := maps.Clone(a.jobs[i].RequiredPrinterTags)
+		if tags == nil {
+			tags = map[string]string{}
+		}
+		list := splitUserTags(tags["user.tags"])
+		for _, name := range remove {
+			list = withoutString(list, name)
+		}
+		for _, name := range add {
+			if !slices.Contains(list, name) {
+				list = append(list, name)
+			}
+		}
+		if len(list) == 0 {
+			delete(tags, "user.tags")
+		} else {
+			tags["user.tags"] = "&=" + strings.Join(list, "|")
+		}
+		a.jobs[i].RequiredPrinterTags = tags
+		return
+	}
+}
+
+func splitUserTags(raw string) []string {
+	raw = strings.TrimPrefix(raw, "&=")
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, "|")
+}
+
+func withoutString(list []string, drop string) []string {
+	kept := make([]string, 0, len(list))
+	for _, item := range list {
+		if item != drop {
+			kept = append(kept, item)
+		}
+	}
+	return kept
 }
 
 func TestStartupMissingStateFileDoesNotCallPrintago(t *testing.T) {
@@ -1312,10 +1497,11 @@ func TestRestartResumesEnabled(t *testing.T) {
 	}
 	assertMatchingPaused(t, env.api.updates[0])
 	assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-		"old":   {"filament.type": "PLA", "printer.id": "p1"},
-		"young": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
+		"old": {"filament.type": "PLA", "printer.id": "p1"},
 	})
-	assertCallOrder(t, env.api.calls, "patch-settings", "update-tags")
+	assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"young"}, add: []string{"buddy-hold"}})
+	assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+	assertCallOrder(t, env.api.calls, "update-tags", "run-queue")
 	if env.api.runCalls != 1 {
 		t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 	}
@@ -1370,16 +1556,14 @@ func TestIncompatibleJobIsParkedWhenEnabled(t *testing.T) {
 				t.Fatalf("Err = %q, want empty", snap.Err)
 			}
 			assertRow(t, snap, "job-1", smartqueue.Row{Status: smartqueue.StatusIncompatible})
-			assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-				"job-1": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
-			})
-			if _, pinned := env.api.tagPatches[0].tags["printer.id"]; pinned {
-				t.Fatalf("tags = %#v, want no printer.id", env.api.tagPatches[0].tags)
+			assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"job-1"}, add: []string{"buddy-hold"}})
+			if len(env.api.tagPatches) != 0 {
+				t.Fatalf("tag patches = %#v, want the park tag on the batch route", env.api.tagPatches)
 			}
 			if env.api.runCalls != 0 {
 				t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
 			}
-			assertCallOrder(t, env.api.calls, "patch-settings", "update-tags")
+			assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
 			assertMatchingPaused(t, env.api.updates[0])
 		})
 	}
@@ -1584,8 +1768,8 @@ func TestPollSettingsRetryContinuesIntoReserveAndRun(t *testing.T) {
 	if err := env.sched.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll() error = %v", err)
 	}
-	if len(env.api.tagPatches) != 0 || len(env.api.updates) != 0 || env.api.runCalls != 0 {
-		t.Fatalf("while off: tags %#v settings %#v runs %d", env.api.tagPatches, env.api.updates, env.api.runCalls)
+	if len(env.api.tagPatches) != 0 || len(env.api.userTags) != 0 || len(env.api.updates) != 0 || env.api.runCalls != 0 {
+		t.Fatalf("while off: tags %#v user %#v settings %#v runs %d", env.api.tagPatches, env.api.userTags, env.api.updates, env.api.runCalls)
 	}
 
 	env.api.updateErr = errors.New("patch settings")
@@ -1593,8 +1777,8 @@ func TestPollSettingsRetryContinuesIntoReserveAndRun(t *testing.T) {
 	if !errors.Is(err, env.api.updateErr) {
 		t.Fatalf("Enable() error = %v, want %v", err, env.api.updateErr)
 	}
-	if len(env.api.tagPatches) != 0 || env.api.runCalls != 0 {
-		t.Fatalf("after failed settings patch: tags %#v runs %d, want none", env.api.tagPatches, env.api.runCalls)
+	if len(env.api.tagPatches) != 0 || len(env.api.userTags) != 0 || env.api.runCalls != 0 {
+		t.Fatalf("after failed settings patch: tags %#v user %#v runs %d, want none", env.api.tagPatches, env.api.userTags, env.api.runCalls)
 	}
 
 	env.api.updateErr = nil
@@ -1608,13 +1792,14 @@ func TestPollSettingsRetryContinuesIntoReserveAndRun(t *testing.T) {
 	}
 	assertMatchingPaused(t, env.api.updates[0])
 	assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
-		"old":   {"filament.type": "PLA", "printer.id": "p1"},
-		"young": {"filament.type": "PLA", "user.tags": "&=buddy-hold"},
+		"old": {"filament.type": "PLA", "printer.id": "p1"},
 	})
+	assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"young"}, add: []string{"buddy-hold"}})
 	if env.api.runCalls != 1 {
 		t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 	}
-	assertCallOrder(t, env.api.calls, "patch-settings", "update-tags")
+	assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+	assertCallOrder(t, env.api.calls, "set-user-tags", "update-tags")
 	assertCallOrder(t, env.api.calls, "update-tags", "run-queue")
 	assertRow(t, env.sched.Snapshot(), "old", smartqueue.Row{
 		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
@@ -2508,6 +2693,366 @@ func TestSetHalfLife(t *testing.T) {
 	}
 }
 
+func assertNoTagOrQueue(t *testing.T, calls []string) {
+	t.Helper()
+	for _, call := range calls {
+		switch call {
+		case "update-tags", "set-user-tags", "run-queue":
+			t.Fatalf("calls = %v, want no tag write and no queue run", calls)
+		}
+	}
+}
+
+func assertUserTags(t *testing.T, got []userTagCall, want userTagCall) {
+	t.Helper()
+	if len(got) != 1 ||
+		!slices.Equal(got[0].ids, want.ids) ||
+		!slices.Equal(got[0].add, want.add) ||
+		!slices.Equal(got[0].remove, want.remove) {
+		t.Fatalf("user tags = %+v, want %+v", got, want)
+	}
+}
+
+func callsAfter(calls []string, marker string) []string {
+	index := -1
+	for i, call := range calls {
+		if call == marker {
+			index = i
+		}
+	}
+	if index < 0 || index+1 >= len(calls) {
+		return nil
+	}
+	return calls[index+1:]
+}
+
+func assertAboutTenSeconds(t *testing.T, got []observedDeadline, call string) {
+	t.Helper()
+	var found bool
+	for _, item := range got {
+		if item.call != call {
+			continue
+		}
+		found = true
+		budget := item.deadline.Sub(item.at)
+		if budget < 9*time.Second || budget > 10*time.Second {
+			t.Fatalf("%s deadline budget = %s, want 10s derived from the caller", call, budget)
+		}
+	}
+	if !found {
+		t.Fatalf("deadlines = %+v, want %s", got, call)
+	}
+}
+
+func TestReconcileOffPublishesBeforeClears(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	env.api.jobs = []printago.PrintJob{
+		taggedJob("pinned", map[string]string{"filament.type": "PLA", "printer.id": "p-old"}),
+		taggedJob("parked", map[string]string{"filament.type": "PLA", "user.tags": "&=buddy-hold"}),
+	}
+	env.api.groups = oneGroup("pinned", []string{"pinned", "parked"}, "p1", true, "")
+	if err := env.sched.Disable(context.Background()); err != nil {
+		t.Fatalf("Disable() error = %v", err)
+	}
+	env.api.resetCalls()
+	env.api.duringTag = func() {
+		snap := env.sched.Snapshot()
+		if snap == nil || snap.Enabled {
+			t.Errorf("plan during clear = %+v, want the off plan already published", snap)
+		}
+		if snap == nil {
+			return
+		}
+		if _, ok := snap.Rows["pinned"]; !ok {
+			t.Errorf("rows during clear = %#v, want the off plan", snap.Rows)
+		}
+	}
+
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	if env.sched.Snapshot().Enabled {
+		t.Fatal("Snapshot enabled, want off")
+	}
+	if len(env.api.userTags) == 0 && len(env.api.tagPatches) == 0 {
+		t.Fatal("clears did not run")
+	}
+}
+
+func TestReconcileOnPublishesAndRunsOnlyAfterMatch(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	var duringRows int
+	env.api.duringTag = func() {
+		env.api.mu.Lock()
+		runs := env.api.runCalls
+		env.api.mu.Unlock()
+		if runs != 0 {
+			t.Errorf("RunQueue calls during tag write = %d, want 0", runs)
+		}
+		if snap := env.sched.Snapshot(); snap != nil {
+			duringRows = len(snap.Rows)
+		}
+	}
+
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	if duringRows != 0 {
+		t.Fatalf("rows during tag write = %d, want the new plan held back", duringRows)
+	}
+	snap := env.sched.Snapshot()
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	if env.api.runCalls != 1 {
+		t.Fatalf("RunQueue calls = %d, want 1 after the tags match", env.api.runCalls)
+	}
+}
+
+func TestReconcileOnPauseFailureSkipsTags(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	env.api.updateErr = errors.New("pause")
+
+	err := env.sched.Poll(context.Background())
+	if !errors.Is(err, env.api.updateErr) {
+		t.Fatalf("Poll() error = %v, want %v", err, env.api.updateErr)
+	}
+	assertNoTagOrQueue(t, env.api.calls)
+	assertState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	if snap := env.sched.Snapshot(); snap == nil || !snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want the saved on switch", snap)
+	}
+
+	env.api.resetCalls()
+	err = env.sched.Poll(context.Background())
+	if !errors.Is(err, env.api.updateErr) {
+		t.Fatalf("retry Poll() error = %v, want %v", err, env.api.updateErr)
+	}
+	assertNoTagOrQueue(t, env.api.calls)
+	assertState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+}
+
+func TestReconcileOffClearsWhenMatchingFails(t *testing.T) {
+	env := newEnableEnv(t)
+	env.api.jobs = []printago.PrintJob{
+		taggedJob("pinned", map[string]string{"filament.type": "PLA", "printer.id": "p-old", "user.tags": "&=buddy-hold"}),
+		taggedJob("parked", map[string]string{"filament.type": "PLA", "user.tags": "&=buddy-hold"}),
+	}
+	env.api.groupErr = errors.New("matching")
+
+	err := env.sched.Poll(context.Background())
+	if !errors.Is(err, env.api.groupErr) {
+		t.Fatalf("Poll() error = %v, want %v", err, env.api.groupErr)
+	}
+	assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"parked"}, remove: []string{"buddy-hold"}})
+	assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
+		"pinned": {"filament.type": "PLA"},
+	})
+	snap := env.sched.Snapshot()
+	if snap == nil || snap.Enabled || snap.Err != err.Error() {
+		t.Fatalf("Snapshot() = %+v, want off with the matching error", snap)
+	}
+}
+
+func TestReconcileSwitchDuringTagEndsPass(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	var once sync.Once
+	env.api.duringTag = func() {
+		once.Do(func() {
+			if err := env.sched.Disable(context.Background()); err != nil {
+				t.Errorf("Disable() during tag write error = %v", err)
+			}
+		})
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- env.sched.Poll(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Poll() error = %v, want the pass to stop after the saved switch", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Poll deadlocked while Disable ran during a tag call")
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+		PrioritizedJobIDs:  nil,
+	})
+	if env.api.runCalls != 0 {
+		t.Fatalf("RunQueue calls = %d, want 0 after the switch turned off", env.api.runCalls)
+	}
+
+	env.api.duringTag = nil
+	env.api.resetCalls()
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("next Poll() error = %v", err)
+	}
+	if env.sched.Snapshot().Enabled {
+		t.Fatal("next plan enabled, want the saved off switch")
+	}
+	for _, patch := range env.api.tagPatches {
+		if patch.tags["printer.id"] != "" {
+			t.Fatalf("patch %s = %#v, want the off pass to clear printer.id", patch.id, patch.tags)
+		}
+	}
+	if len(env.api.userTags) == 0 && len(env.api.tagPatches) == 0 {
+		t.Fatal("next pass did not reconcile the off switch")
+	}
+}
+
+func TestReconcileCallUsesCallerDeadline(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	assertAboutTenSeconds(t, env.api.deadlines, "patch-settings")
+	assertAboutTenSeconds(t, env.api.deadlines, "set-user-tags")
+	assertAboutTenSeconds(t, env.api.deadlines, "update-tags")
+	assertAboutTenSeconds(t, env.api.deadlines, "run-queue")
+
+	env.api.resetCalls()
+	parent, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	env.api.jobs = []printago.PrintJob{pendingJob("again", time.Hour)}
+	env.api.groups = oneGroup("again", []string{"again"}, "p1", true, "")
+	if err := env.sched.Poll(parent); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	for _, item := range env.api.deadlines {
+		budget := item.deadline.Sub(item.at)
+		if budget > time.Second {
+			t.Fatalf("%s deadline budget = %s, want the caller deadline of 1s", item.call, budget)
+		}
+	}
+}
+
+func TestReconcileCancelDoesNotTurnSwitchOff(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_ = env.sched.Poll(ctx)
+	assertState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+	if snap := env.sched.Snapshot(); snap != nil && !snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want the saved on switch", snap)
+	}
+}
+
+func TestReconcileSnapshotIsNotRebuiltMidPass(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	env.api.duringTag = func() {
+		env.api.mu.Lock()
+		env.api.jobs = append(env.api.jobs, pendingJob("late", 4*time.Hour))
+		env.api.groups = oneGroup("late", []string{"young", "old", "late"}, "p1", true, "")
+		env.api.mu.Unlock()
+	}
+
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	for _, call := range env.api.userTags {
+		if slices.Contains(call.ids, "late") {
+			t.Fatalf("user tags = %+v, want late left for the next pass", env.api.userTags)
+		}
+	}
+	for _, patch := range env.api.tagPatches {
+		if patch.id == "late" {
+			t.Fatalf("tag patches = %#v, want late left for the next pass", env.api.tagPatches)
+		}
+	}
+
+	env.api.duringTag = nil
+	env.api.resetCalls()
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("next Poll() error = %v", err)
+	}
+	seen := false
+	for _, call := range env.api.userTags {
+		if slices.Contains(call.ids, "late") {
+			seen = true
+		}
+	}
+	for _, patch := range env.api.tagPatches {
+		if patch.id == "late" {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatalf("next pass user %#v patches %#v, want late reconciled from the new snapshot", env.api.userTags, env.api.tagPatches)
+	}
+}
+
+func TestReconcileKickAppliesTags(t *testing.T) {
+	env := newEnableEnv(t)
+	env.api.jobsSeen = make(chan struct{})
+	env.api.userTagSeen = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- env.sched.Run(ctx)
+	}()
+	select {
+	case <-env.api.jobsSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("poll did not start")
+	}
+	waitForPlan(t, env.sched)
+
+	env.api.mu.Lock()
+	env.api.jobs = []printago.PrintJob{pendingJob("fresh", time.Hour)}
+	env.api.groups = oneGroup("fresh", []string{"fresh"}, "p1", false, "material-match")
+	env.api.mu.Unlock()
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
+
+	select {
+	case <-env.api.userTagSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("kicked pass did not apply buddy-hold")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+}
+
+func waitForPlan(t *testing.T, sched *smartqueue.Scheduler) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sched.Snapshot() != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("plan was not published")
+}
+
 func assertPollReads(t *testing.T, api *enableAPI) {
 	t.Helper()
 	for _, call := range []string{"get-jobs", "get-printers", "get-slots", "group-matching"} {
@@ -2521,7 +3066,7 @@ func assertNoPrintagoWrites(t *testing.T, api *enableAPI) {
 	t.Helper()
 	for _, call := range api.calls {
 		switch call {
-		case "patch-settings", "update-tags", "run-queue":
+		case "patch-settings", "update-tags", "set-user-tags", "run-queue":
 			t.Fatalf("calls = %v, want no settings patch, job patch, or queue run", api.calls)
 		}
 	}
@@ -2531,7 +3076,7 @@ func assertNoJobOrSettingsPatches(t *testing.T, api *enableAPI) {
 	t.Helper()
 	for _, call := range api.calls {
 		switch call {
-		case "patch-settings", "update-tags":
+		case "patch-settings", "update-tags", "set-user-tags":
 			t.Fatalf("calls = %v, want no settings or job patch", api.calls)
 		}
 	}

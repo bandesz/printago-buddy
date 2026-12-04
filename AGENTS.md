@@ -13,7 +13,7 @@ It runs cron-like background jobs against the [Printago API](https://developers.
 | Job | Schedule | Description |
 |-----|----------|-------------|
 | `FilamentTaggerJob` | every minute (`* * * * *`) | Queries all printers and their loaded filaments (AMS slots and external spools), then updates each printer's tags with entries of the form `filament_<snake_case_name>` (e.g. `filament_pla_basic_magenta`). Non-filament tags are preserved. |
-| Smart queue scheduler | every `QUEUE_POLL_INTERVAL` (default `15s`) | Polls pending jobs and publishes the assignment plan. While smart queue is enabled, pauses Printago automatic matching and plate merging, writes printer reservations, and runs the queue. SIGINT and SIGTERM stop the poll and do not turn smart queue off. |
+| Smart queue scheduler | every `QUEUE_POLL_INTERVAL` (default `15s`) | Polls pending jobs and publishes the assignment plan. Turning the switch on saves that desired state, pauses Printago automatic matching and plate merging, then reconciles `buddy-hold` and `printer.id` in the background and runs the queue once those tags match. Turning the switch off saves the desired off state and restores matching immediately; `buddy-hold` and `printer.id` clear in the background. SIGINT and SIGTERM stop the poll and do not turn smart queue off. |
 
 ## Printago API Calls & Required Permissions
 
@@ -80,7 +80,7 @@ The process exits immediately on startup if either required variable is missing.
 - `cmd/printago-buddy/main.go` — entry point; loads config, builds `printago.NewStore` around the REST client, passes that store to the MQTT session, the smart queue scheduler, the filament tagger, and the web server, and calls `store.Run`. It registers cron jobs, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
 - `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, and `SMART_QUEUE_STATE_FILE`)
 - `internal/realtime/` — Printago MQTT session; `Session.Run` stays connected to the store topics and entity MQTT messages update `printago.Store`. The MQTT dial skips certificate verification until the `realtime.printago.io` certificate is renewed
-- `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`
+- `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`. `Enable` and `Disable` save the desired switch and update matching settings before returning; tag writes run on the following pass
 - `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
   - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)

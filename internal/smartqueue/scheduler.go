@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -23,6 +22,12 @@ type Config struct {
 	StateFile    string
 }
 
+// callTimeout is the deadline for one settings, tag, or queue-run call.
+const callTimeout = 10 * time.Second
+
+// errPassEnded stops a pass after a newer switch was saved during a Printago call.
+var errPassEnded = errors.New("smart queue pass ended")
+
 // Scheduler turns smart queue on and publishes the plan cache.
 type Scheduler struct {
 	client          printago.ClientInterface
@@ -36,6 +41,8 @@ type Scheduler struct {
 	assignmentSig   string
 	dispatchSig     string
 	pendingPlan     *Plan
+	passGen         uint64
+	kick            chan struct{}
 }
 
 // errMatchingTruncated is returned when a group-matching request that names
@@ -45,11 +52,16 @@ var errMatchingTruncated = errors.New("group matching truncated")
 // NewScheduler returns a scheduler that reads and writes cfg.StateFile.
 // settingsPending starts set so the first enabled poll pauses Printago matching.
 func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
-	return &Scheduler{client: client, cfg: cfg, settingsPending: true}
+	return &Scheduler{
+		client:          client,
+		cfg:             cfg,
+		settingsPending: true,
+		kick:            make(chan struct{}, 1),
+	}
 }
 
 // Run polls immediately and then every cfg.PollInterval until ctx is canceled.
-// Canceling ctx stops the loop and leaves smart queue enabled.
+// A saved switch also starts a pass. Canceling ctx stops the loop and leaves the saved switch.
 func (s *Scheduler) Run(ctx context.Context) error {
 	s.pollOnce(ctx)
 	if err := ctx.Err(); err != nil {
@@ -62,6 +74,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			s.pollOnce(ctx)
+		case <-s.kick:
 			s.pollOnce(ctx)
 		}
 	}
@@ -113,17 +127,18 @@ func (s *Scheduler) SetHalfLife(ctx context.Context, raw string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	state.HalfLife = text
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	return s.recompute(ctx, state)
+	s.mu.Unlock()
+	return s.recompute(ctx)
 }
 
 // halfLife is the duration used for the next plan.
@@ -141,18 +156,20 @@ func (s *Scheduler) halfLife(state State) time.Duration {
 }
 
 // Enable turns smart queue on.
-// It saves enabled and the merging snapshot, pauses Printago matching and merging,
-// reserves the new plan, and runs the queue when an assigned printer is ready.
+// It saves the desired switch and the merging snapshot, publishes that switch,
+// pauses Printago matching and automatic plate merging, and returns.
+// Job tags are reconciled by the following pass.
 func (s *Scheduler) Enable(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	settings, err := s.client.GetStoreSettings(ctx)
+	readCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	settings, err := s.client.GetStoreSettings(readCtx)
+	cancel()
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	state.Enabled = true
@@ -161,107 +178,53 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	}
 	state.HasMergingSnapshot = true
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.settingsPending = true
+	s.passGen++
+	gen := s.passGen
 	s.publishEnabled()
+	s.signal()
+	s.mu.Unlock()
 
 	if err = s.pauseMatching(ctx); err != nil {
 		return err
 	}
-	s.settingsPending = false
-
-	jobs, err := s.client.GetPrintJobs(ctx)
-	if err != nil {
-		s.markApplyPending(nil)
-		return err
-	}
-	printers, err := s.client.GetPrinters(ctx)
-	if err != nil {
-		s.markApplyPending(nil)
-		return err
-	}
-	groups, err := s.loadGroups(ctx, jobs)
-	if err != nil {
-		s.markApplyPending(nil)
-		return err
-	}
-
-	plan := BuildPlan(PlanInput{
-		Jobs:         planJobs(jobs),
-		PrinterNames: printerNames(printers),
-		Groups:       groups,
-		HalfLife:     s.halfLife(state),
-		Now:          time.Now(),
-		Prioritized:  idSet(state.PrioritizedJobIDs),
-	})
-	plan.Enabled = true
-	if err = s.reserve(ctx, plan, jobs); err != nil {
-		copied := plan
-		s.markApplyPending(&copied)
-		return s.failPublish(err)
-	}
-	s.applyPending = false
-	s.pendingPlan = nil
-	s.cache.Publish(plan)
-	if err = s.runIfReady(ctx, plan, groups); err != nil {
-		plan.Err = err.Error()
-		s.cache.Publish(plan)
-		return err
-	}
-	return nil
+	return s.finishSettings(gen, true)
 }
 
 // Disable turns smart queue off.
-// It clears reservation tags, restores Printago matching and the saved merging
-// value, then saves enabled false. A tag or settings error leaves the switch on.
+// It saves the desired off switch, publishes it, and restores Printago matching
+// and the saved merging value. buddy-hold and printer.id clear on the following pass.
+// A failed settings call leaves the switch off.
 func (s *Scheduler) Disable(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	jobs, err := s.client.GetPrintJobs(ctx)
-	if err != nil {
+	state.Enabled = false
+	if err = SaveState(s.cfg.StateFile, state); err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	for _, job := range jobs {
-		if job.ParentJobID != nil && *job.ParentJobID != "" {
-			continue
-		}
-		next, clearErr := ClearTags(job.RequiredPrinterTags)
-		if clearErr != nil {
-			return clearErr
-		}
-		if maps.Equal(job.RequiredPrinterTags, next) {
-			continue
-		}
-		if patchErr := s.client.UpdatePrintJobTags(ctx, job.ID, next); patchErr != nil {
-			return patchErr
-		}
-	}
-
-	matching := true
+	s.settingsPending = true
+	s.passGen++
+	gen := s.passGen
 	merging := false
 	if state.HasMergingSnapshot {
 		merging = state.AutomaticMerging
 	}
-	if err = s.client.UpdateStoreSettings(ctx, printago.StoreSettingsUpdate{
-		AutomaticQueueMatching: &matching,
-		PlateMerging:           &printago.PlateMergingUpdate{AutomaticMerging: &merging},
-	}); err != nil {
-		return err
-	}
-
-	state.Enabled = false
-	state.HasMergingSnapshot = false
-	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		return err
-	}
 	s.publishSwitch(false)
-	return nil
+	s.signal()
+	s.mu.Unlock()
+
+	if err = s.restoreMatching(ctx, merging); err != nil {
+		return err
+	}
+	return s.finishSettings(gen, false)
 }
 
 // Prioritize marks jobID so it outweighs other jobs in its lane.
@@ -270,33 +233,55 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 // With the switch on, reservations are rewritten and move-to-front is not called.
 func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	if slices.Contains(state.PrioritizedJobIDs, jobID) {
+		s.mu.Unlock()
 		return nil
 	}
 	state.PrioritizedJobIDs = append(state.PrioritizedJobIDs, jobID)
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	if !state.Enabled {
-		if err = s.client.PrioritizePrintJob(ctx, jobID); err != nil {
-			state.PrioritizedJobIDs = removeID(state.PrioritizedJobIDs, jobID)
-			if saveErr := SaveState(s.cfg.StateFile, state); saveErr != nil {
+	enabled := state.Enabled
+	s.mu.Unlock()
+
+	if !enabled {
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		err = s.client.PrioritizePrintJob(callCtx, jobID)
+		cancel()
+		if err != nil {
+			s.mu.Lock()
+			current, loadErr := LoadState(s.cfg.StateFile)
+			if loadErr != nil {
+				s.mu.Unlock()
+				return loadErr
+			}
+			current.PrioritizedJobIDs = removeID(current.PrioritizedJobIDs, jobID)
+			saveErr := SaveState(s.cfg.StateFile, current)
+			s.mu.Unlock()
+			if saveErr != nil {
 				return saveErr
 			}
 			return err
 		}
 	}
-	return s.recompute(ctx, state)
+	return s.recompute(ctx)
 }
 
 // recompute publishes a fresh plan from the saved state without waiting for the next poll.
-func (s *Scheduler) recompute(ctx context.Context, state State) error {
+func (s *Scheduler) recompute(ctx context.Context) error {
+	s.mu.Lock()
+	gen := s.passGen
+	s.mu.Unlock()
+	state, err := LoadState(s.cfg.StateFile)
+	if err != nil {
+		return err
+	}
 	jobs, err := s.client.GetPrintJobs(ctx)
 	if err != nil {
 		return err
@@ -313,97 +298,158 @@ func (s *Scheduler) recompute(ctx context.Context, state State) error {
 	if err != nil {
 		return err
 	}
-	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state))
-	return s.publishRecomputed(ctx, state, jobs, printers, groups, AssignmentSignature(input), DispatchSignature(input))
+	return ignoreEnded(s.route(ctx, gen, state, jobs, printers, slots, groups))
 }
 
 // Poll reads the pending queue and publishes the assignment plan.
-// It patches Printago when the switch is on and a signature changed, and when a
-// turn-on settings patch, reservation diff, or queue run is still unfinished.
-// The poll that finishes a pending settings patch continues into reserve and run
-// unless a reservation plan is already waiting.
+// While the switch is on, tag writes wait for a successful pause, and the new
+// plan is published only after those tags match. While the switch is off, the
+// plan is published before clears, and clears still run when group matching fails.
 func (s *Scheduler) Poll(ctx context.Context) error {
+	return ignoreEnded(s.poll(ctx))
+}
+
+func (s *Scheduler) poll(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	gen := s.passGen
+	s.mu.Unlock()
 
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		return s.failPublish(err)
 	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
+	}
 	jobs, err := s.client.GetPrintJobs(ctx)
 	if notLoaded(err) {
 		return nil
 	}
 	if err != nil {
-		s.publishLoaded(state)
-		return s.failPublish(err)
+		return s.readFailed(ctx, gen, state, jobs, err, false)
+	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
 	}
 	printers, err := s.client.GetPrinters(ctx)
 	if notLoaded(err) {
 		return nil
 	}
 	if err != nil {
-		s.publishLoaded(state)
-		if _, dropErr := s.dropStalePriorities(state, jobs); dropErr != nil {
-			return s.failPublish(dropErr)
-		}
-		return s.failPublish(err)
+		return s.readFailed(ctx, gen, state, jobs, err, true)
+	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
 	}
 	slots, err := s.client.GetPrinterSlots(ctx)
 	if notLoaded(err) {
 		return nil
 	}
 	if err != nil {
-		s.publishLoaded(state)
-		if _, dropErr := s.dropStalePriorities(state, jobs); dropErr != nil {
-			return s.failPublish(dropErr)
-		}
-		return s.failPublish(err)
+		return s.readFailed(ctx, gen, state, jobs, err, true)
+	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
 	}
 	s.publishLoaded(state)
-	state, err = s.dropStalePriorities(state, jobs)
+	state, err = s.dropStalePriorities(gen, state, jobs)
 	if err != nil {
-		return s.failPublish(err)
+		return s.failOrEnded(ctx, err)
 	}
 	groups, err := s.loadGroups(ctx, jobs)
 	if err != nil {
-		return s.failPublish(err)
+		return s.groupsFailed(ctx, gen, state, jobs, err)
 	}
+	return s.route(ctx, gen, state, jobs, printers, slots, groups)
+}
 
+func (s *Scheduler) readFailed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, cause error, drop bool) error {
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
+	s.publishLoaded(state)
+	if drop {
+		if _, dropErr := s.dropStalePriorities(gen, state, jobs); dropErr != nil {
+			return s.failOrEnded(ctx, dropErr)
+		}
+	}
+	return s.failPublish(cause)
+}
+
+func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, cause error) error {
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	published := s.failPublish(cause)
+	if state.Enabled {
+		return published
+	}
+	adds, removes, pins, skipped := TagDiff(false, Plan{}, jobs)
+	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+		return err
+	}
+	if len(skipped) > 0 {
+		return skipped[0].Err
+	}
+	return published
+}
+
+func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup) error {
+	settingsErr, resumed, err := s.applySettings(ctx, gen, state)
+	if err != nil {
+		return err
+	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
+	}
 	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state))
 	assignSig := AssignmentSignature(input)
 	dispatchSig := DispatchSignature(input)
+
+	s.mu.Lock()
 	assignmentChanged := !s.hasSig || assignSig != s.assignmentSig
 	dispatchChanged := !s.hasSig || dispatchSig != s.dispatchSig
+	applyPending := s.applyPending
+	dispatchPending := s.dispatchPending
+	var pending Plan
+	hasPending := s.pendingPlan != nil
+	if hasPending {
+		pending = *s.pendingPlan
+	}
+	s.mu.Unlock()
 
-	resumedTurnOn := false
-	if state.Enabled && s.settingsPending {
-		if err = s.pauseMatching(ctx); err != nil {
-			return s.failPublish(err)
-		}
-		s.settingsPending = false
-		resumedTurnOn = true
-	}
-
-	waitingPlan := state.Enabled && s.applyPending && s.pendingPlan != nil
-	if assignmentChanged || (state.Enabled && s.applyPending && s.pendingPlan == nil) || (resumedTurnOn && !waitingPlan) {
-		return s.publishRecomputed(ctx, state, jobs, printers, groups, assignSig, dispatchSig)
-	}
-	if waitingPlan {
-		return s.retryApply(ctx, state, jobs, groups, assignSig, dispatchSig)
-	}
-	if state.Enabled && (dispatchChanged || s.dispatchPending) {
-		return s.retryDispatch(ctx, groups, assignSig, dispatchSig)
-	}
-	s.storeSigs(assignSig, dispatchSig)
 	if !state.Enabled {
-		s.dispatchPending = false
+		var routeErr error
+		if !assignmentChanged && !applyPending {
+			routeErr = s.reconcileIdle(ctx, gen, state, jobs, groups, assignSig, dispatchSig, false, false)
+		} else {
+			routeErr = s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, settingsErr)
+		}
+		if routeErr != nil {
+			return routeErr
+		}
+		if settingsErr != nil {
+			return s.failPublish(settingsErr)
+		}
+		return nil
 	}
-	s.clearErr()
-	return nil
+	waiting := applyPending && hasPending
+	if assignmentChanged || (applyPending && !hasPending) || (resumed && !waiting) {
+		return s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, nil)
+	}
+	if waiting {
+		return s.retryApply(ctx, gen, state, jobs, groups, assignSig, dispatchSig, pending)
+	}
+	return s.reconcileIdle(ctx, gen, state, jobs, groups, assignSig, dispatchSig, dispatchChanged, dispatchPending)
 }
 
-func (s *Scheduler) publishRecomputed(ctx context.Context, state State, jobs []printago.PrintJob, printers []printago.Printer, groups []PlanGroup, assignSig, dispatchSig string) error {
+func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, groups []PlanGroup, assignSig, dispatchSig string, settingsErr error) error {
 	plan := BuildPlan(PlanInput{
 		Jobs:         planJobs(jobs),
 		PrinterNames: printerNames(printers),
@@ -414,84 +460,209 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, state State, jobs []p
 	})
 	plan.Enabled = state.Enabled
 	if !state.Enabled {
-		s.applyPending = false
-		s.pendingPlan = nil
-		s.dispatchPending = false
-		s.storeSigs(assignSig, dispatchSig)
-		s.cache.Publish(plan)
-		return nil
+		return s.publishCleared(ctx, gen, plan, jobs, assignSig, dispatchSig, settingsErr)
 	}
-	if err := s.reserve(ctx, plan, jobs); err != nil {
-		s.applyPending = true
-		copied := plan
-		s.pendingPlan = &copied
-		s.storeSigs(assignSig, dispatchSig)
-		return s.failPublish(err)
-	}
-	s.applyPending = false
-	s.pendingPlan = nil
-	s.storeSigs(assignSig, dispatchSig)
-	if err := s.runIfReady(ctx, plan, groups); err != nil {
-		plan.Err = err.Error()
-		s.cache.Publish(plan)
-		return err
-	}
-	s.cache.Publish(plan)
-	return nil
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
 }
 
-func (s *Scheduler) retryApply(ctx context.Context, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string) error {
-	plan := *s.pendingPlan
+func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, plan Plan) error {
 	plan.Enabled = state.Enabled
-	if err := s.reserve(ctx, plan, jobs); err != nil {
-		return s.failPublish(err)
+	if !plan.Enabled {
+		return errPassEnded
+	}
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
+}
+
+func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, assignSig, dispatchSig string, settingsErr error) error {
+	adds, removes, pins, skipped := TagDiff(false, plan, jobs)
+	s.mu.Lock()
+	if s.passGen != gen {
+		s.mu.Unlock()
+		return errPassEnded
 	}
 	s.applyPending = false
 	s.pendingPlan = nil
+	s.dispatchPending = false
 	s.storeSigs(assignSig, dispatchSig)
-	if err := s.runIfReady(ctx, plan, groups); err != nil {
-		plan.Err = err.Error()
-		s.cache.Publish(plan)
-		return err
+	s.mu.Unlock()
+	if settingsErr != nil {
+		plan.Err = settingsErr.Error()
 	}
 	s.cache.Publish(plan)
-	return nil
-}
-
-func (s *Scheduler) retryDispatch(ctx context.Context, groups []PlanGroup, assignSig, dispatchSig string) error {
-	s.storeSigs(assignSig, dispatchSig)
-	current := s.cache.Snapshot()
-	if current == nil || !assignedPrinterReady(*current, groups) {
-		s.dispatchPending = false
-		s.clearErr()
-		return nil
-	}
-	if err := s.client.RunQueue(ctx); err != nil {
-		s.dispatchPending = true
+	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+		if passStopped(ctx, err) {
+			return err
+		}
 		return s.failPublish(err)
 	}
-	s.dispatchPending = false
+	if len(skipped) > 0 {
+		return s.failPublish(skipped[0].Err)
+	}
+	if settingsErr != nil {
+		return settingsErr
+	}
 	s.clearErr()
 	return nil
 }
 
-func (s *Scheduler) markApplyPending(plan *Plan) {
-	s.applyPending = true
-	s.pendingPlan = plan
+func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string) error {
+	adds, removes, pins, skipped := TagDiff(true, plan, jobs)
+	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+		if passStopped(ctx, err) {
+			return err
+		}
+		s.rememberPending(gen, plan, assignSig, dispatchSig)
+		return s.failPublish(err)
+	}
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
+	if len(skipped) > 0 {
+		s.rememberPending(gen, plan, assignSig, dispatchSig)
+		return s.failPublish(skipped[0].Err)
+	}
+	s.mu.Lock()
+	if s.passGen != gen {
+		s.mu.Unlock()
+		return errPassEnded
+	}
+	s.applyPending = false
+	s.pendingPlan = nil
+	s.storeSigs(assignSig, dispatchSig)
+	s.mu.Unlock()
+	if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
+		if passStopped(ctx, err) || s.ended(gen) {
+			return errPassEnded
+		}
+		plan.Err = err.Error()
+		s.cache.Publish(plan)
+		return err
+	}
+	if s.ended(gen) {
+		return errPassEnded
+	}
+	s.cache.Publish(plan)
+	return nil
 }
 
-func (s *Scheduler) reserve(ctx context.Context, plan Plan, jobs []printago.PrintJob) error {
-	return Reserve(plan, reserveJobs(jobs), func(id string, tags map[string]string) error {
-		return s.client.UpdatePrintJobTags(ctx, id, tags)
-	})
+func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, dispatchChanged, dispatchPending bool) error {
+	current := s.cache.Snapshot()
+	plan := Plan{Enabled: state.Enabled}
+	if current != nil {
+		plan = *current
+		plan.Enabled = state.Enabled
+	}
+	adds, removes, pins, skipped := TagDiff(state.Enabled, plan, jobs)
+	wrote := len(adds)+len(removes)+len(pins) > 0
+	if wrote || len(skipped) > 0 {
+		if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+			if passStopped(ctx, err) {
+				return err
+			}
+			if state.Enabled {
+				s.rememberPending(gen, plan, assignSig, dispatchSig)
+			}
+			return s.failPublish(err)
+		}
+		if err := s.stopped(ctx, gen); err != nil {
+			return err
+		}
+		if len(skipped) > 0 {
+			if state.Enabled {
+				s.rememberPending(gen, plan, assignSig, dispatchSig)
+			}
+			return s.failPublish(skipped[0].Err)
+		}
+		if state.Enabled && wrote {
+			if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
+				if passStopped(ctx, err) || s.ended(gen) {
+					return errPassEnded
+				}
+				return s.failPublish(err)
+			}
+		}
+	}
+	if state.Enabled && !wrote && (dispatchChanged || dispatchPending) {
+		return s.retryDispatch(ctx, gen, groups, assignSig, dispatchSig)
+	}
+	s.mu.Lock()
+	if s.passGen == gen {
+		s.storeSigs(assignSig, dispatchSig)
+		if !state.Enabled {
+			s.dispatchPending = false
+		}
+	}
+	s.mu.Unlock()
+	if s.ended(gen) {
+		return errPassEnded
+	}
+	s.clearErr()
+	return nil
 }
 
-func (s *Scheduler) runIfReady(ctx context.Context, plan Plan, groups []PlanGroup) error {
-	if !assignedPrinterReady(plan, groups) {
-		s.dispatchPending = false
+func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []PlanGroup, assignSig, dispatchSig string) error {
+	s.mu.Lock()
+	if s.passGen == gen {
+		s.storeSigs(assignSig, dispatchSig)
+	}
+	s.mu.Unlock()
+	current := s.cache.Snapshot()
+	if current == nil || !assignedPrinterReady(*current, groups) {
+		s.mu.Lock()
+		if s.passGen == gen {
+			s.dispatchPending = false
+		}
+		s.mu.Unlock()
+		s.clearErr()
 		return nil
 	}
-	if err := s.client.RunQueue(ctx); err != nil {
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	err := s.client.RunQueue(callCtx)
+	cancel()
+	if stop := s.stopped(ctx, gen); stop != nil {
+		return stop
+	}
+	if err != nil {
+		s.mu.Lock()
+		if s.passGen == gen {
+			s.dispatchPending = true
+		}
+		s.mu.Unlock()
+		return s.failPublish(err)
+	}
+	s.mu.Lock()
+	if s.passGen == gen {
+		s.dispatchPending = false
+	}
+	s.mu.Unlock()
+	s.clearErr()
+	return nil
+}
+
+func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, groups []PlanGroup) error {
+	if !assignedPrinterReady(plan, groups) {
+		s.mu.Lock()
+		if s.passGen == gen {
+			s.dispatchPending = false
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	err := s.client.RunQueue(callCtx)
+	cancel()
+	if err == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.passGen != gen {
+		if err != nil {
+			return err
+		}
+		return errPassEnded
+	}
+	if err != nil {
 		s.dispatchPending = true
 		return err
 	}
@@ -502,13 +673,198 @@ func (s *Scheduler) runIfReady(ctx context.Context, plan Plan, groups []PlanGrou
 func (s *Scheduler) pauseMatching(ctx context.Context) error {
 	matching := false
 	merging := false
-	return s.client.UpdateStoreSettings(ctx, printago.StoreSettingsUpdate{
+	return s.updateSettings(ctx, printago.StoreSettingsUpdate{
 		AutomaticQueueMatching: &matching,
 		PlateMerging:           &printago.PlateMergingUpdate{AutomaticMerging: &merging},
 	})
 }
 
-func (s *Scheduler) dropStalePriorities(state State, jobs []printago.PrintJob) (State, error) {
+func (s *Scheduler) restoreMatching(ctx context.Context, merging bool) error {
+	matching := true
+	return s.updateSettings(ctx, printago.StoreSettingsUpdate{
+		AutomaticQueueMatching: &matching,
+		PlateMerging:           &printago.PlateMergingUpdate{AutomaticMerging: &merging},
+	})
+}
+
+func (s *Scheduler) updateSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	return s.client.UpdateStoreSettings(callCtx, update)
+}
+
+func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) (error, bool, error) {
+	s.mu.Lock()
+	pending := s.settingsPending
+	s.mu.Unlock()
+	if !pending {
+		return nil, false, nil
+	}
+	if err := s.stopped(ctx, gen); err != nil {
+		return nil, false, err
+	}
+	if state.Enabled {
+		if err := s.pauseMatching(ctx); err != nil {
+			if stop := s.stopped(ctx, gen); stop != nil {
+				return nil, false, stop
+			}
+			return nil, false, s.failPublish(err)
+		}
+		if err := s.finishSettings(gen, true); err != nil {
+			return nil, false, err
+		}
+		if s.ended(gen) {
+			return nil, false, errPassEnded
+		}
+		return nil, true, nil
+	}
+	if !state.HasMergingSnapshot {
+		s.mu.Lock()
+		if s.passGen == gen {
+			s.settingsPending = false
+		}
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	if err := s.restoreMatching(ctx, state.AutomaticMerging); err != nil {
+		if stop := s.stopped(ctx, gen); stop != nil {
+			return nil, false, stop
+		}
+		return err, false, nil
+	}
+	if err := s.finishSettings(gen, false); err != nil {
+		return nil, false, err
+	}
+	if s.ended(gen) {
+		return nil, false, errPassEnded
+	}
+	return nil, false, nil
+}
+
+func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.passGen != gen {
+		return nil
+	}
+	s.settingsPending = false
+	if enabled {
+		return nil
+	}
+	state, err := LoadState(s.cfg.StateFile)
+	if err != nil {
+		return err
+	}
+	if state.Enabled {
+		return nil
+	}
+	state.HasMergingSnapshot = false
+	return SaveState(s.cfg.StateFile, state)
+}
+
+func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes [][]string, pins []PinWrite) error {
+	for _, ids := range adds {
+		if err := s.stopped(ctx, gen); err != nil {
+			return err
+		}
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		err := s.client.SetPrintJobUserTags(callCtx, ids, []string{parkTag}, nil)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err = s.stopped(ctx, gen); err != nil {
+			return err
+		}
+	}
+	for _, ids := range removes {
+		if err := s.stopped(ctx, gen); err != nil {
+			return err
+		}
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		err := s.client.SetPrintJobUserTags(callCtx, ids, nil, []string{parkTag})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err = s.stopped(ctx, gen); err != nil {
+			return err
+		}
+	}
+	for _, pin := range pins {
+		if err := s.stopped(ctx, gen); err != nil {
+			return err
+		}
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err = s.stopped(ctx, gen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) rememberPending(gen uint64, plan Plan, assignSig, dispatchSig string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.passGen != gen {
+		return
+	}
+	s.applyPending = true
+	copied := plan
+	s.pendingPlan = &copied
+	s.storeSigs(assignSig, dispatchSig)
+}
+
+func (s *Scheduler) signal() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) stopped(ctx context.Context, gen uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.ended(gen) {
+		return errPassEnded
+	}
+	return nil
+}
+
+func (s *Scheduler) ended(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.passGen != gen
+}
+
+func (s *Scheduler) failOrEnded(ctx context.Context, err error) error {
+	if errors.Is(err, errPassEnded) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.failPublish(err)
+}
+
+func passStopped(ctx context.Context, err error) bool {
+	return errors.Is(err, errPassEnded) || ctx.Err() != nil
+}
+
+func ignoreEnded(err error) error {
+	if errors.Is(err, errPassEnded) {
+		return nil
+	}
+	return err
+}
+
+func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago.PrintJob) (State, error) {
 	if len(state.PrioritizedJobIDs) == 0 {
 		return state, nil
 	}
@@ -528,11 +884,20 @@ func (s *Scheduler) dropStalePriorities(state State, jobs []printago.PrintJob) (
 	if !changed {
 		return state, nil
 	}
-	state.PrioritizedJobIDs = kept
-	if err := SaveState(s.cfg.StateFile, state); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.passGen != gen {
+		return state, errPassEnded
+	}
+	current, err := LoadState(s.cfg.StateFile)
+	if err != nil {
 		return State{}, err
 	}
-	return state, nil
+	current.PrioritizedJobIDs = kept
+	if err = SaveState(s.cfg.StateFile, current); err != nil {
+		return State{}, err
+	}
+	return current, nil
 }
 
 func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([]PlanGroup, error) {
@@ -806,14 +1171,6 @@ func printerNames(printers []printago.Printer) map[string]string {
 		names[printer.ID] = printer.Name
 	}
 	return names
-}
-
-func reserveJobs(jobs []printago.PrintJob) []ReserveJob {
-	out := make([]ReserveJob, len(jobs))
-	for i, job := range jobs {
-		out[i] = ReserveJob{ID: job.ID, RequiredTags: job.RequiredPrinterTags}
-	}
-	return out
 }
 
 func removeID(ids []string, drop string) []string {
