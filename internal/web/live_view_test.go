@@ -665,6 +665,10 @@ func (c *viewClient) UpdatePrintJobTags(context.Context, string, map[string]stri
 	return nil
 }
 
+func (c *viewClient) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
+	return nil
+}
+
 func (c *viewClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
 	c.record("get-settings")
 	return printago.StoreSettings{}, nil

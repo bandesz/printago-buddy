@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -86,6 +87,10 @@ func TestGetPrinters_apiError(t *testing.T) {
 	_, err := client.GetPrinters(context.Background())
 	if err == nil {
 		t.Fatal("expected error on 401 response, got nil")
+	}
+	const want = "API error 401 for GET /v1/printers: "
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
 
@@ -220,6 +225,10 @@ func TestUpdatePrinterTags_apiError(t *testing.T) {
 	err := client.UpdatePrinterTags(context.Background(), "p1", []string{"tag"})
 	if err == nil {
 		t.Fatal("expected error on 500 response, got nil")
+	}
+	const want = `API error 500 for PATCH /v1/printers/p1: {"error":"internal"}`
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
 
@@ -572,6 +581,139 @@ func TestUpdatePrintJobTags(t *testing.T) {
 			assertJSON(t, body, tc.want)
 		})
 	}
+}
+
+func TestSetPrintJobUserTags(t *testing.T) {
+	t.Run("add", func(t *testing.T) {
+		body := captureUserTagPatch(t, func(client *printago.Client) error {
+			return client.SetPrintJobUserTags(context.Background(), []string{"job-a", "job-b"}, []string{"buddy-hold"}, nil)
+		})
+		assertJSON(t, body, `{"printJobIds":["job-a","job-b"],"add":["buddy-hold"]}`)
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		body := captureUserTagPatch(t, func(client *printago.Client) error {
+			return client.SetPrintJobUserTags(context.Background(), []string{"job-a"}, nil, []string{"buddy-hold"})
+		})
+		assertJSON(t, body, `{"printJobIds":["job-a"],"remove":["buddy-hold"]}`)
+	})
+
+	t.Run("accepts 500 ids", func(t *testing.T) {
+		ids := make([]string, 500)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("job-%d", i)
+		}
+		body := captureUserTagPatch(t, func(client *printago.Client) error {
+			return client.SetPrintJobUserTags(context.Background(), ids, []string{"buddy-hold"}, nil)
+		})
+		var got struct {
+			PrintJobIDs []string `json:"printJobIds"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if len(got.PrintJobIDs) != 500 {
+			t.Fatalf("printJobIds = %d, want 500", len(got.PrintJobIDs))
+		}
+	})
+}
+
+func TestSetPrintJobUserTagsRejectsBeforeHTTP(t *testing.T) {
+	ids := make([]string, 501)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("job-%d", i)
+	}
+	cases := []struct {
+		name        string
+		printJobIDs []string
+		add         []string
+		remove      []string
+	}{
+		{name: "empty ids", printJobIDs: nil, add: []string{"buddy-hold"}},
+		{name: "empty id slice", printJobIDs: []string{}, add: []string{"buddy-hold"}},
+		{name: "more than 500 ids", printJobIDs: ids, add: []string{"buddy-hold"}},
+		{name: "both sides", printJobIDs: []string{"job-a"}, add: []string{"buddy-hold"}, remove: []string{"buddy-hold"}},
+		{name: "neither side", printJobIDs: []string{"job-a"}},
+		{name: "empty sides", printJobIDs: []string{"job-a"}, add: []string{}, remove: []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			_, client := newTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				called = true
+			}))
+			err := client.SetPrintJobUserTags(context.Background(), tc.printJobIDs, tc.add, tc.remove)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if called {
+				t.Fatal("performed an HTTP request")
+			}
+		})
+	}
+}
+
+func TestSetPrintJobUserTagsAPIError(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "conflict", status: http.StatusConflict, body: "conflict"},
+		{name: "bad request", status: http.StatusBadRequest, body: "bad request"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || r.URL.Path != "/v1/print-jobs/tags" {
+					t.Errorf("request = %s %s, want PATCH /v1/print-jobs/tags", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			err := client.SetPrintJobUserTags(context.Background(), []string{"job-a"}, []string{"buddy-hold"}, nil)
+			var apiErr *printago.APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("error = %v, want *printago.APIError", err)
+			}
+			if apiErr.Status != tc.status {
+				t.Fatalf("Status = %d, want %d", apiErr.Status, tc.status)
+			}
+			want := fmt.Sprintf("API error %d for PATCH /v1/print-jobs/tags: %s", tc.status, tc.body)
+			if err.Error() != want {
+				t.Fatalf("error = %q, want %q", err.Error(), want)
+			}
+		})
+	}
+}
+
+func captureUserTagPatch(t *testing.T, call func(*printago.Client) error) []byte {
+	t.Helper()
+	var gotMethod, gotPath string
+	var body []byte
+	_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})))
+	if err := call(client); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if body == nil {
+		t.Fatal("PATCH /v1/print-jobs/tags was not called")
+	}
+	if gotMethod != http.MethodPatch {
+		t.Errorf("method = %q, want PATCH", gotMethod)
+	}
+	if gotPath != "/v1/print-jobs/tags" {
+		t.Errorf("path = %q, want /v1/print-jobs/tags", gotPath)
+	}
+	return body
 }
 
 func TestUpdatePrintJobTags_decodesParentJobIDAndGroupID(t *testing.T) {

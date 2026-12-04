@@ -238,6 +238,10 @@ func (s *Store) UpdatePrintJobTags(ctx context.Context, jobID string, tags map[s
 	return s.inner.UpdatePrintJobTags(ctx, jobID, tags)
 }
 
+func (s *Store) SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remove []string) error {
+	return s.inner.SetPrintJobUserTags(ctx, printJobIDs, add, remove)
+}
+
 func (s *Store) GetStoreSettings(ctx context.Context) (StoreSettings, error) {
 	return s.inner.GetStoreSettings(ctx)
 }

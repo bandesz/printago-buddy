@@ -1174,6 +1174,10 @@ func (a *enableAPI) PrioritizePrintJob(_ context.Context, id string) error {
 	return a.moveErr
 }
 
+func (a *enableAPI) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
+	return nil
+}
+
 func (a *enableAPI) UpdatePrintJobTags(_ context.Context, id string, tags map[string]string) error {
 	a.calls = append(a.calls, "update-tags")
 	a.tagPatches = append(a.tagPatches, tagPatch{id: id, tags: maps.Clone(tags)})

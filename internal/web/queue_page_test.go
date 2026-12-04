@@ -1045,6 +1045,10 @@ func (c *recordingClient) UpdatePrintJobTags(context.Context, string, map[string
 	return nil
 }
 
+func (c *recordingClient) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
+	return nil
+}
+
 func (c *recordingClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
 	c.record("get-settings")
 	return printago.StoreSettings{}, nil

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,7 +13,22 @@ import (
 	"time"
 )
 
-const baseURL = "https://api.printago.io"
+const (
+	baseURL               = "https://api.printago.io"
+	maxPrintJobUserTagIDs = 500
+)
+
+// APIError is a non-2xx response from the Printago API.
+type APIError struct {
+	Status int
+	method string
+	path   string
+	body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("API error %d for %s %s: %s", e.Status, e.method, e.path, e.body)
+}
 
 // ClientInterface is the interface satisfied by Client. Accepting this
 // interface instead of the concrete type makes callers straightforward to
@@ -28,6 +44,7 @@ type ClientInterface interface {
 	CancelPrintJob(ctx context.Context, jobID string) error
 	PrioritizePrintJob(ctx context.Context, jobID string) error
 	UpdatePrintJobTags(ctx context.Context, jobID string, tags map[string]string) error
+	SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remove []string) error
 	GetStoreSettings(ctx context.Context) (StoreSettings, error)
 	UpdateStoreSettings(ctx context.Context, update StoreSettingsUpdate) error
 	GroupMatching(ctx context.Context, printJobIDs []string) (GroupMatchingResult, error)
@@ -106,7 +123,12 @@ func (c *Client) do(ctx context.Context, method, path string, body any, dst any)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error %d for %s %s: %s", resp.StatusCode, method, path, string(b))
+		return &APIError{
+			Status: resp.StatusCode,
+			method: method,
+			path:   path,
+			body:   string(b),
+		}
 	}
 
 	if dst != nil {
@@ -213,6 +235,31 @@ func (c *Client) UpdatePrintJobTags(ctx context.Context, jobID string, tags map[
 		RequiredPrinterTags map[string]string `json:"requiredPrinterTags"`
 	}{RequiredPrinterTags: tags}
 	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/"+jobID, body, nil)
+}
+
+// SetPrintJobUserTags adds or removes user tags on up to 500 print jobs.
+func (c *Client) SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remove []string) error {
+	if len(printJobIDs) == 0 {
+		return errors.New("print job ids are empty")
+	}
+	if len(printJobIDs) > maxPrintJobUserTagIDs {
+		return fmt.Errorf("print job ids exceed %d", maxPrintJobUserTagIDs)
+	}
+	addSet := len(add) > 0
+	removeSet := len(remove) > 0
+	if addSet == removeSet {
+		return errors.New("set exactly one of add or remove")
+	}
+	body := struct {
+		PrintJobIDs []string `json:"printJobIds"`
+		Add         []string `json:"add,omitempty"`
+		Remove      []string `json:"remove,omitempty"`
+	}{
+		PrintJobIDs: printJobIDs,
+		Add:         add,
+		Remove:      remove,
+	}
+	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/tags", body, nil)
 }
 
 // GetStoreSettings returns store settings from GET /v1/settings/store.

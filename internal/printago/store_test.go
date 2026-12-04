@@ -2235,6 +2235,31 @@ func TestStoreGetRunQueueForwards(t *testing.T) {
 	}
 }
 
+func TestStoreSetPrintJobUserTags(t *testing.T) {
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{
+			ID:                  "job1",
+			PartName:            "clip",
+			QueueOrder:          1,
+			RequiredPrinterTags: map[string]string{"user.tags": "&=buddy-hold"},
+		}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	if err := store.SetPrintJobUserTags(ctx, []string{"job1"}, nil, []string{"buddy-hold"}); err != nil {
+		t.Fatalf("SetPrintJobUserTags: %v", err)
+	}
+	got := store.PrintJobs()["job1"]
+	if got.PartName != "clip" || got.RequiredPrinterTags["user.tags"] != "&=buddy-hold" {
+		t.Fatalf("job = %+v, want it unchanged", got)
+	}
+	if !sawCall(client, "SetPrintJobUserTags") {
+		t.Fatal("SetPrintJobUserTags did not call the inner client")
+	}
+}
+
 func TestStoreRefreshPrintJobsReplacesWhenQuiet(t *testing.T) {
 	partKeep := "part-keep"
 	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
@@ -3636,6 +3661,11 @@ func (c *snapshotClient) PrioritizePrintJob(context.Context, string) error {
 func (c *snapshotClient) UpdatePrintJobTags(context.Context, string, map[string]string) error {
 	c.record("UpdatePrintJobTags", "")
 	return errors.New("unexpected UpdatePrintJobTags")
+}
+
+func (c *snapshotClient) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
+	c.record("SetPrintJobUserTags", "")
+	return nil
 }
 
 func (c *snapshotClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
