@@ -139,12 +139,12 @@
 {{define "queue-live"}}<div id="queue-live">
 {{if .Banner}}<div class="error">{{.Banner}}</div>{{end}}
 {{if .SmartQueueOn}}
-<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn off smart queue? This removes printer assignments and park tags and turns Printago automatic matching back on.')">
+<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn off smart queue? Printago automatic matching turns back on now. Printer assignments and park tags clear in the background.')">
     <input type="hidden" name="enabled" value="off">
     <button type="submit" class="btn-smart-queue">Smart queue: On</button>
 </form>
 {{else}}
-<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn on smart queue? Printago will stop automatic matching, and Buddy will choose which job each printer runs.')">
+<form id="smart-queue-toggle" method="POST" action="/smart-queue" onsubmit="return confirm('Turn on smart queue? Printago stops automatic matching now. Buddy assigns jobs in the background, and a printer starts only after those assignments are saved.')">
     <input type="hidden" name="enabled" value="on">
     <button type="submit" class="btn-smart-queue">Smart queue: Off</button>
 </form>

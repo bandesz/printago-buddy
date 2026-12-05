@@ -311,8 +311,8 @@ func TestQueueBanner(t *testing.T) {
 }
 
 const (
-	confirmTurnOn  = "Turn on smart queue? Printago will stop automatic matching, and Buddy will choose which job each printer runs."
-	confirmTurnOff = "Turn off smart queue? This removes printer assignments and park tags and turns Printago automatic matching back on."
+	confirmTurnOn  = "Turn on smart queue? Printago stops automatic matching now. Buddy assigns jobs in the background, and a printer starts only after those assignments are saved."
+	confirmTurnOff = "Turn off smart queue? Printago automatic matching turns back on now. Printer assignments and park tags clear in the background."
 )
 
 func TestSmartQueueToggle(t *testing.T) {
@@ -418,6 +418,72 @@ func TestSmartQueuePost(t *testing.T) {
 		if len(got) != 1 || got[0] != "Calculating…" {
 			t.Fatalf("assignment cells = %#v, want Calculating…", got)
 		}
+	})
+
+	t.Run("off while parked", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{parkedJob("held-job")}}
+		srv, sched, path := newStatefulQueue(t, api)
+		if err := sched.Enable(context.Background()); err != nil {
+			t.Fatalf("Enable() error = %v", err)
+		}
+		api.resetCalls()
+
+		rec := postSmartQueue(t, srv, "off")
+		assertSeeOther(t, rec, "/queue")
+		assertSavedEnabled(t, path, false)
+		if api.callCount("patch-settings") != 1 {
+			t.Fatalf("settings calls = %d, want 1", api.callCount("patch-settings"))
+		}
+		assertStillHeld(t, api, "held-job")
+		html := renderQueue(t, srv)
+		assertSmartQueueToggle(t, html, "Smart queue: Off", "on", confirmTurnOn)
+	})
+
+	t.Run("invalid leaves the state file unwritten", func(t *testing.T) {
+		api := &recordingClient{}
+		srv, _, path := newStatefulQueue(t, api)
+		rec := postSmartQueue(t, srv, "maybe")
+		assertSeeOther(t, rec, "/queue?error=invalid%20smart%20queue%20value")
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("state file stat = %v, want missing", statErr)
+		}
+		if api.callCount("get-settings") != 0 || api.callCount("patch-settings") != 0 {
+			t.Fatalf("calls = %v, want no settings call", api.callsCopy())
+		}
+	})
+
+	t.Run("settings failure shows the saved choice", func(t *testing.T) {
+		t.Run("on", func(t *testing.T) {
+			api := &recordingClient{jobs: []printago.PrintJob{parkedJob("held-job")}}
+			srv, _, path := newStatefulQueue(t, api)
+			api.settingsErr = errors.New("disk full")
+
+			rec := postSmartQueue(t, srv, "on")
+			assertSeeOther(t, rec, "/queue?error=Smart%20queue%20update%20failed%3A%20disk%20full")
+			assertSavedEnabled(t, path, true)
+			assertStillHeld(t, api, "held-job")
+			html := renderQueueURL(t, srv, rec.Header().Get("Location"))
+			assertBannerTexts(t, html, "Smart queue update failed: disk full")
+			assertSmartQueueToggle(t, html, "Smart queue: On", "off", confirmTurnOff)
+		})
+
+		t.Run("off", func(t *testing.T) {
+			api := &recordingClient{jobs: []printago.PrintJob{parkedJob("held-job")}}
+			srv, sched, path := newStatefulQueue(t, api)
+			if err := sched.Enable(context.Background()); err != nil {
+				t.Fatalf("Enable() error = %v", err)
+			}
+			api.resetCalls()
+			api.settingsErr = errors.New("matching stuck")
+
+			rec := postSmartQueue(t, srv, "off")
+			assertSeeOther(t, rec, "/queue?error=Smart%20queue%20update%20failed%3A%20matching%20stuck")
+			assertSavedEnabled(t, path, false)
+			assertStillHeld(t, api, "held-job")
+			html := renderQueueURL(t, srv, rec.Header().Get("Location"))
+			assertBannerTexts(t, html, "Smart queue update failed: matching stuck")
+			assertSmartQueueToggle(t, html, "Smart queue: Off", "on", confirmTurnOn)
+		})
 	})
 }
 
@@ -912,6 +978,42 @@ func sharedCopy(id string, age time.Duration) printago.PrintJob {
 	return distinctCopy(id, age, "Plate 1")
 }
 
+func parkedJob(id string) printago.PrintJob {
+	job := sharedCopy(id, time.Hour)
+	job.RequiredPrinterTags = map[string]string{"user.tags": "&=buddy-hold"}
+	return job
+}
+
+func assertSavedEnabled(t *testing.T, path string, enabled bool) {
+	t.Helper()
+	state, err := smartqueue.LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Enabled != enabled {
+		t.Fatalf("enabled = %v, want %v", state.Enabled, enabled)
+	}
+}
+
+func assertStillHeld(t *testing.T, api *recordingClient, id string) {
+	t.Helper()
+	var tags string
+	found := false
+	for _, job := range api.jobs {
+		if job.ID == id {
+			found = true
+			tags = job.RequiredPrinterTags["user.tags"]
+			break
+		}
+	}
+	if !found || tags != "&=buddy-hold" {
+		t.Fatalf("%s user.tags = %q, want &=buddy-hold", id, tags)
+	}
+	if api.callCount("set-user-tags") != 0 || api.callCount("update-tags") != 0 {
+		t.Fatalf("tag writes = %v, want none while %s still has buddy-hold", api.callsCopy(), id)
+	}
+}
+
 func distinctCopy(id string, age time.Duration, label string) printago.PrintJob {
 	return printago.PrintJob{
 		ID:        id,
@@ -927,17 +1029,18 @@ func distinctCopy(id string, age time.Duration, label string) printago.PrintJob 
 
 // recordingClient is a Printago client that records calls and serves one queue fixture.
 type recordingClient struct {
-	mu        sync.Mutex
-	calls     []string
-	moved     []string
-	moveErr   error
-	cancelErr error
-	jobs      []printago.PrintJob
-	printers  []printago.Printer
-	slots     []printago.PrinterSlot
-	materials []printago.Material
-	variants  []printago.MaterialVariant
-	groups    printago.GroupMatchingResult
+	mu          sync.Mutex
+	calls       []string
+	moved       []string
+	moveErr     error
+	cancelErr   error
+	settingsErr error
+	jobs        []printago.PrintJob
+	printers    []printago.Printer
+	slots       []printago.PrinterSlot
+	materials   []printago.Material
+	variants    []printago.MaterialVariant
+	groups      printago.GroupMatchingResult
 }
 
 func (c *recordingClient) record(name string) {
@@ -1046,6 +1149,7 @@ func (c *recordingClient) UpdatePrintJobTags(context.Context, string, map[string
 }
 
 func (c *recordingClient) SetPrintJobUserTags(context.Context, []string, []string, []string) error {
+	c.record("set-user-tags")
 	return nil
 }
 
@@ -1056,7 +1160,9 @@ func (c *recordingClient) GetStoreSettings(context.Context) (printago.StoreSetti
 
 func (c *recordingClient) UpdateStoreSettings(context.Context, printago.StoreSettingsUpdate) error {
 	c.record("patch-settings")
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.settingsErr
 }
 
 func (c *recordingClient) GroupMatching(context.Context, []string) (printago.GroupMatchingResult, error) {
@@ -1625,6 +1731,51 @@ func TestSmartQueueInline(t *testing.T) {
 		assertUnprocessable(t, rec, "Smart queue update failed: tags stuck")
 		if stub.disables != 1 || stub.enables != 0 {
 			t.Fatalf("Enable calls = %d, Disable calls = %d, want Disable once", stub.enables, stub.disables)
+		}
+	})
+
+	t.Run("off while parked", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{parkedJob("held-job")}}
+		srv, sched, path := newStatefulQueue(t, api)
+		if err := sched.Enable(context.Background()); err != nil {
+			t.Fatalf("Enable() error = %v", err)
+		}
+		ts := serveQueue(t, srv, sched)
+		frames := dialQueue(t, ts)
+		initial := awaitLive(t, frames)
+		if !strings.Contains(initial.HTML, "Smart queue: On") {
+			t.Fatalf("initial frame = %s", initial.HTML)
+		}
+		api.resetCalls()
+
+		rec := postInline(t, srv, "/smart-queue", url.Values{"enabled": {"off"}})
+		assertNoContent(t, rec)
+		assertSavedEnabled(t, path, false)
+		if api.callCount("patch-settings") != 1 {
+			t.Fatalf("settings calls = %d, want 1", api.callCount("patch-settings"))
+		}
+		assertStillHeld(t, api, "held-job")
+		offHTML := awaitHTML(t, frames, "Smart queue: Off", "confirm('"+confirmTurnOn+"')")
+		if strings.Contains(offHTML, "Smart queue: On") {
+			t.Fatalf("button stayed on:\n%s", offHTML)
+		}
+	})
+
+	t.Run("settings failure shows the saved choice", func(t *testing.T) {
+		api := &recordingClient{jobs: []printago.PrintJob{parkedJob("held-job")}}
+		srv, sched, path := newStatefulQueue(t, api)
+		ts := serveQueue(t, srv, sched)
+		frames := dialQueue(t, ts)
+		awaitLive(t, frames)
+		api.settingsErr = errors.New("disk full")
+
+		rec := postInline(t, srv, "/smart-queue", url.Values{"enabled": {"on"}})
+		assertUnprocessable(t, rec, "Smart queue update failed: disk full")
+		assertSavedEnabled(t, path, true)
+		assertStillHeld(t, api, "held-job")
+		onHTML := awaitHTML(t, frames, "Smart queue: On", "confirm('"+confirmTurnOff+"')")
+		if strings.Contains(onHTML, "Smart queue: Off") {
+			t.Fatalf("button stayed off:\n%s", onHTML)
 		}
 	})
 }
