@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -918,6 +919,209 @@ func TestDisableSettingsErrorLeavesSwitchOff(t *testing.T) {
 	})
 }
 
+func TestDisableOverlappingPauseRestoresMatching(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+	release, entered := blockFirstSettingsCall(env.api)
+
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- env.sched.Poll(context.Background())
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pause settings call did not start")
+	}
+
+	disableDone := make(chan error, 1)
+	go func() {
+		disableDone <- env.sched.Disable(context.Background())
+	}()
+	waitForEnabled(t, env.path, false)
+	if err := finishSettingsOverlap(t, release, disableDone, "Disable"); err != nil {
+		t.Fatalf("Disable() error = %v", err)
+	}
+	select {
+	case err := <-pollDone:
+		if err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Poll did not return after the overlapping pause")
+	}
+
+	assertMatchingRestored(t, lastFinishedSettings(t, env.api), true)
+	assertNoTagOrQueue(t, env.api.calls)
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+	})
+
+	env.api.duringSettings = nil
+	env.api.resetCalls()
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("follow-up Poll() error = %v", err)
+	}
+	if slices.Contains(env.api.calls, "patch-settings") {
+		last := lastFinishedSettings(t, env.api)
+		if last.AutomaticQueueMatching == nil || !*last.AutomaticQueueMatching {
+			t.Fatalf("follow-up settings = %#v, want matching left on", last)
+		}
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+	})
+}
+
+func TestEnableOverlappingRestorePausesMatching(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+	release, entered := blockFirstSettingsCall(env.api)
+
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- env.sched.Poll(context.Background())
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("restore settings call did not start")
+	}
+
+	enableDone := make(chan error, 1)
+	go func() {
+		enableDone <- env.sched.Enable(context.Background())
+	}()
+	waitForEnabled(t, env.path, true)
+	if err := finishSettingsOverlap(t, release, enableDone, "Enable"); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
+	select {
+	case err := <-pollDone:
+		if err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Poll did not return after the overlapping restore")
+	}
+
+	assertMatchingPaused(t, lastFinishedSettings(t, env.api))
+	assertNoTagOrQueue(t, env.api.calls)
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+
+	env.api.duringSettings = nil
+	env.api.resetCalls()
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("follow-up Poll() error = %v", err)
+	}
+	assertMatchingPaused(t, lastFinishedSettings(t, env.api))
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+}
+
+func blockFirstSettingsCall(api *enableAPI) (chan struct{}, <-chan struct{}) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	api.duringSettings = func() {
+		block := false
+		once.Do(func() {
+			block = true
+			close(entered)
+		})
+		if block {
+			<-release
+		}
+	}
+	return release, entered
+}
+
+func waitForEnabled(t *testing.T, path string, enabled bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		state, err := smartqueue.LoadState(path)
+		if err == nil && state.Enabled == enabled {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("state enabled did not become %v", enabled)
+}
+
+func finishSettingsOverlap(t *testing.T, release chan struct{}, done <-chan error, switchName string) error {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			close(release)
+			return err
+		case <-ticker.C:
+			if switchWaitingForSettings(switchName) {
+				close(release)
+				select {
+				case err := <-done:
+					return err
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s did not return after the in-flight settings call", switchName)
+				}
+			}
+		case <-deadline:
+			t.Fatalf("%s did not finish or wait to update settings", switchName)
+		}
+	}
+}
+
+func switchWaitingForSettings(name string) bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	needle := ".(*Scheduler)." + name + "("
+	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, "updateSettings") {
+			continue
+		}
+		if strings.Contains(stack, "UpdateStoreSettings") {
+			continue
+		}
+		if strings.Contains(stack, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func lastFinishedSettings(t *testing.T, api *enableAPI) printago.StoreSettingsUpdate {
+	t.Helper()
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.finishedSettings) == 0 {
+		t.Fatal("no finished settings updates")
+	}
+	return api.finishedSettings[len(api.finishedSettings)-1]
+}
+
 func enabledScheduler(t *testing.T, merging bool) *enableEnv {
 	t.Helper()
 	env := newEnableEnv(t)
@@ -1100,6 +1304,8 @@ type enableAPI struct {
 	calls                []string
 	deadlines            []observedDeadline
 	duringTag            func()
+	duringSettings       func()
+	finishedSettings     []printago.StoreSettingsUpdate
 	userTagSeen          chan struct{}
 	statePath            string
 	enabledAtGet         bool
@@ -1314,7 +1520,6 @@ func (a *enableAPI) GetStoreSettings(ctx context.Context) (printago.StoreSetting
 
 func (a *enableAPI) UpdateStoreSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.noteDeadlineLocked(ctx, "patch-settings")
 	a.calls = append(a.calls, "patch-settings")
 	a.updates = append(a.updates, update)
@@ -1324,7 +1529,16 @@ func (a *enableAPI) UpdateStoreSettings(ctx context.Context, update printago.Sto
 			a.stateAtPatch = state
 		}
 	}
-	return a.updateErr
+	err := a.updateErr
+	hook := a.duringSettings
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	a.mu.Lock()
+	a.finishedSettings = append(a.finishedSettings, update)
+	a.mu.Unlock()
+	return err
 }
 
 func (a *enableAPI) GroupMatching(_ context.Context, ids []string) (printago.GroupMatchingResult, error) {

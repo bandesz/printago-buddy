@@ -34,6 +34,7 @@ type Scheduler struct {
 	cfg             Config
 	cache           PlanCache
 	mu              sync.Mutex
+	settingsMu      sync.Mutex
 	settingsPending bool
 	applyPending    bool
 	dispatchPending bool
@@ -188,7 +189,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	s.signal()
 	s.mu.Unlock()
 
-	if err = s.pauseMatching(ctx); err != nil {
+	if err = s.pauseMatching(ctx, gen); err != nil {
 		return err
 	}
 	return s.finishSettings(gen, true)
@@ -221,7 +222,7 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 	s.signal()
 	s.mu.Unlock()
 
-	if err = s.restoreMatching(ctx, merging); err != nil {
+	if err = s.restoreMatching(ctx, gen, merging); err != nil {
 		return err
 	}
 	return s.finishSettings(gen, false)
@@ -616,6 +617,9 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 		s.clearErr()
 		return nil
 	}
+	if s.ended(gen) {
+		return errPassEnded
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	err := s.client.RunQueue(callCtx)
 	cancel()
@@ -648,6 +652,9 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 		s.mu.Unlock()
 		return nil
 	}
+	if s.ended(gen) {
+		return errPassEnded
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	err := s.client.RunQueue(callCtx)
 	cancel()
@@ -670,24 +677,29 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 	return nil
 }
 
-func (s *Scheduler) pauseMatching(ctx context.Context) error {
+func (s *Scheduler) pauseMatching(ctx context.Context, gen uint64) error {
 	matching := false
 	merging := false
-	return s.updateSettings(ctx, printago.StoreSettingsUpdate{
+	return s.updateSettings(ctx, gen, printago.StoreSettingsUpdate{
 		AutomaticQueueMatching: &matching,
 		PlateMerging:           &printago.PlateMergingUpdate{AutomaticMerging: &merging},
 	})
 }
 
-func (s *Scheduler) restoreMatching(ctx context.Context, merging bool) error {
+func (s *Scheduler) restoreMatching(ctx context.Context, gen uint64, merging bool) error {
 	matching := true
-	return s.updateSettings(ctx, printago.StoreSettingsUpdate{
+	return s.updateSettings(ctx, gen, printago.StoreSettingsUpdate{
 		AutomaticQueueMatching: &matching,
 		PlateMerging:           &printago.PlateMergingUpdate{AutomaticMerging: &merging},
 	})
 }
 
-func (s *Scheduler) updateSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
+func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update printago.StoreSettingsUpdate) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	if s.ended(gen) {
+		return nil
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	return s.client.UpdateStoreSettings(callCtx, update)
@@ -704,7 +716,7 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 		return nil, false, err
 	}
 	if state.Enabled {
-		if err := s.pauseMatching(ctx); err != nil {
+		if err := s.pauseMatching(ctx, gen); err != nil {
 			if stop := s.stopped(ctx, gen); stop != nil {
 				return nil, false, stop
 			}
@@ -726,7 +738,7 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 		s.mu.Unlock()
 		return nil, false, nil
 	}
-	if err := s.restoreMatching(ctx, state.AutomaticMerging); err != nil {
+	if err := s.restoreMatching(ctx, gen, state.AutomaticMerging); err != nil {
 		if stop := s.stopped(ctx, gen); stop != nil {
 			return nil, false, stop
 		}
@@ -745,6 +757,7 @@ func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.passGen != gen {
+		s.settingsPending = true
 		return nil
 	}
 	s.settingsPending = false
