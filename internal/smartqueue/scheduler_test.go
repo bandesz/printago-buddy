@@ -1004,7 +1004,6 @@ func TestEnableOverlappingRestorePausesMatching(t *testing.T) {
 	go func() {
 		enableDone <- env.sched.Enable(context.Background())
 	}()
-	waitForEnabled(t, env.path, true)
 	if err := finishSettingsOverlap(t, release, enableDone, "Enable"); err != nil {
 		t.Fatalf("Enable() error = %v", err)
 	}
@@ -1038,6 +1037,98 @@ func TestEnableOverlappingRestorePausesMatching(t *testing.T) {
 	})
 }
 
+func TestEnableOverlappingRestorePersistsPostRestoreMerging(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+	env.api.settings = printago.StoreSettings{
+		AutomaticQueueMatching: false,
+		PlateMerging:           printago.PlateMerging{AutomaticMerging: false},
+	}
+	releaseRestore, restoreEntered := blockFirstSettingsCall(env.api)
+	releaseGet := make(chan struct{})
+	getEntered := make(chan struct{})
+	var getOnce sync.Once
+	env.api.duringGet = func() {
+		getOnce.Do(func() {
+			close(getEntered)
+			<-releaseGet
+		})
+	}
+	var restoreOnce sync.Once
+	var getReleaseOnce sync.Once
+	finishRestore := func() { restoreOnce.Do(func() { close(releaseRestore) }) }
+	finishGet := func() { getReleaseOnce.Do(func() { close(releaseGet) }) }
+	defer finishGet()
+	defer finishRestore()
+
+	disableDone := make(chan error, 1)
+	go func() {
+		disableDone <- env.sched.Disable(context.Background())
+	}()
+	select {
+	case <-restoreEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("restore settings call did not start")
+	}
+
+	enableDone := make(chan error, 1)
+	go func() {
+		enableDone <- env.sched.Enable(context.Background())
+	}()
+	overlapped := waitForOverlappingSettingsRead(t, getEntered)
+	if overlapped {
+		finishRestore()
+		if err := waitCall(t, disableDone, "Disable"); err != nil {
+			t.Fatalf("Disable() error = %v", err)
+		}
+		state, err := smartqueue.LoadState(env.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.HasMergingSnapshot || state.Enabled {
+			t.Fatalf("state before Enable saved = %+v, want the restore to finish and clear the snapshot first", state)
+		}
+		finishGet()
+	} else {
+		finishGet()
+		finishRestore()
+		if err := waitCall(t, disableDone, "Disable"); err != nil {
+			t.Fatalf("Disable() error = %v", err)
+		}
+	}
+	if err := waitCall(t, enableDone, "Enable"); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
+
+	env.api.mu.Lock()
+	mergingAtGet := env.api.mergingAtGet
+	env.api.mu.Unlock()
+	if !mergingAtGet {
+		t.Fatal("Enable read plate merging while it was still paused, before the restore finished")
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+
+	env.api.duringSettings = nil
+	env.api.duringGet = nil
+	if err := env.sched.Disable(context.Background()); err != nil {
+		t.Fatalf("later Disable() error = %v", err)
+	}
+	assertMatchingRestored(t, lastFinishedSettings(t, env.api), true)
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+	})
+}
+
 func blockFirstSettingsCall(api *enableAPI) (chan struct{}, <-chan struct{}) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
@@ -1053,6 +1144,51 @@ func blockFirstSettingsCall(api *enableAPI) (chan struct{}, <-chan struct{}) {
 		}
 	}
 	return release, entered
+}
+
+func waitForOverlappingSettingsRead(t *testing.T, getEntered <-chan struct{}) bool {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-getEntered:
+			return true
+		case <-ticker.C:
+			if enableWaitingForSettingsLock() {
+				return false
+			}
+		case <-deadline:
+			t.Fatal("Enable did not read settings or wait for the in-flight restore")
+		}
+	}
+}
+
+func enableWaitingForSettingsLock() bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, ".(*Scheduler).Enable(") {
+			continue
+		}
+		if strings.Contains(stack, "updateSettings") || strings.Contains(stack, "GetStoreSettings") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func waitCall(t *testing.T, done <-chan error, name string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s did not return", name)
+	}
+	return nil
 }
 
 func waitForEnabled(t *testing.T, path string, enabled bool) {
@@ -1099,13 +1235,16 @@ func switchWaitingForSettings(name string) bool {
 	n := runtime.Stack(buf, true)
 	needle := ".(*Scheduler)." + name + "("
 	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, "updateSettings") {
+		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, needle) {
 			continue
 		}
 		if strings.Contains(stack, "UpdateStoreSettings") {
 			continue
 		}
-		if strings.Contains(stack, needle) {
+		if strings.Contains(stack, "updateSettings") {
+			return true
+		}
+		if name == "Enable" && !strings.Contains(stack, "GetStoreSettings") {
 			return true
 		}
 	}
@@ -1305,6 +1444,9 @@ type enableAPI struct {
 	deadlines            []observedDeadline
 	duringTag            func()
 	duringSettings       func()
+	duringGet            func()
+	duringRun            func()
+	mergingAtGet         bool
 	finishedSettings     []printago.StoreSettingsUpdate
 	userTagSeen          chan struct{}
 	statePath            string
@@ -1504,7 +1646,6 @@ func (a *enableAPI) UpdatePrintJobTags(ctx context.Context, id string, tags map[
 
 func (a *enableAPI) GetStoreSettings(ctx context.Context) (printago.StoreSettings, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.noteDeadlineLocked(ctx, "get-settings")
 	a.calls = append(a.calls, "get-settings")
 	if a.statePath != "" {
@@ -1512,10 +1653,18 @@ func (a *enableAPI) GetStoreSettings(ctx context.Context) (printago.StoreSetting
 			a.enabledAtGet = state.Enabled
 		}
 	}
-	if a.settingsErr != nil {
-		return printago.StoreSettings{}, a.settingsErr
+	err := a.settingsErr
+	settings := a.settings
+	a.mergingAtGet = settings.PlateMerging.AutomaticMerging
+	hook := a.duringGet
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
-	return a.settings, nil
+	if err != nil {
+		return printago.StoreSettings{}, err
+	}
+	return settings, nil
 }
 
 func (a *enableAPI) UpdateStoreSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
@@ -1536,9 +1685,21 @@ func (a *enableAPI) UpdateStoreSettings(ctx context.Context, update printago.Sto
 		hook()
 	}
 	a.mu.Lock()
+	if err == nil {
+		a.applyUpdateLocked(update)
+	}
 	a.finishedSettings = append(a.finishedSettings, update)
 	a.mu.Unlock()
 	return err
+}
+
+func (a *enableAPI) applyUpdateLocked(update printago.StoreSettingsUpdate) {
+	if update.AutomaticQueueMatching != nil {
+		a.settings.AutomaticQueueMatching = *update.AutomaticQueueMatching
+	}
+	if update.PlateMerging != nil && update.PlateMerging.AutomaticMerging != nil {
+		a.settings.PlateMerging.AutomaticMerging = *update.PlateMerging.AutomaticMerging
+	}
 }
 
 func (a *enableAPI) GroupMatching(_ context.Context, ids []string) (printago.GroupMatchingResult, error) {
@@ -1582,8 +1743,15 @@ func (a *enableAPI) RunQueue(ctx context.Context) error {
 	a.calls = append(a.calls, "run-queue")
 	a.runCalls++
 	err := a.runErr
+	hook := a.duringRun
 	a.mu.Unlock()
-	return err
+	if hook != nil {
+		hook()
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (a *enableAPI) noteDeadlineLocked(ctx context.Context, call string) {
@@ -3149,6 +3317,87 @@ func TestReconcileCallUsesCallerDeadline(t *testing.T) {
 			t.Fatalf("%s deadline budget = %s, want the caller deadline of 1s", item.call, budget)
 		}
 	}
+}
+
+func TestReconcileCancelAfterMatchPublishesPlan(t *testing.T) {
+	t.Run("set half-life", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		env.api.duringRun = func() { cancel() }
+
+		err := env.sched.SetHalfLife(ctx, "2h")
+		assertCanceledPlanPublished(t, env, err)
+	})
+
+	t.Run("prioritize", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		env.api.duringRun = func() { cancel() }
+
+		err := env.sched.Prioritize(ctx, "rush")
+		assertCanceledPlanPublished(t, env, err)
+	})
+}
+
+func TestReconcileGenerationChangeDuringRunSkipsStalePlan(t *testing.T) {
+	env := freshEnabledQueue(t)
+	env.api.duringRun = func() {
+		if err := env.sched.Disable(context.Background()); err != nil {
+			t.Errorf("Disable() during queue run error = %v", err)
+		}
+	}
+
+	if err := env.sched.SetHalfLife(context.Background(), "2h"); err != nil {
+		t.Fatalf("SetHalfLife() error = %v, want the ended pass ignored", err)
+	}
+	snap := env.sched.Snapshot()
+	if snap == nil || snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want the saved off switch", snap)
+	}
+	if _, ok := snap.Rows["fresh"]; ok {
+		t.Fatalf("rows = %#v, want the on-plan from the ended pass left unpublished", snap.Rows)
+	}
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+}
+
+func freshEnabledQueue(t *testing.T) *enableEnv {
+	t.Helper()
+	env := newEnableEnv(t)
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	env.api.jobs = []printago.PrintJob{pendingJob("fresh", time.Hour)}
+	env.api.groups = oneGroup("fresh", []string{"fresh"}, "p1", true, "")
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
+	env.api.resetCalls()
+	return env
+}
+
+func assertCanceledPlanPublished(t *testing.T, env *enableEnv, err error) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	snap := env.sched.Snapshot()
+	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	if _, ok := snap.Rows["old"]; ok {
+		t.Fatalf("rows = %#v, want the new plan without the previous rows", snap.Rows)
+	}
+	if env.api.runCalls != 1 {
+		t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
+	}
+
+	env.api.duringRun = nil
+	env.api.runErr = nil
+	if err = env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("follow-up Poll() error = %v", err)
+	}
+	if env.api.runCalls != 2 {
+		t.Fatalf("RunQueue calls = %d, want the queue run retried", env.api.runCalls)
+	}
+	assertRow(t, env.sched.Snapshot(), "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
 }
 
 func TestReconcileCancelDoesNotTurnSwitchOff(t *testing.T) {

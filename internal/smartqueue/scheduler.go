@@ -161,16 +161,19 @@ func (s *Scheduler) halfLife(state State) time.Duration {
 // pauses Printago matching and automatic plate merging, and returns.
 // Job tags are reconciled by the following pass.
 func (s *Scheduler) Enable(ctx context.Context) error {
+	s.settingsMu.Lock()
 	readCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	settings, err := s.client.GetStoreSettings(readCtx)
 	cancel()
 	if err != nil {
+		s.settingsMu.Unlock()
 		return err
 	}
 	s.mu.Lock()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		s.mu.Unlock()
+		s.settingsMu.Unlock()
 		return err
 	}
 	state.Enabled = true
@@ -180,6 +183,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	state.HasMergingSnapshot = true
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
 		s.mu.Unlock()
+		s.settingsMu.Unlock()
 		return err
 	}
 	s.settingsPending = true
@@ -188,6 +192,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	s.publishEnabled()
 	s.signal()
 	s.mu.Unlock()
+	s.settingsMu.Unlock()
 
 	if err = s.pauseMatching(ctx, gen); err != nil {
 		return err
@@ -532,8 +537,12 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 	s.storeSigs(assignSig, dispatchSig)
 	s.mu.Unlock()
 	if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
-		if passStopped(ctx, err) || s.ended(gen) {
+		if errors.Is(err, errPassEnded) || s.ended(gen) {
 			return errPassEnded
+		}
+		if ctx.Err() != nil {
+			s.cache.Publish(plan)
+			return ctx.Err()
 		}
 		plan.Err = err.Error()
 		s.cache.Publish(plan)
@@ -543,6 +552,9 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 		return errPassEnded
 	}
 	s.cache.Publish(plan)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return nil
 }
 
