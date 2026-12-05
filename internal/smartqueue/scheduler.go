@@ -162,6 +162,9 @@ func (s *Scheduler) halfLife(state State) time.Duration {
 // Job tags are reconciled by the following pass.
 func (s *Scheduler) Enable(ctx context.Context) error {
 	s.settingsMu.Lock()
+	s.mu.Lock()
+	gen := s.passGen
+	s.mu.Unlock()
 	readCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	settings, err := s.client.GetStoreSettings(readCtx)
 	cancel()
@@ -170,6 +173,12 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 		return err
 	}
 	s.mu.Lock()
+	if s.passGen != gen {
+		s.settingsPending = true
+		s.mu.Unlock()
+		s.settingsMu.Unlock()
+		return nil
+	}
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		s.mu.Unlock()
@@ -188,7 +197,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	}
 	s.settingsPending = true
 	s.passGen++
-	gen := s.passGen
+	gen = s.passGen
 	s.publishEnabled()
 	s.signal()
 	s.mu.Unlock()
@@ -400,6 +409,9 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		return err
 	}
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
 	if len(skipped) > 0 {
 		return skipped[0].Err
 	}
@@ -501,6 +513,9 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 		}
 		return s.failPublish(err)
 	}
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
 	if len(skipped) > 0 {
 		return s.failPublish(skipped[0].Err)
 	}
@@ -521,6 +536,13 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 		return s.failPublish(err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
+		if s.ended(gen) {
+			return errPassEnded
+		}
+		if ctx.Err() != nil && len(skipped) == 0 {
+			s.cache.Publish(plan)
+			return ctx.Err()
+		}
 		return err
 	}
 	if len(skipped) > 0 {
@@ -798,9 +820,6 @@ func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes 
 		if err != nil {
 			return err
 		}
-		if err = s.stopped(ctx, gen); err != nil {
-			return err
-		}
 	}
 	for _, ids := range removes {
 		if err := s.stopped(ctx, gen); err != nil {
@@ -812,9 +831,6 @@ func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes 
 		if err != nil {
 			return err
 		}
-		if err = s.stopped(ctx, gen); err != nil {
-			return err
-		}
 	}
 	for _, pin := range pins {
 		if err := s.stopped(ctx, gen); err != nil {
@@ -824,9 +840,6 @@ func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes 
 		err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
 		cancel()
 		if err != nil {
-			return err
-		}
-		if err = s.stopped(ctx, gen); err != nil {
 			return err
 		}
 	}

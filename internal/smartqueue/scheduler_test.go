@@ -1129,6 +1129,84 @@ func TestEnableOverlappingRestorePersistsPostRestoreMerging(t *testing.T) {
 	})
 }
 
+func TestEnableStaleSettingsReadKeepsNewerOff(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+		PrioritizedJobIDs:  []string{"keep"},
+	})
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	env.api.duringGet = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	defer finish()
+
+	enableDone := make(chan error, 1)
+	go func() {
+		enableDone <- env.sched.Enable(context.Background())
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Enable did not read settings")
+	}
+
+	disableDone := make(chan error, 1)
+	go func() {
+		disableDone <- env.sched.Disable(context.Background())
+	}()
+	waitForEnabled(t, env.path, false)
+	finish()
+
+	if err := waitCall(t, enableDone, "Enable"); err != nil {
+		t.Fatalf("Enable() error = %v, want nil after a newer off", err)
+	}
+	if err := waitCall(t, disableDone, "Disable"); err != nil {
+		t.Fatalf("Disable() error = %v", err)
+	}
+
+	state, err := smartqueue.LoadState(env.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Enabled || !state.AutomaticMerging {
+		t.Fatalf("state = %+v, want enabled false and the previous merging value true", state)
+	}
+	snap := env.sched.Snapshot()
+	if snap == nil || snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want off", snap)
+	}
+	assertMatchingRestored(t, lastFinishedSettings(t, env.api), true)
+
+	env.api.duringGet = nil
+	env.api.resetCalls()
+	if pollErr := env.sched.Poll(context.Background()); pollErr != nil {
+		t.Fatalf("follow-up Poll() error = %v", pollErr)
+	}
+	if slices.Contains(env.api.calls, "patch-settings") {
+		last := lastFinishedSettings(t, env.api)
+		if last.AutomaticQueueMatching == nil || !*last.AutomaticQueueMatching {
+			t.Fatalf("follow-up settings = %#v, want matching left on", last)
+		}
+	}
+	state, err = smartqueue.LoadState(env.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Enabled {
+		t.Fatalf("state after follow-up = %+v, want enabled false", state)
+	}
+}
+
 func blockFirstSettingsCall(api *enableAPI) (chan struct{}, <-chan struct{}) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
@@ -3337,6 +3415,123 @@ func TestReconcileCancelAfterMatchPublishesPlan(t *testing.T) {
 		err := env.sched.Prioritize(ctx, "rush")
 		assertCanceledPlanPublished(t, env, err)
 	})
+}
+
+func TestReconcileCancelAfterTagWritesPublishesPlan(t *testing.T) {
+	t.Run("set half-life", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		env.api.duringTag = func() { cancel() }
+
+		err := env.sched.SetHalfLife(ctx, "2h")
+		assertCanceledPlanVisible(t, env, err)
+	})
+
+	t.Run("prioritize", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		env.api.duringTag = func() { cancel() }
+
+		err := env.sched.Prioritize(ctx, "rush")
+		assertCanceledPlanVisible(t, env, err)
+	})
+}
+
+func TestReconcileCancelBeforeTagWritesFinishDoesNotPublish(t *testing.T) {
+	env := newEnableEnv(t)
+	env.api.setSingleJob("baseline", true, "")
+	if err := env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	env.api.jobs = []printago.PrintJob{pendingJob("young", time.Hour), pendingJob("old", 2*time.Hour)}
+	env.api.groups = oneGroup("young", []string{"young", "old"}, "p1", true, "")
+	if err := env.sched.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	env.api.duringTag = func() {
+		once.Do(func() { cancel() })
+	}
+
+	err := env.sched.SetHalfLife(ctx, "2h")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetHalfLife() error = %v, want context.Canceled", err)
+	}
+	snap := env.sched.Snapshot()
+	if _, ok := snap.Rows["young"]; ok {
+		t.Fatalf("rows = %#v, want the new plan unpublished", snap.Rows)
+	}
+	if _, ok := snap.Rows["old"]; ok {
+		t.Fatalf("rows = %#v, want the new plan unpublished", snap.Rows)
+	}
+	assertRow(t, snap, "baseline", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	env.api.mu.Lock()
+	defer env.api.mu.Unlock()
+	if len(env.api.userTags) == 0 || len(env.api.tagPatches) != 0 {
+		t.Fatalf("user tags = %+v, patches = %#v, want the cancel before the remaining pin write", env.api.userTags, env.api.tagPatches)
+	}
+}
+
+func TestReconcileGenerationChangeAfterTagWritesSkipsPlan(t *testing.T) {
+	t.Run("disable", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		env.api.duringTag = func() {
+			if err := env.sched.Disable(context.Background()); err != nil {
+				t.Errorf("Disable() during tag write error = %v", err)
+			}
+		}
+
+		if err := env.sched.SetHalfLife(context.Background(), "2h"); err != nil {
+			t.Fatalf("SetHalfLife() error = %v, want the ended pass ignored", err)
+		}
+		assertStaleOnPlanUnpublished(t, env)
+	})
+
+	t.Run("disable and cancel", func(t *testing.T) {
+		env := freshEnabledQueue(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		env.api.duringTag = func() {
+			cancel()
+			if err := env.sched.Disable(context.Background()); err != nil {
+				t.Errorf("Disable() during tag write error = %v", err)
+			}
+		}
+
+		err := env.sched.SetHalfLife(ctx, "2h")
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("SetHalfLife() error = %v, want nil or context.Canceled", err)
+		}
+		assertStaleOnPlanUnpublished(t, env)
+	})
+}
+
+func assertCanceledPlanVisible(t *testing.T, env *enableEnv, err error) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	snap := env.sched.Snapshot()
+	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	if _, ok := snap.Rows["old"]; ok {
+		t.Fatalf("rows = %#v, want the new plan without the previous rows", snap.Rows)
+	}
+}
+
+func assertStaleOnPlanUnpublished(t *testing.T, env *enableEnv) {
+	t.Helper()
+	snap := env.sched.Snapshot()
+	if snap == nil || snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want the saved off switch", snap)
+	}
+	if _, ok := snap.Rows["fresh"]; ok {
+		t.Fatalf("rows = %#v, want the on-plan from the ended pass left unpublished", snap.Rows)
+	}
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
 }
 
 func TestReconcileGenerationChangeDuringRunSkipsStalePlan(t *testing.T) {
