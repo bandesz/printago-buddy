@@ -3,6 +3,7 @@ package smartqueue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"slices"
@@ -16,10 +17,12 @@ import (
 // Config is the scheduler's poll interval and state file.
 // HalfLife is a fallback used only when the state file has no half-life.
 // A zero HalfLife means DefaultHalfLife.
+// Now, when set, is the clock for tag-write backoff. A nil Now uses time.Now.
 type Config struct {
 	HalfLife     time.Duration
 	PollInterval time.Duration
 	StateFile    string
+	Now          func() time.Time
 }
 
 // callTimeout is the deadline for one settings, tag, or queue-run call.
@@ -27,6 +30,12 @@ const callTimeout = 10 * time.Second
 
 // errPassEnded stops a pass after a newer switch or a newer plan save.
 var errPassEnded = errors.New("smart queue pass ended")
+
+// errTagBackoff stops a pass that would write tags before the hold elapses.
+// The published error stays as the caller left it.
+var errTagBackoff = errors.New("tag write backing off")
+
+const tagUpdatePrefix = "Smart queue update failed: "
 
 // Scheduler turns smart queue on and publishes the plan cache.
 type Scheduler struct {
@@ -50,6 +59,9 @@ type Scheduler struct {
 	passWork  uint64
 	passReady chan struct{}
 	kick      chan struct{}
+	// tagWait is the delay the next tag 429 imposes. Zero starts at 1s.
+	tagWait time.Duration
+	tagHold time.Time
 }
 
 // errMatchingTruncated is returned when a group-matching request that names
@@ -420,13 +432,22 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 	}
 	adds, removes, pins, skipped := TagDiff(false, Plan{}, jobs)
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
-		return err
+		if errors.Is(err, errTagBackoff) {
+			return published
+		}
+		if passStopped(ctx, err) {
+			return err
+		}
+		if s.ended(gen) || s.passStale() {
+			return errPassEnded
+		}
+		return s.failPublish(err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
 	if len(skipped) > 0 {
-		return skipped[0].Err
+		return s.failPublish(skippedTagErr(skipped))
 	}
 	return published
 }
@@ -518,9 +539,16 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	s.mu.Unlock()
 	if settingsErr != nil {
 		plan.Err = settingsErr.Error()
+	} else if s.tagWritesHeld() {
+		if current := s.cache.Snapshot(); current != nil {
+			plan.Err = current.Err
+		}
 	}
 	s.cache.Publish(plan)
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+		if errors.Is(err, errTagBackoff) {
+			return nil
+		}
 		if passStopped(ctx, err) {
 			return err
 		}
@@ -533,7 +561,7 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 		return err
 	}
 	if len(skipped) > 0 {
-		return s.failPublish(skipped[0].Err)
+		return s.failPublish(skippedTagErr(skipped))
 	}
 	if settingsErr != nil {
 		return settingsErr
@@ -545,6 +573,9 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string) error {
 	adds, removes, pins, skipped := TagDiff(true, plan, jobs)
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+		if errors.Is(err, errTagBackoff) {
+			return nil
+		}
 		if passStopped(ctx, err) {
 			return err
 		}
@@ -566,7 +597,7 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 	}
 	if len(skipped) > 0 {
 		s.rememberPending(gen, plan, assignSig, dispatchSig)
-		return s.failPublish(skipped[0].Err)
+		return s.failPublish(skippedTagErr(skipped))
 	}
 	s.mu.Lock()
 	if !s.samePass(gen) {
@@ -610,6 +641,9 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 	wrote := len(adds)+len(removes)+len(pins) > 0
 	if wrote || len(skipped) > 0 {
 		if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+			if errors.Is(err, errTagBackoff) {
+				return nil
+			}
 			if passStopped(ctx, err) {
 				return err
 			}
@@ -628,7 +662,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 			if state.Enabled {
 				s.rememberPending(gen, plan, assignSig, dispatchSig)
 			}
-			return s.failPublish(skipped[0].Err)
+			return s.failPublish(skippedTagErr(skipped))
 		}
 		if state.Enabled && wrote {
 			if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
@@ -840,41 +874,170 @@ func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
 	return SaveState(s.cfg.StateFile, state)
 }
 
+type tagOutcome struct {
+	conflict error
+	ids      []string
+}
+
+func (o *tagOutcome) add(id string, err error) {
+	o.ids = append(o.ids, id)
+	if o.conflict == nil {
+		o.conflict = err
+	}
+}
+
+func (o *tagOutcome) err() error {
+	if o.conflict == nil {
+		return nil
+	}
+	return fmt.Errorf("%s%w (%s)", tagUpdatePrefix, o.conflict, strings.Join(o.ids, ", "))
+}
+
+func skippedTagErr(skipped []SkippedJob) error {
+	if len(skipped) == 0 {
+		return nil
+	}
+	ids := make([]string, len(skipped))
+	for i, job := range skipped {
+		ids[i] = job.ID
+	}
+	return fmt.Errorf("%s: %w", strings.Join(ids, ", "), skipped[0].Err)
+}
+
+func tagUpdateFailed(err error) error {
+	return fmt.Errorf("%s%w", tagUpdatePrefix, err)
+}
+
 func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes [][]string, pins []PinWrite) error {
+	outcome := &tagOutcome{}
 	for _, ids := range adds {
-		if err := s.stopped(ctx, gen); err != nil {
-			return err
-		}
-		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		err := s.client.SetPrintJobUserTags(callCtx, ids, []string{parkTag}, nil)
-		cancel()
-		if err != nil {
+		if err := s.writeUserTags(ctx, gen, ids, []string{parkTag}, nil, outcome); err != nil {
 			return err
 		}
 	}
 	for _, ids := range removes {
-		if err := s.stopped(ctx, gen); err != nil {
-			return err
-		}
-		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		err := s.client.SetPrintJobUserTags(callCtx, ids, nil, []string{parkTag})
-		cancel()
-		if err != nil {
+		if err := s.writeUserTags(ctx, gen, ids, nil, []string{parkTag}, outcome); err != nil {
 			return err
 		}
 	}
 	for _, pin := range pins {
-		if err := s.stopped(ctx, gen); err != nil {
-			return err
-		}
-		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
-		cancel()
-		if err != nil {
+		if err := s.writePin(ctx, gen, pin, outcome); err != nil {
 			return err
 		}
 	}
-	return nil
+	return outcome.err()
+}
+
+func (s *Scheduler) writeUserTags(ctx context.Context, gen uint64, ids, add, remove []string, outcome *tagOutcome) error {
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
+	if s.tagWritesHeld() {
+		return errTagBackoff
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	err := s.client.SetPrintJobUserTags(callCtx, ids, add, remove)
+	cancel()
+	if batchConflict(err) && len(ids) > 1 {
+		mid := len(ids) / 2
+		if splitErr := s.writeUserTags(ctx, gen, ids[:mid], add, remove, outcome); splitErr != nil {
+			return splitErr
+		}
+		return s.writeUserTags(ctx, gen, ids[mid:], add, remove, outcome)
+	}
+	return s.classifyTagErr(err, ids, outcome)
+}
+
+func (s *Scheduler) writePin(ctx context.Context, gen uint64, pin PinWrite, outcome *tagOutcome) error {
+	if err := s.stopped(ctx, gen); err != nil {
+		return err
+	}
+	if s.tagWritesHeld() {
+		return errTagBackoff
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
+	cancel()
+	return s.classifyTagErr(err, []string{pin.ID}, outcome)
+}
+
+func (s *Scheduler) classifyTagErr(err error, ids []string, outcome *tagOutcome) error {
+	if err == nil {
+		s.noteTagSuccess()
+		return nil
+	}
+	var apiErr *printago.APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch apiErr.Status {
+	case 429:
+		s.noteRateLimit()
+		return tagUpdateFailed(err)
+	case 400:
+		return tagUpdateFailed(err)
+	case 409:
+		if len(ids) != 1 {
+			return tagUpdateFailed(err)
+		}
+		outcome.add(ids[0], err)
+		return nil
+	default:
+		return tagUpdateFailed(err)
+	}
+}
+
+func batchConflict(err error) bool {
+	var apiErr *printago.APIError
+	return errors.As(err, &apiErr) && apiErr.Status == 409
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.cfg.Now != nil {
+		return s.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) tagWritesHeld() bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.tagHold.IsZero() && now.Before(s.tagHold)
+}
+
+func (s *Scheduler) noteRateLimit() {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delay := nextTagDelay(s.tagWait)
+	s.tagWait = delay
+	s.tagHold = now.Add(delay)
+}
+
+func (s *Scheduler) noteTagSuccess() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tagWait = 0
+}
+
+func nextTagDelay(prev time.Duration) time.Duration {
+	if prev <= 0 {
+		return time.Second
+	}
+	if prev == time.Second {
+		return 2 * time.Second
+	}
+	if prev == 2*time.Second {
+		return 4 * time.Second
+	}
+	if prev == 4*time.Second {
+		return 8 * time.Second
+	}
+	if prev == 8*time.Second {
+		return 16 * time.Second
+	}
+	return 60 * time.Second
 }
 
 func (s *Scheduler) rememberPending(gen uint64, plan Plan, assignSig, dispatchSig string) {

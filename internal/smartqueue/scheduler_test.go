@@ -1516,6 +1516,8 @@ type enableAPI struct {
 	tagPatches           []tagPatch
 	userTags             []userTagCall
 	tagErr               error
+	userTagErrFn         func(ids []string) error
+	pinErrFn             func(id string) error
 	runErr               error
 	runCalls             int
 	calls                []string
@@ -1673,20 +1675,27 @@ func (a *enableAPI) SetPrintJobUserTags(ctx context.Context, ids, add, remove []
 	a.mu.Lock()
 	a.noteDeadlineLocked(ctx, "set-user-tags")
 	a.calls = append(a.calls, "set-user-tags")
-	a.userTags = append(a.userTags, userTagCall{
+	call := userTagCall{
 		ids:    append([]string(nil), ids...),
 		add:    append([]string(nil), add...),
 		remove: append([]string(nil), remove...),
-	})
+	}
+	a.userTags = append(a.userTags, call)
 	err := a.tagErr
+	fn := a.userTagErrFn
 	hook := a.duringTag
 	seen := a.userTagSeen
+	a.mu.Unlock()
+	if fn != nil {
+		err = fn(call.ids)
+	}
 	if err == nil {
+		a.mu.Lock()
 		for _, id := range ids {
 			a.addRemoveUserTagsLocked(id, add, remove)
 		}
+		a.mu.Unlock()
 	}
-	a.mu.Unlock()
 	if seen != nil {
 		select {
 		case seen <- struct{}{}:
@@ -1711,11 +1720,17 @@ func (a *enableAPI) UpdatePrintJobTags(ctx context.Context, id string, tags map[
 		}
 	}
 	err := a.tagErr
+	fn := a.pinErrFn
 	hook := a.duringTag
-	if err == nil {
-		a.writeJobTagsLocked(id, cloned)
-	}
 	a.mu.Unlock()
+	if fn != nil {
+		err = fn(id)
+	}
+	if err == nil {
+		a.mu.Lock()
+		a.writeJobTagsLocked(id, cloned)
+		a.mu.Unlock()
+	}
 	if hook != nil {
 		hook()
 	}
@@ -3910,4 +3925,587 @@ func assertNoJobOrSettingsPatches(t *testing.T, api *enableAPI) {
 			t.Fatalf("calls = %v, want no settings or job patch", api.calls)
 		}
 	}
+}
+
+func newClockEnv(t *testing.T, now func() time.Time) *enableEnv {
+	t.Helper()
+	api := &enableAPI{}
+	api.setOlderWins()
+	path := filepath.Join(t.TempDir(), "smart-queue.json")
+	if err := smartqueue.SaveState(path, smartqueue.State{}); err != nil {
+		t.Fatal(err)
+	}
+	api.statePath = path
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{
+		HalfLife:     30 * time.Minute,
+		PollInterval: time.Hour,
+		StateFile:    path,
+		Now:          now,
+	})
+	return &enableEnv{api: api, sched: sched, path: path}
+}
+
+func holdJob(id string, age time.Duration) printago.PrintJob {
+	job := pendingJob(id, age)
+	job.RequiredPrinterTags = map[string]string{
+		"filament.type": "PLA",
+		"user.tags":     "&=buddy-hold",
+	}
+	return job
+}
+
+func pinnedHoldJob(id string, age time.Duration, printerID string) printago.PrintJob {
+	job := pendingJob(id, age)
+	job.RequiredPrinterTags = map[string]string{
+		"filament.type": "PLA",
+		"printer.id":    printerID,
+		"user.tags":     "&=buddy-hold",
+	}
+	return job
+}
+
+func apiStatus(status int) error {
+	return &printago.APIError{Status: status}
+}
+
+func assertTagUpdateFailed(t *testing.T, snap *smartqueue.Plan, cause error) {
+	t.Helper()
+	if snap == nil {
+		t.Fatal("Snapshot() = nil")
+	}
+	want := "Smart queue update failed: " + cause.Error()
+	if snap.Err != want {
+		t.Fatalf("Err = %q, want %q", snap.Err, want)
+	}
+}
+
+func assertSwitch(t *testing.T, path string, enabled bool) {
+	t.Helper()
+	state, err := smartqueue.LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Enabled != enabled {
+		t.Fatalf("enabled = %v, want %v", state.Enabled, enabled)
+	}
+}
+
+func TestReconcileBackoff(t *testing.T) {
+	t.Run("rate limit", func(t *testing.T) {
+		at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		env := newClockEnv(t, func() time.Time { return at })
+		env.api.jobs = []printago.PrintJob{
+			holdJob("a", 2*time.Hour),
+			pinnedHoldJob("c", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("a", []string{"a", "c"}, "p1", true, "")
+		cause := apiStatus(429)
+		env.api.userTagErrFn = func([]string) error { return cause }
+
+		delays := []time.Duration{
+			time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+			60 * time.Second,
+			60 * time.Second,
+		}
+		for i, delay := range delays {
+			beforeTags := len(env.api.userTags)
+			beforePins := len(env.api.tagPatches)
+			err := env.sched.Poll(context.Background())
+			if err == nil || !strings.Contains(err.Error(), cause.Error()) {
+				t.Fatalf("attempt %d error = %v, want the 429 cause", i, err)
+			}
+			if len(env.api.userTags) != beforeTags+1 {
+				t.Fatalf("attempt %d user tag calls = %d, want one more", i, len(env.api.userTags))
+			}
+			if len(env.api.tagPatches) != beforePins {
+				t.Fatalf("attempt %d pins = %#v, want the pass to stop before the pin", i, env.api.tagPatches)
+			}
+			assertTagUpdateFailed(t, env.sched.Snapshot(), cause)
+			assertSwitch(t, env.path, false)
+			if env.sched.Snapshot().Enabled {
+				t.Fatal("published switch flipped on")
+			}
+
+			heldTags := len(env.api.userTags)
+			if err = env.sched.Poll(context.Background()); err != nil {
+				t.Fatalf("attempt %d poll during backoff error = %v", i, err)
+			}
+			if len(env.api.userTags) != heldTags || len(env.api.tagPatches) != beforePins {
+				t.Fatalf("attempt %d wrote tags during backoff", i)
+			}
+			assertTagUpdateFailed(t, env.sched.Snapshot(), cause)
+
+			at = at.Add(delay - time.Nanosecond)
+			if err = env.sched.Poll(context.Background()); err != nil {
+				t.Fatalf("attempt %d early poll error = %v", i, err)
+			}
+			if len(env.api.userTags) != heldTags || len(env.api.tagPatches) != beforePins {
+				t.Fatalf("attempt %d wrote tags %s early", i, time.Nanosecond)
+			}
+			at = at.Add(time.Nanosecond)
+		}
+
+		env.api.userTagErrFn = nil
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() after backoff error = %v", err)
+		}
+		if env.sched.Snapshot().Err != "" {
+			t.Fatalf("Err = %q, want empty after the tag write succeeds", env.sched.Snapshot().Err)
+		}
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "c" {
+			t.Fatalf("pins = %#v, want the held pin on the successful pass", env.api.tagPatches)
+		}
+
+		env.api.jobs = []printago.PrintJob{holdJob("again", time.Hour)}
+		env.api.groups = oneGroup("again", []string{"again"}, "p1", true, "")
+		env.api.userTagErrFn = func([]string) error { return cause }
+		if err := env.sched.Poll(context.Background()); err == nil {
+			t.Fatal("Poll() error = nil, want a 429 after the successful write")
+		}
+		at = at.Add(time.Second - time.Nanosecond)
+		held := len(env.api.userTags)
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("poll before the reset delay error = %v", err)
+		}
+		if len(env.api.userTags) != held {
+			t.Fatal("success did not reset the next wait to 1s")
+		}
+		at = at.Add(time.Nanosecond)
+		env.api.userTagErrFn = nil
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() at 1s error = %v", err)
+		}
+		if len(env.api.userTags) != held+1 {
+			t.Fatalf("user tag calls = %d, want the write 1s after the later 429", len(env.api.userTags))
+		}
+	})
+
+	t.Run("continues from current tags", func(t *testing.T) {
+		at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		env := newClockEnv(t, func() time.Time { return at })
+		env.api.jobs = []printago.PrintJob{
+			holdJob("a", 3*time.Hour),
+			holdJob("b", 2*time.Hour),
+			pinnedHoldJob("c", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("a", []string{"a", "b", "c"}, "p1", true, "")
+		env.api.userTagErrFn = func([]string) error { return apiStatus(429) }
+
+		if err := env.sched.Poll(context.Background()); err == nil {
+			t.Fatal("Poll() error = nil, want a 429")
+		}
+		if len(env.api.userTags) != 1 || !slices.Equal(env.api.userTags[0].ids, []string{"a", "b"}) {
+			t.Fatalf("user tags = %+v, want one batch of a and b", env.api.userTags)
+		}
+		if len(env.api.tagPatches) != 0 {
+			t.Fatalf("pins = %#v, want none after the 429", env.api.tagPatches)
+		}
+
+		for i := range env.api.jobs {
+			if env.api.jobs[i].ID == "a" {
+				env.api.jobs[i].RequiredPrinterTags = map[string]string{"filament.type": "PLA"}
+			}
+		}
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("poll during backoff error = %v", err)
+		}
+		if len(env.api.userTags) != 1 || len(env.api.tagPatches) != 0 {
+			t.Fatal("backoff poll wrote tags")
+		}
+
+		at = at.Add(time.Second)
+		env.api.userTagErrFn = nil
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		if len(env.api.userTags) != 2 || !slices.Equal(env.api.userTags[1].ids, []string{"b"}) {
+			t.Fatalf("next user tags = %+v, want only b from the tags Printago has now", env.api.userTags)
+		}
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "c" {
+			t.Fatalf("pins = %#v, want c", env.api.tagPatches)
+		}
+	})
+
+	t.Run("on keeps switch", func(t *testing.T) {
+		at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		env := newClockEnv(t, func() time.Time { return at })
+		saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+		env.api.jobs = []printago.PrintJob{pendingJob("park", time.Hour)}
+		env.api.groups = oneGroup("park", []string{"park"}, "p1", false, "material-match")
+		cause := apiStatus(429)
+		env.api.userTagErrFn = func([]string) error { return cause }
+
+		err := env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) {
+			t.Fatalf("Poll() error = %v, want the 429 cause", err)
+		}
+		assertTagUpdateFailed(t, env.sched.Snapshot(), cause)
+		assertSwitch(t, env.path, true)
+		if !env.sched.Snapshot().Enabled {
+			t.Fatal("published switch flipped off")
+		}
+		if env.api.runCalls != 0 || len(env.api.tagPatches) != 0 {
+			t.Fatalf("runs = %d pins = %#v, want the pass to stop", env.api.runCalls, env.api.tagPatches)
+		}
+	})
+}
+
+func TestReconcileConflict(t *testing.T) {
+	t.Run("splits then names a one id conflict", func(t *testing.T) {
+		env := newClockEnv(t, time.Now)
+		env.api.jobs = []printago.PrintJob{
+			holdJob("a", 5*time.Hour),
+			holdJob("b", 4*time.Hour),
+			holdJob("c", 3*time.Hour),
+			holdJob("d", 2*time.Hour),
+			pinnedHoldJob("e", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("a", []string{"a", "b", "c", "d", "e"}, "p1", true, "")
+		cause := apiStatus(409)
+		env.api.userTagErrFn = func(ids []string) error {
+			if slices.Contains(ids, "a") {
+				return cause
+			}
+			return nil
+		}
+
+		err := env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "a") {
+			t.Fatalf("Poll() error = %v, want the 409 cause and job a", err)
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{
+			{"a", "b", "c", "d"},
+			{"a", "b"},
+			{"a"},
+			{"b"},
+			{"c", "d"},
+		})
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "e" {
+			t.Fatalf("pins = %#v, want e in the same pass", env.api.tagPatches)
+		}
+		if tags := jobTag(t, env.api, "a"); tags["user.tags"] != "&=buddy-hold" {
+			t.Fatalf("a tags = %#v, want the 409 requests to leave a unchanged", tags)
+		}
+		for _, id := range []string{"b", "c", "d"} {
+			if tags := jobTag(t, env.api, id); tags["user.tags"] != "" {
+				t.Fatalf("%s tags = %#v, want buddy-hold removed", id, tags)
+			}
+		}
+		snap := env.sched.Snapshot()
+		if snap == nil || !strings.HasPrefix(snap.Err, "Smart queue update failed: ") || !strings.Contains(snap.Err, cause.Error()) || !strings.Contains(snap.Err, "a") {
+			t.Fatalf("Err = %q, want the 409 cause and job a", snapErr(snap))
+		}
+		assertSwitch(t, env.path, false)
+
+		before := len(env.api.userTags)
+		err = env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "a") {
+			t.Fatalf("retry Poll() error = %v, want the 409 cause to remain", err)
+		}
+		if len(env.api.userTags) != before+1 || !slices.Equal(env.api.userTags[before].ids, []string{"a"}) {
+			t.Fatalf("retry user tags = %+v, want only a", env.api.userTags[before:])
+		}
+		if env.sched.Snapshot().Err == "" || !strings.Contains(env.sched.Snapshot().Err, cause.Error()) {
+			t.Fatalf("Err = %q, want the 409 cause until a clean pass", env.sched.Snapshot().Err)
+		}
+
+		env.api.userTagErrFn = nil
+		if err = env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("clean Poll() error = %v", err)
+		}
+		if env.sched.Snapshot().Err != "" {
+			t.Fatalf("Err = %q, want empty after a pass with no tag error", env.sched.Snapshot().Err)
+		}
+	})
+
+	t.Run("odd list uses integer half", func(t *testing.T) {
+		env := newClockEnv(t, time.Now)
+		env.api.jobs = []printago.PrintJob{
+			holdJob("a", 3*time.Hour),
+			holdJob("b", 2*time.Hour),
+			holdJob("c", time.Hour),
+		}
+		env.api.groups = oneGroup("a", []string{"a", "b", "c"}, "p1", true, "")
+		env.api.userTagErrFn = func(ids []string) error {
+			if len(ids) != 2 {
+				return apiStatus(409)
+			}
+			return nil
+		}
+
+		err := env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "a") {
+			t.Fatalf("Poll() error = %v, want job a named", err)
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{
+			{"a", "b", "c"},
+			{"a"},
+			{"b", "c"},
+		})
+	})
+}
+
+func TestReconcileBadRequest(t *testing.T) {
+	t.Run("batch", func(t *testing.T) {
+		env := newClockEnv(t, time.Now)
+		env.api.jobs = []printago.PrintJob{
+			holdJob("a", 3*time.Hour),
+			holdJob("b", 2*time.Hour),
+			pinnedHoldJob("c", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("a", []string{"a", "b", "c"}, "p1", true, "")
+		cause := apiStatus(400)
+		env.api.userTagErrFn = func([]string) error { return cause }
+
+		err := env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) {
+			t.Fatalf("Poll() error = %v, want the 400 cause", err)
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{{"a", "b"}})
+		if len(env.api.tagPatches) != 0 {
+			t.Fatalf("pins = %#v, want the pass to stop", env.api.tagPatches)
+		}
+		if tags := jobTag(t, env.api, "a"); tags["user.tags"] != "&=buddy-hold" {
+			t.Fatalf("a tags = %#v, want the failed call to change nothing", tags)
+		}
+		assertTagUpdateFailed(t, env.sched.Snapshot(), cause)
+		assertSwitch(t, env.path, false)
+
+		err = env.sched.Poll(context.Background())
+		if err == nil {
+			t.Fatal("immediate retry Poll() error = nil, want the 400 again")
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{{"a", "b"}, {"a", "b"}})
+		if len(env.api.tagPatches) != 0 {
+			t.Fatal("retry wrote a pin")
+		}
+
+		env.api.userTagErrFn = nil
+		if err = env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("next Poll() error = %v", err)
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{{"a", "b"}, {"a", "b"}, {"a", "b"}})
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "c" {
+			t.Fatalf("pins = %#v, want the next pass to retry the pin", env.api.tagPatches)
+		}
+		if env.sched.Snapshot().Err != "" {
+			t.Fatalf("Err = %q, want empty", env.sched.Snapshot().Err)
+		}
+	})
+
+	t.Run("pin", func(t *testing.T) {
+		env := newClockEnv(t, time.Now)
+		env.api.jobs = []printago.PrintJob{
+			holdJob("z", 3*time.Hour),
+			pinnedHoldJob("a", 2*time.Hour, "p-old"),
+			pinnedHoldJob("b", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("z", []string{"z", "a", "b"}, "p1", true, "")
+		cause := apiStatus(400)
+		env.api.pinErrFn = func(id string) error {
+			if id == "a" {
+				return cause
+			}
+			return nil
+		}
+
+		err := env.sched.Poll(context.Background())
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) {
+			t.Fatalf("Poll() error = %v, want the 400 cause", err)
+		}
+		assertUserTagIDs(t, env.api.userTags, [][]string{{"z"}})
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "a" {
+			t.Fatalf("pins = %#v, want only a and a stop before b", env.api.tagPatches)
+		}
+		if tags := jobTag(t, env.api, "a"); tags["printer.id"] != "p-old" {
+			t.Fatalf("a tags = %#v, want the failed pin to change nothing", tags)
+		}
+		assertTagUpdateFailed(t, env.sched.Snapshot(), cause)
+
+		env.api.pinErrFn = nil
+		if err = env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("next Poll() error = %v", err)
+		}
+		if len(env.api.tagPatches) != 3 || env.api.tagPatches[1].id != "a" || env.api.tagPatches[2].id != "b" {
+			t.Fatalf("pins = %#v, want the next pass to retry a and then b", env.api.tagPatches)
+		}
+		if env.sched.Snapshot().Err != "" {
+			t.Fatalf("Err = %q, want empty", env.sched.Snapshot().Err)
+		}
+	})
+}
+
+func TestReconcileUnparseable(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	good := pendingJob("good", 2*time.Hour)
+	bad := pendingJob("bad", time.Hour)
+	bad.RequiredPrinterTags = map[string]string{
+		"filament.type": "PLA",
+		"user.tags":     "not-a-list",
+	}
+	env.api.jobs = []printago.PrintJob{good, bad}
+	env.api.groups = oneGroup("good", []string{"good", "bad"}, "p1", true, "")
+
+	err := env.sched.Poll(context.Background())
+	if !errors.Is(err, smartqueue.ErrUserTags) || !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("Poll() error = %v, want ErrUserTags naming bad", err)
+	}
+	if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "good" {
+		t.Fatalf("pins = %#v, want good written and bad skipped", env.api.tagPatches)
+	}
+	for _, call := range env.api.userTags {
+		if slices.Contains(call.ids, "bad") {
+			t.Fatalf("user tags = %+v, want bad skipped", env.api.userTags)
+		}
+	}
+	snap := env.sched.Snapshot()
+	if snap == nil || !snap.Enabled || !strings.Contains(snap.Err, "bad") {
+		t.Fatalf("Snapshot() = %+v, want on and the bad job id", snap)
+	}
+	if _, published := snap.Rows["good"]; published || env.api.runCalls != 0 {
+		t.Fatalf("rows = %#v runs = %d, want the new plan held and the queue idle", snap.Rows, env.api.runCalls)
+	}
+
+	env.api.resetCalls()
+	err = env.sched.Poll(context.Background())
+	if !errors.Is(err, smartqueue.ErrUserTags) || !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("later Poll() error = %v, want the bad job to keep the pass from finishing clean", err)
+	}
+	snap = env.sched.Snapshot()
+	if _, published := snap.Rows["good"]; published || env.api.runCalls != 0 || !strings.Contains(snap.Err, "bad") {
+		t.Fatalf("later snapshot = %+v runs = %d, want the plan unpublished and the queue idle", snap, env.api.runCalls)
+	}
+}
+
+func TestSettingsRetry(t *testing.T) {
+	t.Run("on", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            true,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		env.api.updateErr = errors.New("pause")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.updateErr) {
+			t.Fatalf("Poll() error = %v, want the pause error", err)
+		}
+		assertNoTagOrQueue(t, env.api.calls)
+		assertSwitch(t, env.path, true)
+		if snap := env.sched.Snapshot(); snap == nil || !snap.Enabled {
+			t.Fatalf("Snapshot() = %+v, want the saved on switch", snap)
+		}
+
+		env.api.resetCalls()
+		err = env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.updateErr) {
+			t.Fatalf("retry Poll() error = %v, want the pause retried", err)
+		}
+		if len(env.api.updates) != 1 {
+			t.Fatalf("settings patches = %d, want the pause retried", len(env.api.updates))
+		}
+		assertMatchingPaused(t, env.api.updates[0])
+		assertNoTagOrQueue(t, env.api.calls)
+		assertSwitch(t, env.path, true)
+
+		env.api.updateErr = nil
+		env.api.resetCalls()
+		if err = env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+		assertMatchingPaused(t, env.api.updates[0])
+		assertSwitch(t, env.path, true)
+	})
+
+	t.Run("off", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		env.api.jobs = []printago.PrintJob{
+			holdJob("parked", 2*time.Hour),
+			pinnedHoldJob("pinned", time.Hour, "p-old"),
+		}
+		env.api.groups = oneGroup("pinned", []string{"pinned", "parked"}, "p1", true, "")
+		env.api.updateErr = errors.New("restore")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.updateErr) {
+			t.Fatalf("Poll() error = %v, want the restore error", err)
+		}
+		if len(env.api.updates) != 1 {
+			t.Fatalf("settings patches = %#v, want one restore", env.api.updates)
+		}
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+		assertSwitch(t, env.path, false)
+		if snap := env.sched.Snapshot(); snap == nil || snap.Enabled {
+			t.Fatalf("Snapshot() = %+v, want the saved off switch", snap)
+		}
+
+		env.api.resetCalls()
+		err = env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.updateErr) {
+			t.Fatalf("retry Poll() error = %v, want the restore retried", err)
+		}
+		if len(env.api.updates) != 1 {
+			t.Fatalf("settings patches = %d, want the restore retried", len(env.api.updates))
+		}
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertSwitch(t, env.path, false)
+
+		env.api.updateErr = nil
+		env.api.jobs = []printago.PrintJob{holdJob("again", time.Hour)}
+		env.api.groups = oneGroup("again", []string{"again"}, "p1", true, "")
+		env.api.resetCalls()
+		if err = env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		assertCallOrder(t, env.api.calls, "patch-settings", "set-user-tags")
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertSwitch(t, env.path, false)
+	})
+}
+
+func assertUserTagIDs(t *testing.T, got []userTagCall, want [][]string) {
+	t.Helper()
+	gotIDs := make([][]string, len(got))
+	for i, call := range got {
+		gotIDs[i] = call.ids
+	}
+	if len(got) != len(want) {
+		t.Fatalf("user tag ids = %#v, want %#v", gotIDs, want)
+	}
+	for i := range want {
+		if !slices.Equal(got[i].ids, want[i]) {
+			t.Fatalf("user tag ids = %#v, want %#v", gotIDs, want)
+		}
+	}
+}
+
+func jobTag(t *testing.T, api *enableAPI, id string) map[string]string {
+	t.Helper()
+	for _, job := range api.jobs {
+		if job.ID == id {
+			return job.RequiredPrinterTags
+		}
+	}
+	t.Fatalf("job %s not found", id)
+	return nil
+}
+
+func snapErr(snap *smartqueue.Plan) string {
+	if snap == nil {
+		return ""
+	}
+	return snap.Err
 }
