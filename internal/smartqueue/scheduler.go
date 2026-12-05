@@ -25,7 +25,7 @@ type Config struct {
 // callTimeout is the deadline for one settings, tag, or queue-run call.
 const callTimeout = 10 * time.Second
 
-// errPassEnded stops a pass after a newer switch was saved during a Printago call.
+// errPassEnded stops a pass after a newer switch or a newer plan save.
 var errPassEnded = errors.New("smart queue pass ended")
 
 // Scheduler turns smart queue on and publishes the plan cache.
@@ -42,8 +42,14 @@ type Scheduler struct {
 	assignmentSig   string
 	dispatchSig     string
 	pendingPlan     *Plan
-	passGen         uint64
-	kick            chan struct{}
+	// passGen changes when the saved switch changes.
+	// workGen changes when a half-life or prioritize save supersedes the in-flight tag pass.
+	passGen   uint64
+	workGen   uint64
+	passBusy  bool
+	passWork  uint64
+	passReady chan struct{}
+	kick      chan struct{}
 }
 
 // errMatchingTruncated is returned when a group-matching request that names
@@ -58,6 +64,7 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 		cfg:             cfg,
 		settingsPending: true,
 		kick:            make(chan struct{}, 1),
+		passReady:       make(chan struct{}),
 	}
 }
 
@@ -138,6 +145,7 @@ func (s *Scheduler) SetHalfLife(ctx context.Context, raw string) error {
 		s.mu.Unlock()
 		return err
 	}
+	s.workGen++
 	s.mu.Unlock()
 	return s.recompute(ctx)
 }
@@ -263,6 +271,7 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 		return err
 	}
 	enabled := state.Enabled
+	s.workGen++
 	s.mu.Unlock()
 
 	if !enabled {
@@ -290,9 +299,11 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 
 // recompute publishes a fresh plan from the saved state without waiting for the next poll.
 func (s *Scheduler) recompute(ctx context.Context) error {
-	s.mu.Lock()
-	gen := s.passGen
-	s.mu.Unlock()
+	gen, err := s.beginPass(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.endPass()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		return err
@@ -328,9 +339,11 @@ func (s *Scheduler) poll(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	gen := s.passGen
-	s.mu.Unlock()
+	gen, err := s.beginPass(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.endPass()
 
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
@@ -494,7 +507,7 @@ func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, job
 func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, assignSig, dispatchSig string, settingsErr error) error {
 	adds, removes, pins, skipped := TagDiff(false, plan, jobs)
 	s.mu.Lock()
-	if s.passGen != gen {
+	if !s.samePass(gen) {
 		s.mu.Unlock()
 		return errPassEnded
 	}
@@ -510,6 +523,9 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		if passStopped(ctx, err) {
 			return err
+		}
+		if s.ended(gen) || s.passStale() {
+			return errPassEnded
 		}
 		return s.failPublish(err)
 	}
@@ -532,11 +548,14 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 		if passStopped(ctx, err) {
 			return err
 		}
+		if s.ended(gen) || s.passStale() {
+			return errPassEnded
+		}
 		s.rememberPending(gen, plan, assignSig, dispatchSig)
 		return s.failPublish(err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
-		if s.ended(gen) {
+		if s.ended(gen) || s.passStale() {
 			return errPassEnded
 		}
 		if ctx.Err() != nil && len(skipped) == 0 {
@@ -550,7 +569,7 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 		return s.failPublish(skipped[0].Err)
 	}
 	s.mu.Lock()
-	if s.passGen != gen {
+	if !s.samePass(gen) {
 		s.mu.Unlock()
 		return errPassEnded
 	}
@@ -559,7 +578,7 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 	s.storeSigs(assignSig, dispatchSig)
 	s.mu.Unlock()
 	if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
-		if errors.Is(err, errPassEnded) || s.ended(gen) {
+		if errors.Is(err, errPassEnded) || s.ended(gen) || s.passStale() {
 			return errPassEnded
 		}
 		if ctx.Err() != nil {
@@ -570,7 +589,7 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 		s.cache.Publish(plan)
 		return err
 	}
-	if s.ended(gen) {
+	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
 	s.cache.Publish(plan)
@@ -594,6 +613,9 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 			if passStopped(ctx, err) {
 				return err
 			}
+			if s.ended(gen) || s.passStale() {
+				return errPassEnded
+			}
 			if state.Enabled {
 				s.rememberPending(gen, plan, assignSig, dispatchSig)
 			}
@@ -610,7 +632,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 		}
 		if state.Enabled && wrote {
 			if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
-				if passStopped(ctx, err) || s.ended(gen) {
+				if passStopped(ctx, err) || s.ended(gen) || s.passStale() {
 					return errPassEnded
 				}
 				return s.failPublish(err)
@@ -621,14 +643,14 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 		return s.retryDispatch(ctx, gen, groups, assignSig, dispatchSig)
 	}
 	s.mu.Lock()
-	if s.passGen == gen {
+	if s.samePass(gen) {
 		s.storeSigs(assignSig, dispatchSig)
 		if !state.Enabled {
 			s.dispatchPending = false
 		}
 	}
 	s.mu.Unlock()
-	if s.ended(gen) {
+	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
 	s.clearErr()
@@ -637,21 +659,24 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 
 func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []PlanGroup, assignSig, dispatchSig string) error {
 	s.mu.Lock()
-	if s.passGen == gen {
+	if s.samePass(gen) {
 		s.storeSigs(assignSig, dispatchSig)
 	}
 	s.mu.Unlock()
 	current := s.cache.Snapshot()
 	if current == nil || !assignedPrinterReady(*current, groups) {
 		s.mu.Lock()
-		if s.passGen == gen {
+		if s.samePass(gen) {
 			s.dispatchPending = false
 		}
 		s.mu.Unlock()
+		if s.passStale() {
+			return errPassEnded
+		}
 		s.clearErr()
 		return nil
 	}
-	if s.ended(gen) {
+	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
@@ -662,17 +687,23 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 	}
 	if err != nil {
 		s.mu.Lock()
-		if s.passGen == gen {
+		if s.samePass(gen) {
 			s.dispatchPending = true
 		}
 		s.mu.Unlock()
+		if s.passStale() {
+			return errPassEnded
+		}
 		return s.failPublish(err)
 	}
 	s.mu.Lock()
-	if s.passGen == gen {
+	if s.samePass(gen) {
 		s.dispatchPending = false
 	}
 	s.mu.Unlock()
+	if s.passStale() {
+		return errPassEnded
+	}
 	s.clearErr()
 	return nil
 }
@@ -680,13 +711,13 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, groups []PlanGroup) error {
 	if !assignedPrinterReady(plan, groups) {
 		s.mu.Lock()
-		if s.passGen == gen {
+		if s.samePass(gen) {
 			s.dispatchPending = false
 		}
 		s.mu.Unlock()
 		return nil
 	}
-	if s.ended(gen) {
+	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
@@ -697,7 +728,7 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.passGen != gen {
+	if s.passGen != gen || s.workGen != s.passWork {
 		if err != nil {
 			return err
 		}
@@ -766,7 +797,7 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 	}
 	if !state.HasMergingSnapshot {
 		s.mu.Lock()
-		if s.passGen == gen {
+		if s.samePass(gen) {
 			s.settingsPending = false
 		}
 		s.mu.Unlock()
@@ -849,7 +880,7 @@ func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes 
 func (s *Scheduler) rememberPending(gen uint64, plan Plan, assignSig, dispatchSig string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.passGen != gen {
+	if !s.samePass(gen) {
 		return
 	}
 	s.applyPending = true
@@ -869,7 +900,7 @@ func (s *Scheduler) stopped(ctx context.Context, gen uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.ended(gen) {
+	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
 	return nil
@@ -879,6 +910,55 @@ func (s *Scheduler) ended(gen uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.passGen != gen
+}
+
+// samePass reports whether this tag pass still owns its switch generation and plan save.
+// The caller holds s.mu.
+func (s *Scheduler) samePass(gen uint64) bool {
+	return s.passGen == gen && s.workGen == s.passWork
+}
+
+// passStale reports that a half-life or prioritize save bumped the plan generation
+// of the tag pass that is in progress.
+func (s *Scheduler) passStale() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.passBusy && s.workGen != s.passWork
+}
+
+// beginPass waits until no tag pass is in progress, then owns the next one.
+// It does not hold s.mu while waiting. A canceled ctx returns ctx.Err().
+func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
+	s.mu.Lock()
+	for {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return 0, err
+		}
+		if !s.passBusy {
+			s.passBusy = true
+			s.passWork = s.workGen
+			gen := s.passGen
+			s.mu.Unlock()
+			return gen, nil
+		}
+		ready := s.passReady
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-ready:
+			s.mu.Lock()
+		}
+	}
+}
+
+func (s *Scheduler) endPass() {
+	s.mu.Lock()
+	s.passBusy = false
+	close(s.passReady)
+	s.passReady = make(chan struct{})
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) failOrEnded(ctx context.Context, err error) error {
@@ -924,7 +1004,7 @@ func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.passGen != gen {
+	if !s.samePass(gen) {
 		return state, errPassEnded
 	}
 	current, err := LoadState(s.cfg.StateFile)
@@ -967,6 +1047,9 @@ func notLoaded(err error) bool {
 }
 
 func (s *Scheduler) failPublish(err error) error {
+	if s.passStale() {
+		return err
+	}
 	current := s.cache.Snapshot()
 	if current == nil {
 		s.cache.Publish(Plan{Enabled: false, Err: err.Error()})
@@ -978,6 +1061,9 @@ func (s *Scheduler) failPublish(err error) error {
 }
 
 func (s *Scheduler) clearErr() {
+	if s.passStale() {
+		return
+	}
 	current := s.cache.Snapshot()
 	if current == nil || current.Err == "" {
 		return
@@ -1091,6 +1177,9 @@ func derefString(value *string) string {
 // A missing file has no saved switch, so it stays unpublished until a later publish.
 func (s *Scheduler) publishLoaded(state State) {
 	if _, err := os.Stat(s.cfg.StateFile); err != nil {
+		return
+	}
+	if s.passStale() {
 		return
 	}
 	s.publishSwitch(state.Enabled)

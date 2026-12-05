@@ -3370,6 +3370,178 @@ func TestReconcileSwitchDuringTagEndsPass(t *testing.T) {
 	}
 }
 
+func TestPollYieldsTagPassToLaterSave(t *testing.T) {
+	t.Run("prioritize", func(t *testing.T) {
+		env, release, pollDone := startPollBlockedInTag(t)
+		defer release()
+		done := make(chan error, 1)
+		go func() {
+			done <- env.sched.Prioritize(context.Background(), "young")
+		}()
+		waitForState(t, env.path, func(state smartqueue.State) bool {
+			return slices.Contains(state.PrioritizedJobIDs, "young")
+		})
+		assertTagPassStillBlocked(t, env, done)
+		release()
+
+		if err := waitCall(t, pollDone, "Poll"); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitCall(t, done, "Prioritize"); err != nil {
+			t.Fatal(err)
+		}
+		snap := env.sched.Snapshot()
+		assertEnabled(t, snap)
+		assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
+		if env.api.runCalls != 1 {
+			t.Fatalf("RunQueue calls = %d, want 1 from the later pass", env.api.runCalls)
+		}
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "young" || env.api.tagPatches[0].tags["printer.id"] != "p1" {
+			t.Fatalf("patches = %#v, want only the later pass to pin young", env.api.tagPatches)
+		}
+		if len(env.api.userTags) != 2 || !slices.Equal(env.api.userTags[1].ids, []string{"old"}) {
+			t.Fatalf("user tags = %+v, want the in-flight hold on young and the later hold on old", env.api.userTags)
+		}
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            true,
+			HasMergingSnapshot: true,
+			PrioritizedJobIDs:  []string{"young"},
+		})
+	})
+
+	t.Run("half-life", func(t *testing.T) {
+		env, release, pollDone := startPollBlockedInTag(t)
+		defer release()
+		done := make(chan error, 1)
+		go func() {
+			done <- env.sched.SetHalfLife(context.Background(), "2h")
+		}()
+		waitForState(t, env.path, func(state smartqueue.State) bool {
+			return state.HalfLife == "2h"
+		})
+		assertTagPassStillBlocked(t, env, done)
+		release()
+
+		if err := waitCall(t, pollDone, "Poll"); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitCall(t, done, "SetHalfLife"); err != nil {
+			t.Fatal(err)
+		}
+		snap := env.sched.Snapshot()
+		assertEnabled(t, snap)
+		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
+		if env.api.runCalls != 1 {
+			t.Fatalf("RunQueue calls = %d, want 1 from the later pass", env.api.runCalls)
+		}
+		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "old" {
+			t.Fatalf("patches = %#v, want only the later pass to pin old", env.api.tagPatches)
+		}
+		state, err := smartqueue.LoadState(env.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.HalfLife != "2h" || !state.Enabled || !state.HasMergingSnapshot || len(state.PrioritizedJobIDs) != 0 {
+			t.Fatalf("state = %+v, want enabled, half-life 2h, and no prioritize mark", state)
+		}
+	})
+}
+
+func TestPrioritizeCanceledWhileTagPassBlockedReturnsContext(t *testing.T) {
+	env, release, pollDone := startPollBlockedInTag(t)
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- env.sched.Prioritize(ctx, "young")
+	}()
+	waitForState(t, env.path, func(state smartqueue.State) bool {
+		return slices.Contains(state.PrioritizedJobIDs, "young")
+	})
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Prioritize() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prioritize did not return after cancel")
+	}
+	release()
+	if err := waitCall(t, pollDone, "Poll"); err != nil {
+		t.Fatal(err)
+	}
+	env.api.mu.Lock()
+	defer env.api.mu.Unlock()
+	if env.api.runCalls != 0 || len(env.api.tagPatches) != 0 {
+		t.Fatalf("calls = %v, patches %#v, want the canceled pass to leave the blocked poll unpublished", env.api.calls, env.api.tagPatches)
+	}
+}
+
+func startPollBlockedInTag(t *testing.T) (*enableEnv, func(), <-chan error) {
+	t.Helper()
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	entered := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var gate sync.Mutex
+	first := true
+	env.api.duringTag = func() {
+		gate.Lock()
+		block := first
+		first = false
+		gate.Unlock()
+		if block {
+			close(entered)
+			<-releaseCh
+		}
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- env.sched.Poll(context.Background())
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("Poll did not enter a tag write")
+	}
+	return env, release, pollDone
+}
+
+func assertTagPassStillBlocked(t *testing.T, env *enableEnv, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("later pass returned while Poll was blocked in a tag write: %v", err)
+	default:
+	}
+	env.api.mu.Lock()
+	defer env.api.mu.Unlock()
+	if env.api.runCalls != 0 || len(env.api.tagPatches) != 0 {
+		t.Fatalf("calls = %v, patches %#v, want no further tag write or queue run while the tag write is blocked", env.api.calls, env.api.tagPatches)
+	}
+}
+
+func waitForState(t *testing.T, path string, ready func(smartqueue.State) bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		state, err := smartqueue.LoadState(path)
+		if err == nil && ready(state) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("state did not become ready")
+}
+
 func TestReconcileCallUsesCallerDeadline(t *testing.T) {
 	env := newEnableEnv(t)
 	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
