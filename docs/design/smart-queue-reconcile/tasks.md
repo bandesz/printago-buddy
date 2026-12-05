@@ -77,10 +77,10 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 
 ## Batch 4: Queue page
 **Scope:** Confirm text and the POST success rule. Excludes: new routes.
-**Status:** in progress
+**Status:** done
 
 ### Task 4.1: Toggle copy and early success
-**Status:** in progress
+**Status:** done — `bf0777a`
 - Files: Modify `internal/web/templates/queue.html`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 3
