@@ -1207,6 +1207,129 @@ func TestEnableStaleSettingsReadKeepsNewerOff(t *testing.T) {
 	}
 }
 
+func TestSettingsTurnCancelReturnsContextError(t *testing.T) {
+	t.Run("update", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            true,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		release, entered := blockFirstSettingsCall(env.api)
+		var releaseOnce sync.Once
+		finish := func() { releaseOnce.Do(func() { close(release) }) }
+		defer finish()
+
+		pollDone := make(chan error, 1)
+		go func() {
+			pollDone <- env.sched.Poll(context.Background())
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pause settings call did not start")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		disableDone := make(chan error, 1)
+		go func() {
+			disableDone <- env.sched.Disable(ctx)
+		}()
+		waitForSettingsTurn(t, "Disable")
+		if state, err := smartqueue.LoadState(env.path); err != nil || state.Enabled {
+			t.Fatalf("state = %+v, %v, want the off switch saved before the settings turn", state, err)
+		}
+
+		cancel()
+		select {
+		case err := <-disableDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Disable() error = %v, want context canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Disable did not return ctx.Err() while the settings call was in flight")
+		}
+		select {
+		case err := <-pollDone:
+			t.Fatalf("Poll returned %v before the in-flight settings call was released", err)
+		default:
+		}
+
+		finish()
+		if err := waitCall(t, pollDone, "Poll"); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		env.api.duringSettings = nil
+		env.api.resetCalls()
+		if err := env.sched.Poll(context.Background()); err != nil {
+			t.Fatalf("follow-up Poll() error = %v", err)
+		}
+		assertMatchingRestored(t, lastFinishedSettings(t, env.api), true)
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: false,
+			AutomaticMerging:   true,
+		})
+	})
+
+	t.Run("read", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		release, entered := blockFirstSettingsCall(env.api)
+		var releaseOnce sync.Once
+		finish := func() { releaseOnce.Do(func() { close(release) }) }
+		defer finish()
+
+		pollDone := make(chan error, 1)
+		go func() {
+			pollDone <- env.sched.Poll(context.Background())
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("restore settings call did not start")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		enableDone := make(chan error, 1)
+		go func() {
+			enableDone <- env.sched.Enable(ctx)
+		}()
+		waitForSettingsTurn(t, "Enable")
+
+		cancel()
+		select {
+		case err := <-enableDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Enable() error = %v, want context canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Enable did not return ctx.Err() while the settings call was in flight")
+		}
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+
+		finish()
+		if err := waitCall(t, pollDone, "Poll"); err != nil {
+			t.Fatalf("Poll() error = %v", err)
+		}
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: false,
+			AutomaticMerging:   true,
+		})
+	})
+}
+
 func blockFirstSettingsCall(api *enableAPI) (chan struct{}, <-chan struct{}) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
@@ -1244,18 +1367,24 @@ func waitForOverlappingSettingsRead(t *testing.T, getEntered <-chan struct{}) bo
 }
 
 func enableWaitingForSettingsLock() bool {
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, ".(*Scheduler).Enable(") {
-			continue
+	return switchWaitingForSettings("Enable")
+}
+
+func waitForSettingsTurn(t *testing.T, name string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if switchWaitingForSettings(name) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("%s did not wait for the in-flight settings call", name)
 		}
-		if strings.Contains(stack, "updateSettings") || strings.Contains(stack, "GetStoreSettings") {
-			continue
-		}
-		return true
 	}
-	return false
 }
 
 func waitCall(t *testing.T, done <-chan error, name string) error {
@@ -1313,16 +1442,19 @@ func switchWaitingForSettings(name string) bool {
 	n := runtime.Stack(buf, true)
 	needle := ".(*Scheduler)." + name + "("
 	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-		if !strings.Contains(stack, "[sync.Mutex.Lock]") || !strings.Contains(stack, needle) {
+		if !strings.Contains(stack, needle) {
 			continue
 		}
-		if strings.Contains(stack, "UpdateStoreSettings") {
+		if strings.Contains(stack, "UpdateStoreSettings") || strings.Contains(stack, "GetStoreSettings") {
 			continue
 		}
-		if strings.Contains(stack, "updateSettings") {
+		if !strings.Contains(stack, "[sync.Mutex.Lock]") && !strings.Contains(stack, "[select]") {
+			continue
+		}
+		if strings.Contains(stack, "updateSettings") || strings.Contains(stack, "beginSettings") {
 			return true
 		}
-		if name == "Enable" && !strings.Contains(stack, "GetStoreSettings") {
+		if name == "Enable" {
 			return true
 		}
 	}
@@ -2617,7 +2749,9 @@ func TestPollNamedTruncationKeepsPublishedPlan(t *testing.T) {
 		if snap.Err != err.Error() || len(snap.Rows) != 0 {
 			t.Fatalf("Snapshot() = %+v, want enabled with the truncation error and no rows", snap)
 		}
-		assertNoPrintagoWrites(t, env.api)
+		assertSettingsBeforeTags(t, env.api.calls)
+		assertMatchingPaused(t, env.api.updates[0])
+		assertNoTagOrQueue(t, env.api.calls)
 	})
 }
 
@@ -3309,6 +3443,119 @@ func TestReconcileOnPauseFailureSkipsTags(t *testing.T) {
 	}
 	assertNoTagOrQueue(t, env.api.calls)
 	assertState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true})
+}
+
+func TestStartupGroupMatchingFailureAttemptsSettingsBeforeTags(t *testing.T) {
+	jobs := func() []printago.PrintJob {
+		return []printago.PrintJob{
+			taggedJob("pinned", map[string]string{"filament.type": "PLA", "printer.id": "p-old", "user.tags": "&=buddy-hold"}),
+			taggedJob("parked", map[string]string{"filament.type": "PLA", "user.tags": "&=buddy-hold"}),
+		}
+	}
+
+	t.Run("on", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            true,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		env.api.jobs = jobs()
+		env.api.groupErr = errors.New("matching")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.groupErr) {
+			t.Fatalf("Poll() error = %v, want %v", err, env.api.groupErr)
+		}
+		assertSettingsBeforeTags(t, env.api.calls)
+		if !slices.Contains(env.api.calls, "group-matching") {
+			t.Fatalf("calls = %v, want group matching to fail after the settings call is attempted", env.api.calls)
+		}
+		assertMatchingPaused(t, env.api.updates[0])
+		assertNoTagOrQueue(t, env.api.calls)
+		assertSwitch(t, env.path, true)
+		if snap := env.sched.Snapshot(); snap == nil || !snap.Enabled {
+			t.Fatalf("Snapshot() = %+v, want the saved on switch", snap)
+		}
+	})
+
+	t.Run("off", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		env.api.jobs = jobs()
+		env.api.groupErr = errors.New("matching")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.groupErr) {
+			t.Fatalf("Poll() error = %v, want %v", err, env.api.groupErr)
+		}
+		assertSettingsBeforeTags(t, env.api.calls)
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"parked"}, remove: []string{"buddy-hold"}})
+		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
+			"pinned": {"filament.type": "PLA"},
+		})
+		assertSwitch(t, env.path, false)
+		if snap := env.sched.Snapshot(); snap == nil || snap.Enabled || snap.Err != err.Error() {
+			t.Fatalf("Snapshot() = %+v, want off with the matching error", snap)
+		}
+	})
+
+	t.Run("off restore fails", func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+		env.api.jobs = jobs()
+		env.api.groupErr = errors.New("matching")
+		env.api.updateErr = errors.New("restore")
+
+		err := env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.groupErr) {
+			t.Fatalf("Poll() error = %v, want the matching error after the restore attempt", err)
+		}
+		assertSettingsBeforeTags(t, env.api.calls)
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertUserTags(t, env.api.userTags, userTagCall{ids: []string{"parked"}, remove: []string{"buddy-hold"}})
+		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
+			"pinned": {"filament.type": "PLA"},
+		})
+		assertState(t, env.path, smartqueue.State{
+			Enabled:            false,
+			HasMergingSnapshot: true,
+			AutomaticMerging:   true,
+		})
+
+		env.api.resetCalls()
+		err = env.sched.Poll(context.Background())
+		if !errors.Is(err, env.api.groupErr) {
+			t.Fatalf("retry Poll() error = %v, want the matching error", err)
+		}
+		if len(env.api.updates) != 1 {
+			t.Fatalf("settings patches = %d, want the restore retried", len(env.api.updates))
+		}
+		assertMatchingRestored(t, env.api.updates[0], true)
+		assertSwitch(t, env.path, false)
+	})
+}
+
+func assertSettingsBeforeTags(t *testing.T, calls []string) {
+	t.Helper()
+	settings := slices.Index(calls, "patch-settings")
+	if settings < 0 {
+		t.Fatalf("calls = %v, want a settings call before tag writes", calls)
+	}
+	for _, call := range []string{"set-user-tags", "update-tags"} {
+		if index := slices.Index(calls, call); index >= 0 && index < settings {
+			t.Fatalf("calls = %v, want settings before %s", calls, call)
+		}
+	}
 }
 
 func TestReconcileOffClearsWhenMatchingFails(t *testing.T) {

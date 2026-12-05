@@ -31,6 +31,7 @@ All requests are authenticated with `Authorization: ApiKey <key>` and scoped to 
 | `PATCH` | `/v1/print-jobs/cancel` | `queue.manage` | `CancelPrintJob` |
 | `PATCH` | `/v1/print-jobs/move-to-queue-front` | `queue.override` | `PrioritizePrintJob` |
 | `PATCH` | `/v1/print-jobs/{id}` | `job.edit.all` | `UpdatePrintJobTags` |
+| `PATCH` | `/v1/print-jobs/tags` | `job.edit.all` | `SetPrintJobUserTags` |
 | `GET` | `/v1/settings/store` | `settings.view` | `GetStoreSettings` |
 | `PATCH` | `/v1/settings/store` | `settings.edit` | `UpdateStoreSettings` |
 
@@ -83,8 +84,8 @@ The process exits immediately on startup if either required variable is missing.
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`. `Enable` and `Disable` save the desired switch and update matching settings before returning; tag writes run on the following pass
 - `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
-  - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)
-  - `store.go` — `printago.Store` is the reader for printers, slots, materials, variants, part assignments, and print jobs. Entity MQTT messages update that store. A failed refresh keeps the last copy. Write and action methods (`UpdatePrinterTags`, `PrioritizePrintJob`, `UpdatePrintJobTags`, `GetStoreSettings`, `UpdateStoreSettings`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`) are forwarded to the REST client. `CancelPrintJob` calls the REST client and drops that job from the store when the call succeeds
+  - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `SetPrintJobUserTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)
+  - `store.go` — `printago.Store` is the reader for printers, slots, materials, variants, part assignments, and print jobs. Entity MQTT messages update that store. A failed refresh keeps the last copy. Write and action methods (`UpdatePrinterTags`, `PrioritizePrintJob`, `UpdatePrintJobTags`, `SetPrintJobUserTags`, `GetStoreSettings`, `UpdateStoreSettings`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`) are forwarded to the REST client. `CancelPrintJob` calls the REST client and drops that job from the store when the call succeeds
 - `internal/jobs/` — cron job implementations
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI

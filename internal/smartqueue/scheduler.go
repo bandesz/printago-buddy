@@ -43,7 +43,8 @@ type Scheduler struct {
 	cfg             Config
 	cache           PlanCache
 	mu              sync.Mutex
-	settingsMu      sync.Mutex
+	settingsBusy    bool
+	settingsReady   chan struct{}
 	settingsPending bool
 	applyPending    bool
 	dispatchPending bool
@@ -77,6 +78,7 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 		settingsPending: true,
 		kick:            make(chan struct{}, 1),
 		passReady:       make(chan struct{}),
+		settingsReady:   make(chan struct{}),
 	}
 }
 
@@ -181,7 +183,9 @@ func (s *Scheduler) halfLife(state State) time.Duration {
 // pauses Printago matching and automatic plate merging, and returns.
 // Job tags are reconciled by the following pass.
 func (s *Scheduler) Enable(ctx context.Context) error {
-	s.settingsMu.Lock()
+	if err := s.beginSettings(ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	gen := s.passGen
 	s.mu.Unlock()
@@ -189,20 +193,20 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	settings, err := s.client.GetStoreSettings(readCtx)
 	cancel()
 	if err != nil {
-		s.settingsMu.Unlock()
+		s.endSettings()
 		return err
 	}
 	s.mu.Lock()
 	if s.passGen != gen {
 		s.settingsPending = true
 		s.mu.Unlock()
-		s.settingsMu.Unlock()
+		s.endSettings()
 		return nil
 	}
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		s.mu.Unlock()
-		s.settingsMu.Unlock()
+		s.endSettings()
 		return err
 	}
 	state.Enabled = true
@@ -212,7 +216,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	state.HasMergingSnapshot = true
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
 		s.mu.Unlock()
-		s.settingsMu.Unlock()
+		s.endSettings()
 		return err
 	}
 	s.settingsPending = true
@@ -221,7 +225,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	s.publishEnabled()
 	s.signal()
 	s.mu.Unlock()
-	s.settingsMu.Unlock()
+	s.endSettings()
 
 	if err = s.pauseMatching(ctx, gen); err != nil {
 		return err
@@ -336,13 +340,15 @@ func (s *Scheduler) recompute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return ignoreEnded(s.route(ctx, gen, state, jobs, printers, slots, groups))
+	return ignoreEnded(s.route(ctx, gen, state, jobs, printers, slots, groups, settingsResult{}))
 }
 
 // Poll reads the pending queue and publishes the assignment plan.
-// While the switch is on, tag writes wait for a successful pause, and the new
-// plan is published only after those tags match. While the switch is off, the
-// plan is published before clears, and clears still run when group matching fails.
+// It attempts the settings call for the saved switch before it handles a
+// group-matching failure. While the switch is on, tag writes wait for a
+// successful pause, and the new plan is published only after those tags match.
+// While the switch is off, the plan is published before clears, and clears still
+// run when restoring matching failed or group matching failed.
 func (s *Scheduler) Poll(ctx context.Context) error {
 	return ignoreEnded(s.poll(ctx))
 }
@@ -399,11 +405,19 @@ func (s *Scheduler) poll(ctx context.Context) error {
 	if err != nil {
 		return s.failOrEnded(ctx, err)
 	}
+	settingsErr, resumed, err := s.applySettings(ctx, gen, state)
+	if err != nil {
+		return err
+	}
 	groups, err := s.loadGroups(ctx, jobs)
 	if err != nil {
 		return s.groupsFailed(ctx, gen, state, jobs, err)
 	}
-	return s.route(ctx, gen, state, jobs, printers, slots, groups)
+	return s.route(ctx, gen, state, jobs, printers, slots, groups, settingsResult{
+		err:     settingsErr,
+		resumed: resumed,
+		ready:   true,
+	})
 }
 
 func (s *Scheduler) readFailed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, cause error, drop bool) error {
@@ -452,12 +466,25 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 	return published
 }
 
-func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup) error {
-	settingsErr, resumed, err := s.applySettings(ctx, gen, state)
-	if err != nil {
-		return err
+// settingsResult is one pass's settings call. A zero value means route still
+// has to make that call. ready means the caller already did.
+type settingsResult struct {
+	err     error
+	resumed bool
+	ready   bool
+}
+
+func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prepared settingsResult) error {
+	settingsErr := prepared.err
+	resumed := prepared.resumed
+	if !prepared.ready {
+		var err error
+		settingsErr, resumed, err = s.applySettings(ctx, gen, state)
+		if err != nil {
+			return err
+		}
 	}
-	if err = s.stopped(ctx, gen); err != nil {
+	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
 	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state))
@@ -794,8 +821,10 @@ func (s *Scheduler) restoreMatching(ctx context.Context, gen uint64, merging boo
 }
 
 func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update printago.StoreSettingsUpdate) error {
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
+	if err := s.beginSettings(ctx); err != nil {
+		return err
+	}
+	defer s.endSettings()
 	if s.ended(gen) {
 		return nil
 	}
@@ -1087,6 +1116,39 @@ func (s *Scheduler) passStale() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.passBusy && s.workGen != s.passWork
+}
+
+// beginSettings waits until no settings call is in progress, then owns the next one.
+// It does not hold s.mu while waiting. A canceled ctx returns ctx.Err().
+func (s *Scheduler) beginSettings(ctx context.Context) error {
+	s.mu.Lock()
+	for {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if !s.settingsBusy {
+			s.settingsBusy = true
+			s.mu.Unlock()
+			return nil
+		}
+		ready := s.settingsReady
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+			s.mu.Lock()
+		}
+	}
+}
+
+func (s *Scheduler) endSettings() {
+	s.mu.Lock()
+	s.settingsBusy = false
+	close(s.settingsReady)
+	s.settingsReady = make(chan struct{})
+	s.mu.Unlock()
 }
 
 // beginPass waits until no tag pass is in progress, then owns the next one.
