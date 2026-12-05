@@ -47,7 +47,7 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 **Status:** in progress
 
 ### Task 3.1: Desired switch and reconcile
-**Status:** in progress
+**Status:** done — `d77f43a` (+ review fixes: `5d67bb9`, `d4ed61a`, `617ff5b`, `5f9b4e6`)
 - Files: Modify `internal/smartqueue/scheduler.go`, `internal/smartqueue/scheduler_test.go`, `AGENTS.md`
 - TDD: yes
 - UI flow: N/A
@@ -62,7 +62,7 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
 - Out of scope: 429, 409, 400, and unparseable-tag handling (Task 3.2). Confirm text (Task 4.1)
 
 ### Task 3.2: Tag-write failures
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/smartqueue/scheduler.go`, `internal/smartqueue/scheduler_test.go`
 - TDD: yes
 - UI flow: Flow 2 error paths, Flow 3 pause-retry, Flow 4 restart
