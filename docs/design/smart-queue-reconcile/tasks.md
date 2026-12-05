@@ -91,3 +91,6 @@ Domain skills: none. UI tests are `httptest` plus the existing queue-page WebSoc
   - `POST /smart-queue` with `enabled=off` returns `303` to `/queue` when the state file saves and the settings call succeeds, including when a job still has `buddy-hold`. Inline `X-Buddy-Inline: 1` returns `204` and the socket shows `Smart queue: Off`
   - `enabled=maybe` returns `303` to `/queue?error=invalid%20smart%20queue%20value` and does not write the state file. A settings failure after the file is saved returns `Smart queue update failed: ` plus the cause and the button shows the new choice
 - Out of scope: Tag batch selection, backoff
+
+## Implementation review fixes
+- cycle 1 — `7d5d429` — settings turn waits without a mutex across Printago; settings run before a group-matching failure
