@@ -150,15 +150,23 @@ type PlanCache struct {
 // Publish stores a deep copy of the plan, then calls the listener with a separate clone.
 // The listener runs after the cache mutex is released. A nil listener is not called.
 func (c *PlanCache) Publish(plan Plan) {
+	if listener, notify := c.store(plan); listener != nil {
+		listener(notify)
+	}
+}
+
+// store saves plan and returns the listener to call after the caller releases its own locks.
+// A nil listener means there is nothing to call.
+func (c *PlanCache) store(plan Plan) (func(*Plan), *Plan) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	copied := clonePlan(plan)
 	c.plan = &copied
-	listener := c.listener
-	notify := clonePlan(copied)
-	c.mu.Unlock()
-	if listener != nil {
-		listener(&notify)
+	if c.listener == nil {
+		return nil, nil
 	}
+	notify := clonePlan(copied)
+	return c.listener, &notify
 }
 
 // SetListener installs the function Publish calls after it stores a plan.

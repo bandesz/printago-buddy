@@ -365,7 +365,7 @@ func (s *Scheduler) poll(ctx context.Context) error {
 
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
-		return s.failPublish(err)
+		return s.failPublish(gen, err)
 	}
 	if err = s.stopped(ctx, gen); err != nil {
 		return err
@@ -403,7 +403,7 @@ func (s *Scheduler) poll(ctx context.Context) error {
 	s.publishLoaded(state)
 	state, err = s.dropStalePriorities(gen, state, jobs)
 	if err != nil {
-		return s.failOrEnded(ctx, err)
+		return s.failOrEnded(ctx, gen, err)
 	}
 	settingsErr, resumed, err := s.applySettings(ctx, gen, state)
 	if err != nil {
@@ -427,10 +427,10 @@ func (s *Scheduler) readFailed(ctx context.Context, gen uint64, state State, job
 	s.publishLoaded(state)
 	if drop {
 		if _, dropErr := s.dropStalePriorities(gen, state, jobs); dropErr != nil {
-			return s.failOrEnded(ctx, dropErr)
+			return s.failOrEnded(ctx, gen, dropErr)
 		}
 	}
-	return s.failPublish(cause)
+	return s.failPublish(gen, cause)
 }
 
 func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, cause error) error {
@@ -440,7 +440,7 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	published := s.failPublish(cause)
+	published := s.failPublish(gen, cause)
 	if state.Enabled {
 		return published
 	}
@@ -455,13 +455,13 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 		if s.ended(gen) || s.passStale() {
 			return errPassEnded
 		}
-		return s.failPublish(err)
+		return s.failPublish(gen, err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
 	if len(skipped) > 0 {
-		return s.failPublish(skippedTagErr(skipped))
+		return s.failPublish(gen, skippedTagErr(skipped))
 	}
 	return published
 }
@@ -514,7 +514,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 			return routeErr
 		}
 		if settingsErr != nil {
-			return s.failPublish(settingsErr)
+			return s.failPublish(gen, settingsErr)
 		}
 		return nil
 	}
@@ -563,15 +563,18 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	s.pendingPlan = nil
 	s.dispatchPending = false
 	s.storeSigs(assignSig, dispatchSig)
-	s.mu.Unlock()
 	if settingsErr != nil {
 		plan.Err = settingsErr.Error()
-	} else if s.tagWritesHeld() {
+	} else if !s.tagHold.IsZero() && s.now().Before(s.tagHold) {
 		if current := s.cache.Snapshot(); current != nil {
 			plan.Err = current.Err
 		}
 	}
-	s.cache.Publish(plan)
+	listener, notify := s.cache.store(plan)
+	s.mu.Unlock()
+	if listener != nil {
+		listener(notify)
+	}
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		if errors.Is(err, errTagBackoff) {
 			return nil
@@ -582,18 +585,18 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 		if s.ended(gen) || s.passStale() {
 			return errPassEnded
 		}
-		return s.failPublish(err)
+		return s.failPublish(gen, err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
 	if len(skipped) > 0 {
-		return s.failPublish(skippedTagErr(skipped))
+		return s.failPublish(gen, skippedTagErr(skipped))
 	}
 	if settingsErr != nil {
 		return settingsErr
 	}
-	s.clearErr()
+	s.clearErr(gen)
 	return nil
 }
 
@@ -610,21 +613,23 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 			return errPassEnded
 		}
 		s.rememberPending(gen, plan, assignSig, dispatchSig)
-		return s.failPublish(err)
+		return s.failPublish(gen, err)
 	}
 	if err := s.stopped(ctx, gen); err != nil {
 		if s.ended(gen) || s.passStale() {
 			return errPassEnded
 		}
 		if ctx.Err() != nil && len(skipped) == 0 {
-			s.cache.Publish(plan)
+			if !s.publishIfCurrent(gen, plan) {
+				return errPassEnded
+			}
 			return ctx.Err()
 		}
 		return err
 	}
 	if len(skipped) > 0 {
 		s.rememberPending(gen, plan, assignSig, dispatchSig)
-		return s.failPublish(skippedTagErr(skipped))
+		return s.failPublish(gen, skippedTagErr(skipped))
 	}
 	s.mu.Lock()
 	if !s.samePass(gen) {
@@ -640,17 +645,20 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 			return errPassEnded
 		}
 		if ctx.Err() != nil {
-			s.cache.Publish(plan)
+			if !s.publishIfCurrent(gen, plan) {
+				return errPassEnded
+			}
 			return ctx.Err()
 		}
 		plan.Err = err.Error()
-		s.cache.Publish(plan)
+		if !s.publishIfCurrent(gen, plan) {
+			return errPassEnded
+		}
 		return err
 	}
-	if s.ended(gen) || s.passStale() {
+	if !s.publishIfCurrent(gen, plan) {
 		return errPassEnded
 	}
-	s.cache.Publish(plan)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -680,7 +688,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 			if state.Enabled {
 				s.rememberPending(gen, plan, assignSig, dispatchSig)
 			}
-			return s.failPublish(err)
+			return s.failPublish(gen, err)
 		}
 		if err := s.stopped(ctx, gen); err != nil {
 			return err
@@ -689,14 +697,14 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 			if state.Enabled {
 				s.rememberPending(gen, plan, assignSig, dispatchSig)
 			}
-			return s.failPublish(skippedTagErr(skipped))
+			return s.failPublish(gen, skippedTagErr(skipped))
 		}
 		if state.Enabled && wrote {
 			if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
 				if passStopped(ctx, err) || s.ended(gen) || s.passStale() {
 					return errPassEnded
 				}
-				return s.failPublish(err)
+				return s.failPublish(gen, err)
 			}
 		}
 	}
@@ -714,7 +722,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
-	s.clearErr()
+	s.clearErr(gen)
 	return nil
 }
 
@@ -734,7 +742,7 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 		if s.passStale() {
 			return errPassEnded
 		}
-		s.clearErr()
+		s.clearErr(gen)
 		return nil
 	}
 	if s.ended(gen) || s.passStale() {
@@ -755,7 +763,7 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 		if s.passStale() {
 			return errPassEnded
 		}
-		return s.failPublish(err)
+		return s.failPublish(gen, err)
 	}
 	s.mu.Lock()
 	if s.samePass(gen) {
@@ -765,7 +773,7 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 	if s.passStale() {
 		return errPassEnded
 	}
-	s.clearErr()
+	s.clearErr(gen)
 	return nil
 }
 
@@ -848,7 +856,7 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 			if stop := s.stopped(ctx, gen); stop != nil {
 				return nil, false, stop
 			}
-			return nil, false, s.failPublish(err)
+			return nil, false, s.failPublish(gen, err)
 		}
 		if err := s.finishSettings(gen, true); err != nil {
 			return nil, false, err
@@ -888,8 +896,8 @@ func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
 		s.settingsPending = true
 		return nil
 	}
-	s.settingsPending = false
 	if enabled {
+		s.settingsPending = false
 		return nil
 	}
 	state, err := LoadState(s.cfg.StateFile)
@@ -897,10 +905,15 @@ func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
 		return err
 	}
 	if state.Enabled {
+		s.settingsPending = false
 		return nil
 	}
 	state.HasMergingSnapshot = false
-	return SaveState(s.cfg.StateFile, state)
+	if err = SaveState(s.cfg.StateFile, state); err != nil {
+		return err
+	}
+	s.settingsPending = false
+	return nil
 }
 
 type tagOutcome struct {
@@ -1186,14 +1199,14 @@ func (s *Scheduler) endPass() {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) failOrEnded(ctx context.Context, err error) error {
+func (s *Scheduler) failOrEnded(ctx context.Context, gen uint64, err error) error {
 	if errors.Is(err, errPassEnded) {
 		return err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return s.failPublish(err)
+	return s.failPublish(gen, err)
 }
 
 func passStopped(ctx context.Context, err error) bool {
@@ -1271,30 +1284,59 @@ func notLoaded(err error) bool {
 		errors.Is(err, printago.ErrMaterialVariantsNotLoaded)
 }
 
-func (s *Scheduler) failPublish(err error) error {
-	if s.passStale() {
+// publishIfCurrent stores plan when this pass still owns its switch and plan generation.
+// The store shares s.mu with Enable and Disable, which publish the newer switch while holding it.
+// The listener runs after that mutex is released.
+func (s *Scheduler) publishIfCurrent(gen uint64, plan Plan) bool {
+	s.mu.Lock()
+	if !s.samePass(gen) {
+		s.mu.Unlock()
+		return false
+	}
+	listener, notify := s.cache.store(plan)
+	s.mu.Unlock()
+	if listener != nil {
+		listener(notify)
+	}
+	return true
+}
+
+func (s *Scheduler) failPublish(gen uint64, err error) error {
+	s.mu.Lock()
+	if !s.samePass(gen) {
+		s.mu.Unlock()
 		return err
 	}
-	current := s.cache.Snapshot()
-	if current == nil {
-		s.cache.Publish(Plan{Enabled: false, Err: err.Error()})
-		return err
+	plan := Plan{Enabled: false, Err: err.Error()}
+	if current := s.cache.Snapshot(); current != nil {
+		plan = *current
+		plan.Err = err.Error()
 	}
-	current.Err = err.Error()
-	s.cache.Publish(*current)
+	listener, notify := s.cache.store(plan)
+	s.mu.Unlock()
+	if listener != nil {
+		listener(notify)
+	}
 	return err
 }
 
-func (s *Scheduler) clearErr() {
-	if s.passStale() {
+func (s *Scheduler) clearErr(gen uint64) {
+	s.mu.Lock()
+	if !s.samePass(gen) {
+		s.mu.Unlock()
 		return
 	}
 	current := s.cache.Snapshot()
 	if current == nil || current.Err == "" {
+		s.mu.Unlock()
 		return
 	}
 	current.Err = ""
-	s.cache.Publish(*current)
+	listener, notify := s.cache.store(*current)
+	s.mu.Unlock()
+	if listener != nil {
+		listener(notify)
+	}
 }
 
 func (s *Scheduler) storeSigs(assignment, dispatch string) {

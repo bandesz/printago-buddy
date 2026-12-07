@@ -129,3 +129,89 @@ func (c *passClient) RunQueue(context.Context) error {
 	c.runCalls++
 	return nil
 }
+
+func TestPublishIfCurrentKeepsNewerSwitch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "smart-queue.json")
+	if err := SaveState(path, State{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	gen, err := sched.beginPass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sched.endPass()
+
+	sched.mu.Lock()
+	sched.passGen++
+	sched.publishSwitch(false)
+	sched.mu.Unlock()
+
+	published := sched.publishIfCurrent(gen, Plan{
+		Enabled: true,
+		Rows:    map[string]Row{"job": {Status: StatusAssigned, PrinterID: "p1"}},
+	})
+	if published {
+		t.Fatal("publishIfCurrent published a plan after a newer switch")
+	}
+	snap := sched.Snapshot()
+	if snap == nil || snap.Enabled {
+		t.Fatalf("Snapshot() = %+v, want the newer off switch", snap)
+	}
+	if _, ok := snap.Rows["job"]; ok {
+		t.Fatalf("rows = %#v, want the stale plan left unpublished", snap.Rows)
+	}
+}
+
+func TestPublishIfCurrentListenerReleasesSchedulerLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "smart-queue.json")
+	if err := SaveState(path, State{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	gen, err := sched.beginPass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sched.endPass()
+
+	locked := make(chan struct{})
+	sched.SetPlanListener(func(*Plan) {
+		sched.mu.Lock()
+		sched.passWork = sched.workGen
+		sched.mu.Unlock()
+		close(locked)
+	})
+	if !sched.publishIfCurrent(gen, Plan{Enabled: true}) {
+		t.Fatal("publishIfCurrent skipped the current pass")
+	}
+	select {
+	case <-locked:
+	case <-time.After(time.Second):
+		t.Fatal("listener did not return; it ran while the scheduler mutex was held")
+	}
+}
+
+func TestPublishIfCurrentStoresTheCurrentPlan(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "smart-queue.json")
+	if err := SaveState(path, State{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	gen, err := sched.beginPass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sched.endPass()
+
+	if !sched.publishIfCurrent(gen, Plan{
+		Enabled: true,
+		Rows:    map[string]Row{"job": {Status: StatusWaiting}},
+	}) {
+		t.Fatal("publishIfCurrent skipped the current pass")
+	}
+	snap := sched.Snapshot()
+	if snap == nil || !snap.Enabled || snap.Rows["job"].Status != StatusWaiting {
+		t.Fatalf("Snapshot() = %+v, want the current on plan", snap)
+	}
+}

@@ -4739,6 +4739,51 @@ func assertUserTagIDs(t *testing.T, got []userTagCall, want [][]string) {
 	}
 }
 
+func TestDisableRetriesSnapshotClearWhenSaveFails(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+	dir := filepath.Dir(env.path)
+	env.api.duringSettings = func() {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Errorf("Chmod() error = %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o755)
+	})
+
+	err := env.sched.Disable(context.Background())
+	if err == nil {
+		t.Fatal("Disable() error = nil, want the snapshot clear to fail")
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   true,
+	})
+
+	if err = os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.api.duringSettings = nil
+	env.api.resetCalls()
+	if err = env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v, want the snapshot clear retried", err)
+	}
+	if len(env.api.updates) != 1 {
+		t.Fatalf("settings patches = %d, want the restore retried", len(env.api.updates))
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+	})
+}
+
 func jobTag(t *testing.T, api *enableAPI, id string) map[string]string {
 	t.Helper()
 	for _, job := range api.jobs {
