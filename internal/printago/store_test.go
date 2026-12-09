@@ -2146,6 +2146,520 @@ func TestStoreGetActivePrintJobs(t *testing.T) {
 	assertNotLoaded(t, err, "active print jobs not loaded")
 }
 
+// A store that has never received an active job, and has never been filled by
+// an active REST refresh, still returns "active print jobs not loaded".
+// GetActivePrintJobs does not call the inner client. Once MQTT upserts an
+// active status, those rows are visible without that refresh.
+func TestStoreActivePrintJobsFromMQTT(t *testing.T) {
+	client := &snapshotClient{}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+
+	_, err := store.GetActivePrintJobs(ctx)
+	assertNotLoaded(t, err, "active print jobs not loaded")
+	if sawCall(client, "GetActivePrintJobs") {
+		t.Fatal("GetActivePrintJobs called the inner client")
+	}
+
+	insertPrintJob(t, store, "b", jobObject("b", "beta", "printing", 2))
+	insertPrintJob(t, store, "a", jobObject("a", "alpha", "printing", 2))
+	insertPrintJob(t, store, "c", jobObject("c", "gamma", "paused", 1))
+
+	got, err := store.GetActivePrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	if ids := printJobIDs(got); !reflect.DeepEqual(ids, []string{"c", "a", "b"}) {
+		t.Fatalf("ids = %v, want c, a, b by queueOrder then id", ids)
+	}
+	pending := storedPrintJob(t, store, "b")
+	if pending.PartName != "beta" || pending.Status != "printing" {
+		t.Fatalf("pending job = partName %q status %q, want beta and printing", pending.PartName, pending.Status)
+	}
+	if sawCall(client, "GetActivePrintJobs") {
+		t.Fatal("GetActivePrintJobs called the inner client")
+	}
+
+	got[0].PartName = "mutated"
+	*got[0].AssignedPrinterID = "mutated"
+	got[0].PartBuild.ID = "mutated-build"
+	again, err := store.GetActivePrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	if again[0].PartName != "gamma" || again[0].AssignedPrinterID == nil || *again[0].AssignedPrinterID != "printer-1" {
+		t.Fatalf("stored active job = partName %q printer %v, want gamma and printer-1", again[0].PartName, again[0].AssignedPrinterID)
+	}
+	if again[0].PartBuild == nil || again[0].PartBuild.ID != "build-1" {
+		t.Fatalf("partBuild = %#v, want build-1", again[0].PartBuild)
+	}
+}
+
+func TestStoreActivePrintJobsStayOutOfPending(t *testing.T) {
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{
+			ID: "pending-1", PartName: "queue", Status: "pending", QueueOrder: 1,
+		}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+	store.Connected(ctx)
+
+	insertPrintJob(t, store, "active-1", jobObject("active-1", "plate", "printing", 5))
+
+	pending, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if ids := printJobIDs(pending); !reflect.DeepEqual(ids, []string{"pending-1", "active-1"}) {
+		t.Fatalf("ids before refresh = %v, want pending-1 and the MQTT job still in the pending map", ids)
+	}
+	if pending[0].PartName != "queue" {
+		t.Fatalf("pending-1 partName = %q, want queue", pending[0].PartName)
+	}
+
+	store.RefreshPrintJobs(ctx)
+	pending, err = store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if ids := printJobIDs(pending); !reflect.DeepEqual(ids, []string{"pending-1"}) {
+		t.Fatalf("ids = %v, want only pending-1", ids)
+	}
+	active := activeByID(t, store)
+	job, ok := active["active-1"]
+	if !ok || job.PartName != "plate" || job.Status != "printing" {
+		t.Fatalf("active jobs = %+v, want active-1 plate printing", active)
+	}
+
+	applyPrintJobs(t, store, `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {},
+		"changes": {"active-1": {"label": {"old": "seed", "new": "renamed"}}}
+	}`)
+	active = activeByID(t, store)
+	job = active["active-1"]
+	if job.Label != "renamed" || job.PartName != "plate" || job.Status != "printing" {
+		t.Fatalf("active-1 = label %q partName %q status %q, want renamed, plate, printing", job.Label, job.PartName, job.Status)
+	}
+	if _, ok := store.PrintJobs()["active-1"]; ok {
+		t.Fatal("active-1 returned to the pending map")
+	}
+}
+
+func TestStoreActivePrintJobsStatusMembership(t *testing.T) {
+	t.Run("active statuses upsert", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		for i, status := range []string{"printing", "paused", "sending-to-printer", "failed"} {
+			id := fmt.Sprintf("job-%d", i)
+			insertPrintJob(t, store, id, jobObject(id, status, status, i))
+		}
+		active := activeByID(t, store)
+		if len(active) != 4 {
+			t.Fatalf("active jobs = %d, want 4", len(active))
+		}
+		for i, status := range []string{"printing", "paused", "sending-to-printer", "failed"} {
+			id := fmt.Sprintf("job-%d", i)
+			job, ok := active[id]
+			if !ok || job.Status != status {
+				t.Fatalf("active %s = %+v, want status %s", id, job, status)
+			}
+			if got := storedPrintJob(t, store, id); got.Status != status {
+				t.Fatalf("pending %s status = %q, want %s", id, got.Status, status)
+			}
+		}
+	})
+
+	t.Run("other status removes", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		insertPrintJob(t, store, "job1", jobObject("job1", "clip", "printing", 1))
+		insertPrintJob(t, store, "keep", jobObject("keep", "other", "paused", 2))
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job1": {"id": "job1", "partName": "clip", "status": "completed", "queueOrder": 1}}
+		}`)
+		active := activeByID(t, store)
+		if _, ok := active["job1"]; ok {
+			t.Fatal("completed job stayed active")
+		}
+		if _, ok := active["keep"]; !ok {
+			t.Fatal("paused job was removed")
+		}
+		if got := storedPrintJob(t, store, "job1"); got.Status != "completed" {
+			t.Fatalf("pending status = %q, want completed", got.Status)
+		}
+	})
+
+	t.Run("pending changes remove", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		insertPrintJob(t, store, "job1", jobObject("job1", "clip", "printing", 1))
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {"job1": {"status": {"old": "printing", "new": "pending"}}}
+		}`)
+		active, err := store.GetActivePrintJobs(context.Background())
+		if err != nil {
+			t.Fatalf("GetActivePrintJobs: %v, want an empty map after the status left the active set", err)
+		}
+		if len(active) != 0 {
+			t.Fatalf("active jobs = %+v, want none", active)
+		}
+		if got := storedPrintJob(t, store, "job1"); got.Status != "pending" {
+			t.Fatalf("pending status = %q, want pending", got.Status)
+		}
+	})
+
+	t.Run("printing changes upsert", func(t *testing.T) {
+		store := seededStore(t)
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {"job1": {"status": {"old": "pending", "new": "printing"}}}
+		}`)
+		active := activeByID(t, store)
+		job, ok := active["job1"]
+		if !ok || job.Status != "printing" || job.PartName != "clip" {
+			t.Fatalf("active job = %+v, want job1 clip printing", job)
+		}
+		assertKeptPartBuild(t, job)
+		assertKeptThumbnails(t, job)
+		pending := storedPrintJob(t, store, "job1")
+		if pending.Status != "printing" {
+			t.Fatalf("pending status = %q, want printing", pending.Status)
+		}
+		assertKeptPartBuild(t, pending)
+	})
+
+	t.Run("entity omits status", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		insertPrintJob(t, store, "job1", jobObject("job1", "clip", "printing", 1))
+		insertPrintJob(t, store, "pending-only", jobObject("pending-only", "queue", "pending", 2))
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job1": {"id": "job1", "partName": "hook"}}
+		}`)
+		active := activeByID(t, store)
+		job, ok := active["job1"]
+		if !ok || job.PartName != "hook" || job.Status != "printing" {
+			t.Fatalf("active job = %+v, want hook and printing", job)
+		}
+		if _, ok := active["pending-only"]; ok {
+			t.Fatal("pending-only became active")
+		}
+		pending := storedPrintJob(t, store, "job1")
+		if pending.PartName != "hook" || pending.Status != "" {
+			t.Fatalf("pending job = partName %q status %q, want hook and an omitted status", pending.PartName, pending.Status)
+		}
+	})
+
+	t.Run("changes omit status", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		insertPrintJob(t, store, "job-active", jobObject("job-active", "active-name", "printing", 1))
+		insertPrintJob(t, store, "job-pending", jobObject("job-pending", "pending-name", "pending", 2))
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {
+				"job-active": {"label": {"old": "seed", "new": "renamed"}},
+				"job-pending": {"label": {"old": "seed", "new": "renamed"}},
+				"job-missing": {"label": {"old": "", "new": "x"}}
+			}
+		}`)
+		active := activeByID(t, store)
+		job, ok := active["job-active"]
+		if !ok || job.Label != "renamed" || job.PartName != "active-name" || job.Status != "printing" {
+			t.Fatalf("active job = %+v, want renamed active-name printing", job)
+		}
+		assertKeptPartBuild(t, job)
+		if _, ok := active["job-pending"]; ok {
+			t.Fatal("pending-only job became active")
+		}
+		if _, ok := active["job-missing"]; ok || storedHas(store, "job-missing") {
+			t.Fatal("job-missing was stored")
+		}
+		if got := storedPrintJob(t, store, "job-pending"); got.Label != "renamed" || got.PartName != "pending-name" {
+			t.Fatalf("pending job = label %q partName %q, want renamed and pending-name", got.Label, got.PartName)
+		}
+	})
+
+	t.Run("absent preview keys keep active values", func(t *testing.T) {
+		client := &snapshotClient{
+			jobs: []printago.PrintJob{{
+				ID: "job1", PartName: "rest-name", Label: "rest-label", Status: "pending", QueueOrder: 3,
+			}},
+		}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job1", jobObject("job1", "mqtt-name", "printing", 8))
+		store.Connected(context.Background())
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job1": {"id": "job1", "status": "printing", "partName": "hook"}}
+		}`)
+		active := activeByID(t, store)
+		job := active["job1"]
+		if job.PartName != "hook" || job.Status != "printing" {
+			t.Fatalf("active job = partName %q status %q, want hook and printing", job.PartName, job.Status)
+		}
+		assertKeptPartBuild(t, job)
+		assertKeptThumbnails(t, job)
+
+		pending := storedPrintJob(t, store, "job1")
+		if pending.PartName != "hook" || pending.Status != "printing" {
+			t.Fatalf("pending job = partName %q status %q, want hook and printing", pending.PartName, pending.Status)
+		}
+		if pending.PartBuild != nil || pending.BuildThumbnailURI != nil || pending.ThumbnailURI != nil {
+			t.Fatalf("pending preview fields = partBuild %#v build %v thumb %v, want nil from the pending row", pending.PartBuild, pending.BuildThumbnailURI, pending.ThumbnailURI)
+		}
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {"job1": {"label": {"old": "seed", "new": "renamed"}}}
+		}`)
+		active = activeByID(t, store)
+		job = active["job1"]
+		if job.PartName != "hook" || job.Label != "renamed" || job.Status != "printing" {
+			t.Fatalf("active job = partName %q label %q status %q, want hook, renamed, printing", job.PartName, job.Label, job.Status)
+		}
+		assertKeptPartBuild(t, job)
+		pending = storedPrintJob(t, store, "job1")
+		if pending.PartName != "hook" || pending.Label != "renamed" {
+			t.Fatalf("pending job = partName %q label %q, want hook and renamed", pending.PartName, pending.Label)
+		}
+	})
+}
+
+func TestStoreActivePrintJobsDelete(t *testing.T) {
+	store := printago.NewStore(&snapshotClient{})
+	insertPrintJob(t, store, "active-1", jobObject("active-1", "one", "printing", 1))
+	insertPrintJob(t, store, "active-2", jobObject("active-2", "two", "failed", 2))
+	insertPrintJob(t, store, "pending-1", jobObject("pending-1", "queue", "pending", 3))
+
+	applyPrintJobs(t, store, `{
+		"action": "DELETE",
+		"entityType": "print_jobs",
+		"entities": {"active-1": {}},
+		"changes": {}
+	}`)
+	active := activeByID(t, store)
+	if _, ok := active["active-1"]; ok {
+		t.Fatal("active-1 stayed in the active map")
+	}
+	if _, ok := active["active-2"]; !ok {
+		t.Fatal("active-2 was removed")
+	}
+	if storedHas(store, "active-1") {
+		t.Fatal("active-1 stayed in the pending map")
+	}
+	if !storedHas(store, "pending-1") {
+		t.Fatal("pending-1 was removed")
+	}
+
+	applyPrintJobs(t, store, `{
+		"action": "DELETE",
+		"entityType": "print_jobs",
+		"entities": {},
+		"changes": {"active-2": {}}
+	}`)
+	left, err := store.GetActivePrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("active jobs = %+v, want none", left)
+	}
+	if storedHas(store, "active-2") {
+		t.Fatal("active-2 stayed in the pending map")
+	}
+	if !storedHas(store, "pending-1") {
+		t.Fatal("pending-1 was removed")
+	}
+}
+
+func TestStoreActivePrintJobsCancel(t *testing.T) {
+	t.Run("removes both maps", func(t *testing.T) {
+		client := &snapshotClient{
+			cancelSet: true,
+			jobs: []printago.PrintJob{
+				{ID: "job-a", PartName: "ay", QueueOrder: 1, Status: "pending"},
+				{ID: "job-b", PartName: "bee", QueueOrder: 2, Status: "pending"},
+			},
+		}
+		store := printago.NewStore(client)
+		ctx := context.Background()
+		store.Connected(ctx)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "ay", "printing", 1))
+		insertPrintJob(t, store, "job-c", jobObject("job-c", "cee", "paused", 4))
+
+		if err := store.CancelPrintJob(ctx, "job-a"); err != nil {
+			t.Fatalf("CancelPrintJob: %v", err)
+		}
+		if storedHas(store, "job-a") {
+			t.Fatal("job-a stayed in the pending map")
+		}
+		if got := storedPrintJob(t, store, "job-b"); got.PartName != "bee" {
+			t.Fatalf("job-b = %+v, want it kept", got)
+		}
+		active := activeByID(t, store)
+		if _, ok := active["job-a"]; ok {
+			t.Fatal("job-a stayed in the active map")
+		}
+		if job, ok := active["job-c"]; !ok || job.PartName != "cee" {
+			t.Fatalf("active jobs = %+v, want job-c", active)
+		}
+		if sawCall(client, "GetActivePrintJobs") || sawCall(client, "GetPrintJob") {
+			t.Fatal("cancel read jobs from the inner client")
+		}
+	})
+
+	t.Run("keeps both maps on error", func(t *testing.T) {
+		cancelErr := errors.New("rejected")
+		client := &snapshotClient{
+			cancelSet: true,
+			cancelErr: cancelErr,
+			jobs:      []printago.PrintJob{{ID: "job-a", PartName: "ay", QueueOrder: 1, Status: "pending"}},
+		}
+		store := printago.NewStore(client)
+		ctx := context.Background()
+		store.Connected(ctx)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "ay", "printing", 1))
+
+		err := store.CancelPrintJob(ctx, "job-a")
+		if err != cancelErr {
+			t.Fatalf("CancelPrintJob error = %v, want %v", err, cancelErr)
+		}
+		if got := storedPrintJob(t, store, "job-a"); got.Status != "printing" {
+			t.Fatalf("pending job = %+v, want it kept", got)
+		}
+		active := activeByID(t, store)
+		if job, ok := active["job-a"]; !ok || job.Status != "printing" {
+			t.Fatalf("active jobs = %+v, want job-a kept", active)
+		}
+	})
+}
+
+func TestStoreActivePrintJobsGetPrintJob(t *testing.T) {
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{{
+			ID: "job1", PartName: "rest-name", Status: "pending", QueueOrder: 3,
+		}},
+	}
+	store := printago.NewStore(client)
+	ctx := context.Background()
+
+	_, err := store.GetPrintJob(ctx, "missing")
+	if err == nil || err.Error() != "print job not found" {
+		t.Fatalf("error = %v, want print job not found", err)
+	}
+
+	insertPrintJob(t, store, "pending-only", jobObject("pending-only", "queue-name", "pending", 1))
+	pendingOnly, err := store.GetPrintJob(ctx, "pending-only")
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	if pendingOnly.PartName != "queue-name" || pendingOnly.Status != "pending" {
+		t.Fatalf("job = partName %q status %q, want queue-name and pending", pendingOnly.PartName, pendingOnly.Status)
+	}
+
+	insertPrintJob(t, store, "job1", jobObject("job1", "mqtt-name", "printing", 8))
+	insertPrintJob(t, store, "only-active", jobObject("only-active", "plate", "failed", 9))
+	store.Connected(ctx)
+	store.RefreshPrintJobs(ctx)
+
+	got, err := store.GetPrintJob(ctx, "job1")
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	if got.PartName != "mqtt-name" || got.Status != "printing" {
+		t.Fatalf("job = partName %q status %q, want the active row mqtt-name printing", got.PartName, got.Status)
+	}
+	only, err := store.GetPrintJob(ctx, "only-active")
+	if err != nil {
+		t.Fatalf("GetPrintJob only-active: %v", err)
+	}
+	if only.PartName != "plate" || only.Status != "failed" {
+		t.Fatalf("only-active = partName %q status %q, want plate and failed", only.PartName, only.Status)
+	}
+	pending, err := store.GetPrintJobs(ctx)
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if ids := printJobIDs(pending); !reflect.DeepEqual(ids, []string{"job1"}) {
+		t.Fatalf("pending ids = %v, want job1", ids)
+	}
+	if pending[0].PartName != "rest-name" {
+		t.Fatalf("pending partName = %q, want rest-name", pending[0].PartName)
+	}
+	rest, err := store.GetPrintJob(ctx, "job1")
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	rest.PartName = "mutated"
+	if rest.AssignedPrinterID != nil {
+		*rest.AssignedPrinterID = "mutated"
+	}
+	again, err := store.GetPrintJob(ctx, "job1")
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	if again.PartName != "mqtt-name" || again.AssignedPrinterID == nil || *again.AssignedPrinterID != "printer-1" {
+		t.Fatalf("stored job = partName %q printer %v, want mqtt-name and printer-1", again.PartName, again.AssignedPrinterID)
+	}
+	if sawCall(client, "GetPrintJob") || sawCall(client, "GetActivePrintJobs") {
+		t.Fatal("GetPrintJob called the inner client")
+	}
+}
+
+func jobObject(id, partName, status string, order int) string {
+	return fmt.Sprintf(`{
+		"id": %q,
+		"partName": %q,
+		"label": "seed",
+		"status": %q,
+		"queueOrder": %d,
+		"assignedPrinterId": "printer-1",
+		"thumbnailUri": %q,
+		"buildThumbnailUri": %q,
+		"partBuild": {"id": "build-1", "materialAssignments": {"0": [{"variantId": "sku-red"}]}}
+	}`, id, partName, status, order, partThumb, buildThumb)
+}
+
+func printJobIDs(jobs []printago.PrintJob) []string {
+	ids := make([]string, len(jobs))
+	for i, job := range jobs {
+		ids[i] = job.ID
+	}
+	return ids
+}
+
+func activeByID(t *testing.T, store *printago.Store) map[string]printago.PrintJob {
+	t.Helper()
+	jobs, err := store.GetActivePrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	out := make(map[string]printago.PrintJob, len(jobs))
+	for _, job := range jobs {
+		out[job.ID] = job
+	}
+	return out
+}
+
+func storedHas(store *printago.Store, id string) bool {
+	_, ok := store.PrintJobs()[id]
+	return ok
+}
+
 func TestStoreGetPrintJob(t *testing.T) {
 	store := printago.NewStore(failIfCalled{})
 	job, err := store.GetPrintJob(context.Background(), "job123")
