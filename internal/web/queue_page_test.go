@@ -1422,12 +1422,20 @@ func (c contextJobsClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJo
 	return c.recordingClient.GetPrintJobs(ctx)
 }
 
+// refreshRead is the context a refresh passed into GetPrintJobs, and that
+// context's error sampled before the read returns. Refresh cancels its
+// timeout when it returns, so the sample has to be taken inside the call.
+type refreshRead struct {
+	ctx context.Context
+	err error
+}
+
 // refreshDeadlineClient reports the context of the first GetPrintJobs after arm.
 type refreshDeadlineClient struct {
 	*recordingClient
 	mu    sync.Mutex
 	armed bool
-	got   chan context.Context
+	got   chan refreshRead
 }
 
 func (c *refreshDeadlineClient) arm() {
@@ -1444,7 +1452,7 @@ func (c *refreshDeadlineClient) GetPrintJobs(ctx context.Context) ([]printago.Pr
 	}
 	c.mu.Unlock()
 	if armed {
-		c.got <- ctx
+		c.got <- refreshRead{ctx: ctx, err: ctx.Err()}
 	}
 	return c.recordingClient.GetPrintJobs(ctx)
 }
@@ -1543,7 +1551,7 @@ func TestCancelRefreshIgnoresAbortedRequest(t *testing.T) {
 
 func TestCancelRefreshUsesDetachedDeadline(t *testing.T) {
 	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy(inlineOldID, time.Hour)}}
-	client := &refreshDeadlineClient{recordingClient: api, got: make(chan context.Context)}
+	client := &refreshDeadlineClient{recordingClient: api, got: make(chan refreshRead)}
 	srv, err := NewServer(client, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1566,13 +1574,13 @@ func TestCancelRefreshUsesDetachedDeadline(t *testing.T) {
 		t.Fatal("request context still live")
 	}
 
-	var refreshCtx context.Context
+	var read refreshRead
 	select {
-	case refreshCtx = <-client.got:
+	case read = <-client.got:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel refresh did not read")
 	}
-	deadline, ok := refreshCtx.Deadline()
+	deadline, ok := read.ctx.Deadline()
 	if !ok {
 		t.Fatal("refresh context has no deadline")
 	}
@@ -1580,8 +1588,8 @@ func TestCancelRefreshUsesDetachedDeadline(t *testing.T) {
 	if remaining < 9*time.Second || remaining > 10*time.Second {
 		t.Fatalf("refresh deadline remaining = %s, want 10s", remaining)
 	}
-	if err := refreshCtx.Err(); err != nil {
-		t.Fatalf("refresh context = %v, want a live context detached from the aborted request", err)
+	if read.err != nil {
+		t.Fatalf("refresh context = %v, want a live context detached from the aborted request", read.err)
 	}
 
 	got := awaitSettled(t, frames)
