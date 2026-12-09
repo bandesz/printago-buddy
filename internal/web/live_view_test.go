@@ -575,12 +575,16 @@ type viewClient struct {
 	materials       []printago.Material
 	variants        []printago.MaterialVariant
 	partAssignments []printago.PartMaterialAssignment
-	jobsErr         error
-	printersErr     error
-	slotsErr        error
-	materialsErr    error
-	variantsErr     error
-	partErr         error
+	activeJobs      []printago.PrintJob
+	telemetry       map[string]printago.PrintTelemetry
+	// telemetryREST counts an HTTP telemetry fetch. GetPrintJobTelemetry is the cache read and leaves this at 0.
+	telemetryREST int
+	jobsErr       error
+	printersErr   error
+	slotsErr      error
+	materialsErr  error
+	variantsErr   error
+	partErr       error
 }
 
 func (c *viewClient) callList() []string {
@@ -656,11 +660,17 @@ func (c *viewClient) GetPrintJobsByStatus(context.Context, string) ([]printago.P
 }
 
 func (c *viewClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
-	return nil, nil
+	return c.activeJobs, nil
 }
 
-func (c *viewClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
-	return printago.PrintTelemetry{}, nil
+// GetPrintJobTelemetry is the cache read. It returns the sample the test stored
+// and does not increment telemetryREST.
+func (c *viewClient) GetPrintJobTelemetry(_ context.Context, id string) (printago.PrintTelemetry, error) {
+	c.record("get-telemetry")
+	if c.telemetry == nil {
+		return printago.PrintTelemetry{}, nil
+	}
+	return c.telemetry[id], nil
 }
 
 func (c *viewClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {

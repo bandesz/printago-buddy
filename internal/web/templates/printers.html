@@ -1,3 +1,17 @@
+{{define "materials"}}
+<div class="material-list">
+    {{range .}}
+    <div class="material-line">
+        {{range $i, $color := .Colors}}
+        {{if $i}}<span class="material-or">or</span>{{end}}
+        <span class="filament-chip" style="background: {{$color.ColorCSS}};" data-tooltip="{{$color.Tooltip}}"></span>
+        <span class="material-name">{{$color.ColorName}}</span>
+        {{end}}
+    </div>
+    {{end}}
+</div>
+{{end}}
+
 {{define "content"}}
 <style>
     h1 { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
@@ -9,6 +23,51 @@
     #printers { display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px; }
     article.printer { width: 240px; height: 320px; position: relative; }
     .printer-name { color: #fff; }
+    .status-running { background: #2563eb; }
+    .status-running .printer-name { font-weight: 700; padding: 12px 36px 8px 12px; }
+    article.printer input[type="checkbox"] { position: absolute; top: 12px; right: 12px; }
+    article.printer input[type="checkbox"]:disabled { opacity: 0.45; }
+    .job-thumbnail, .job-thumbnail-placeholder {
+        display: block; width: 216px; height: 148px; margin: 0 12px;
+        background: #f8fafc; border-radius: 6px; object-fit: contain;
+    }
+    .material-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 0; }
+    .material-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+    .material-name { color: #f8fafc; }
+    .material-or { color: #bfdbfe; font-size: 12px; }
+    .filament-chip {
+        position: relative;
+        display: inline-block; width: 12px; height: 16px;
+        border-radius: 3px; border: 1px solid rgba(0,0,0,0.18);
+        flex-shrink: 0; cursor: default;
+    }
+    .filament-chip::after {
+        content: attr(data-tooltip);
+        position: absolute;
+        bottom: calc(100% + 5px);
+        left: 50%;
+        transform: translateX(-50%);
+        background: #1e293b;
+        color: #fff;
+        font-size: 11px;
+        font-weight: 500;
+        white-space: nowrap;
+        padding: 4px 8px;
+        border-radius: 4px;
+        pointer-events: none;
+        opacity: 0;
+        z-index: 100;
+    }
+    .filament-chip:hover::after { opacity: 1; }
+    .progress {
+        display: flex; align-items: center; gap: 8px;
+        margin: 8px 12px 0; color: #fff; font-size: 12px; font-weight: 700;
+    }
+    .progress::before {
+        content: ""; flex: 1; height: 8px;
+        background: rgba(255,255,255,0.9); border-radius: 999px;
+    }
+    .time-left { color: #fff; font-size: 12px; margin: 4px 12px 0; }
 </style>
 
 <h1>Printers</h1>
@@ -22,7 +81,19 @@
 {{if .Banner}}<div class="error">{{.Banner}}</div>{{end}}
 {{if .Printers}}
 <div id="printers">
-{{range .Printers}}<article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>
+{{range .Printers}}
+{{if eq .Status "running"}}
+<article class="printer status-running" id="printer-{{.ID}}" data-status="running">
+<div class="printer-name">{{.Name}}</div>
+<input id="ready-{{.ID}}" type="checkbox" disabled{{if .ReadyChecked}} checked{{end}}>
+{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{if .Materials}}{{template "materials" .Materials}}{{end}}
+{{if .Progress}}<div class="progress">{{.Progress}}</div>{{end}}
+{{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
+</article>
+{{else}}
+<article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>
+{{end}}
 {{end}}
 </div>
 {{else if not .Banner}}

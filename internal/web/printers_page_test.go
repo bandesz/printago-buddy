@@ -73,6 +73,120 @@ func TestPrintersPagePrinterLoadError(t *testing.T) {
 	}
 }
 
+func TestPrintersPageRunningJob(t *testing.T) {
+	const (
+		printerID = "p-run"
+		buildURI  = "https://cdn.example/build.png"
+		partURI   = "https://cdn.example/part.png"
+	)
+
+	t.Run("printing", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, partURI), &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
+			t.Fatalf("thumbnail src = %s, want %s", article, buildURI)
+		}
+		if strings.Contains(article, partURI) {
+			t.Fatalf("thumbnail used thumbnailUri while buildThumbnailUri is set:\n%s", article)
+		}
+		assertFilamentChip(t, article)
+		assertClassText(t, article, "progress", "43%")
+		assertClassText(t, article, "time-left", "1h 12m")
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("thumbnail uri", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", "", partURI), &printago.PrintTelemetry{
+			Percent: float64Ptr(1),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		if !strings.Contains(article, `<img class="job-thumbnail" src="`+partURI+`"`) {
+			t.Fatalf("thumbnail src = %s, want %s", article, partURI)
+		}
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("null time remaining", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), &printago.PrintTelemetry{
+			Percent: float64Ptr(10.2),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		assertClassText(t, article, "progress", "10%")
+		if strings.Contains(article, `class="time-left"`) {
+			t.Fatalf("null timeRemaining rendered .time-left:\n%s", article)
+		}
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("missing sample", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), nil)
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		assertNoProgress(t, article)
+		assertNoTelemetryBanner(t, page)
+		if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
+			t.Fatalf("missing sample dropped the thumbnail:\n%s", article)
+		}
+		assertFilamentChip(t, article)
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("null percent", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), &printago.PrintTelemetry{
+			TimeRemaining: float64Ptr(90),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		assertNoProgress(t, article)
+		assertNoTelemetryBanner(t, page)
+		if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
+			t.Fatalf("null percent dropped the thumbnail:\n%s", article)
+		}
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("empty preview", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", "", ""), &printago.PrintTelemetry{
+			Percent: float64Ptr(42.5),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		if !strings.Contains(article, `class="job-thumbnail-placeholder"`) {
+			t.Fatalf("empty preview missing placeholder:\n%s", article)
+		}
+		if strings.Contains(article, "<img") {
+			t.Fatalf("empty preview rendered img.job-thumbnail:\n%s", article)
+		}
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		api := newRunningClient(runningJob("paused", buildURI, ""), &printago.PrintTelemetry{
+			Percent: float64Ptr(42.5),
+			Event:   &printago.TelemetryEvent{Severity: "info", Message: "heating"},
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertRunningBlock(t, page, printerID)
+		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("sending-to-printer", func(t *testing.T) {
+		api := newRunningClient(runningJob("sending-to-printer", buildURI, ""), &printago.PrintTelemetry{
+			Percent: float64Ptr(0),
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		assertClassText(t, article, "progress", "0%")
+		assertCachedTelemetry(t, api)
+	})
+}
+
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {
 	srv := newViewServer(t, &viewClient{}, nil)
 	page := renderQueue(t, srv)
@@ -248,4 +362,185 @@ func articleByID(t *testing.T, pageHTML, id string) string {
 		t.Fatalf("%s article is not closed:\n%s", marker, pageHTML)
 	}
 	return pageHTML[start : i+endRel+len("</article>")]
+}
+
+func newPrintersServer(t *testing.T, api *viewClient) *Server {
+	t.Helper()
+	srv := newViewServer(t, api, nil)
+	srv.SetDataStatus(func() string { return "" })
+	return srv
+}
+
+func runningJob(status, buildURI, partURI string) printago.PrintJob {
+	partID := "part-run"
+	return printago.PrintJob{
+		ID:                "job-run",
+		Status:            status,
+		PartID:            &partID,
+		BuildThumbnailURI: uriPtr(buildURI),
+		ThumbnailURI:      uriPtr(partURI),
+	}
+}
+
+func uriPtr(uri string) *string {
+	if uri == "" {
+		return nil
+	}
+	return &uri
+}
+
+func newRunningClient(job printago.PrintJob, sample *printago.PrintTelemetry) *viewClient {
+	color := "#CC0000FF"
+	jobID := job.ID
+	api := &viewClient{
+		printers: []printago.Printer{{
+			ID:            "p-run",
+			Name:          "Runner",
+			IsOnline:      true,
+			PrintingJobID: &jobID,
+		}},
+		activeJobs: []printago.PrintJob{job},
+		materials: []printago.Material{{
+			ID: "mat-pla", Name: "PLA Basic", Brand: "Bambu", Type: "PLA",
+		}},
+		variants: []printago.MaterialVariant{{
+			ID: "var-crimson", MaterialID: "mat-pla", Name: "Crimson", Color: &color,
+		}},
+		partAssignments: []printago.PartMaterialAssignment{{
+			ID: "a1", PartID: "part-run", MaterialID: "mat-pla", VariantID: "var-crimson", Index: 0,
+		}},
+	}
+	if sample != nil {
+		api.telemetry = map[string]printago.PrintTelemetry{job.ID: *sample}
+	}
+	return api
+}
+
+func float64Ptr(v float64) *float64 { return &v }
+
+func assertRunningBlock(t *testing.T, pageHTML, id string) string {
+	t.Helper()
+	article := articleByID(t, pageHTML, "printer-"+id)
+	if !strings.Contains(article, `class="printer status-running"`) || !strings.Contains(article, `data-status="running"`) {
+		t.Fatalf("#printer-%s = %s, want data-status running and class status-running", id, article)
+	}
+	assertRunningBackground(t, pageHTML)
+	assertReadyDisabled(t, article, id)
+	return article
+}
+
+func assertRunningBackground(t *testing.T, pageHTML string) {
+	t.Helper()
+	i := strings.Index(pageHTML, "status-running")
+	if i < 0 {
+		t.Fatalf("status-running missing:\n%s", pageHTML)
+	}
+	styleStart := strings.LastIndex(pageHTML[:i], "<style>")
+	styleEnd := strings.Index(pageHTML[i:], "</style>")
+	if styleStart < 0 || styleEnd < 0 {
+		t.Fatalf("status-running is outside a stylesheet:\n%s", pageHTML)
+	}
+	block := pageHTML[styleStart : i+styleEnd]
+	if !strings.Contains(block, "#2563eb") || strings.Contains(block, "nav a.active") {
+		t.Fatalf("running stylesheet = %s, want background #2563eb", block)
+	}
+}
+
+func assertReadyDisabled(t *testing.T, article, id string) {
+	t.Helper()
+	marker := `id="ready-` + id + `"`
+	i := strings.Index(article, marker)
+	if i < 0 {
+		t.Fatalf("#ready-%s missing:\n%s", id, article)
+	}
+	start := strings.LastIndex(article[:i], "<input")
+	if start < 0 {
+		t.Fatalf("#ready-%s is not an input:\n%s", id, article)
+	}
+	end := strings.Index(article[start:], ">")
+	if end < 0 {
+		t.Fatalf("#ready-%s tag is not closed:\n%s", id, article)
+	}
+	tag := article[start : start+end+1]
+	if !strings.Contains(tag, `type="checkbox"`) || !strings.Contains(tag, "disabled") {
+		t.Fatalf("#ready-%s = %s, want a disabled checkbox", id, tag)
+	}
+}
+
+func assertFilamentChip(t *testing.T, article string) {
+	t.Helper()
+	if !strings.Contains(article, `class="material-list"`) || !strings.Contains(article, `class="filament-chip"`) || !strings.Contains(article, `class="material-name"`) {
+		t.Fatalf("filament chip missing:\n%s", article)
+	}
+	if !strings.Contains(article, `data-tooltip="Bambu PLA Basic — Crimson"`) || !strings.Contains(article, ">Crimson<") {
+		t.Fatalf("filament chip = %s, want Crimson from JobFilaments", article)
+	}
+}
+
+func assertClassText(t *testing.T, html, class, want string) {
+	t.Helper()
+	got, ok := classText(html, class)
+	if !ok || strings.TrimSpace(got) != want {
+		t.Fatalf(".%s = %q, want %q\n%s", class, got, want, html)
+	}
+}
+
+func assertNoProgress(t *testing.T, article string) {
+	t.Helper()
+	if strings.Contains(article, `class="progress"`) || strings.Contains(article, `class="time-left"`) {
+		t.Fatalf("progress rendered without a percent:\n%s", article)
+	}
+}
+
+func assertNoTelemetryBanner(t *testing.T, pageHTML string) {
+	t.Helper()
+	if strings.Contains(pageHTML, `class="error"`) {
+		t.Fatalf("telemetry miss rendered a banner:\n%s", pageHTML)
+	}
+}
+
+func assertCachedTelemetry(t *testing.T, api *viewClient) {
+	t.Helper()
+	if api.telemetryREST != 0 {
+		t.Fatalf("GetPrintJobTelemetry REST calls = %d, want 0", api.telemetryREST)
+	}
+	calls := api.callList()
+	cached := false
+	for _, call := range calls {
+		if call == "get-print-job-telemetry" {
+			t.Fatalf("calls = %v, want no GetPrintJobTelemetry REST call", calls)
+		}
+		if call == "get-telemetry" {
+			cached = true
+		}
+	}
+	if !cached {
+		t.Fatalf("calls = %v, want the cached get-telemetry read", calls)
+	}
+}
+
+func classText(html, class string) (string, bool) {
+	needle := `class="` + class + `"`
+	i := strings.Index(html, needle)
+	if i < 0 {
+		return "", false
+	}
+	openEnd := strings.Index(html[i:], ">")
+	if openEnd < 0 {
+		return "", false
+	}
+	contentStart := i + openEnd + 1
+	openStart := strings.LastIndex(html[:i], "<")
+	if openStart < 0 {
+		return "", false
+	}
+	tag := html[openStart+1:]
+	if sp := strings.IndexAny(tag, " \t\n>"); sp >= 0 {
+		tag = tag[:sp]
+	}
+	closeAt := strings.Index(html[contentStart:], "</"+tag+">")
+	if closeAt < 0 {
+		return "", false
+	}
+	return html[contentStart : contentStart+closeAt], true
 }
