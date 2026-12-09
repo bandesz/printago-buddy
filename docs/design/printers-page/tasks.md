@@ -7,9 +7,11 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as o
 Adding a `ClientInterface` method updates every implementation in that same task: `Store`, `*Client`, `snapshotClient` in `internal/printago/store_test.go`, `recordingClient` in `internal/web/queue_page_test.go`, `viewClient` in `internal/web/live_view_test.go`, `enableAPI` in `internal/smartqueue/scheduler_test.go`, `passClient` in `internal/smartqueue/scheduler_pass_test.go`, and `mockClient` in `internal/jobs/filament_tagger_test.go`.
 
 ## Batch 1: Store reads
+**Status:** in progress
 **Scope:** Fields and caches the page reads. Excludes: colour, next job, HTML.
 
 ### Task 1.1: Decode printer online, confirmed-ready, and current job id
+**Status:** in progress
 - Files: Modify `internal/printago/types.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -24,6 +26,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Confirm-ready write, print-job fields, HTML
 
 ### Task 1.2: Confirm printer ready and hold the value
+**Status:** pending
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: Flow 8 hold
@@ -39,6 +42,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The `/printers/ready` route
 
 ### Task 1.3: Decode assigned printer, error message, and printing start
+**Status:** pending
 - Files: Modify `internal/printago/types.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -51,6 +55,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The active-job map, telemetry
 
 ### Task 1.4: REST reads for one job and for active statuses
+**Status:** pending
 - Files: Modify `internal/printago/client.go`, `internal/printago/client_test.go`, `internal/printago/store.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -64,6 +69,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Filling the active map from refresh, telemetry
 
 ### Task 1.5: Keep active jobs out of the pending map
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -81,6 +87,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The refresh loop, `DataStatusText`, HTML
 
 ### Task 1.6: Refresh active jobs and count them toward stale
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 11
@@ -98,6 +105,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Telemetry, HTML
 
 ### Task 1.7: Cache the latest telemetry sample
+**Status:** pending
 - Files: Modify `internal/printago/types.go`, `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -117,9 +125,11 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Colour, overlay copy, the printers page
 
 ## Batch 2: Block decision
+**Status:** pending
 **Scope:** Pure functions. Excludes: HTTP routes and templates.
 
 ### Task 2.1: Classify a printer and format progress
+**Status:** pending
 - Files: Create `internal/web/printers_status.go`, `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -138,6 +148,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Selecting the next job, HTML
 
 ### Task 2.2: Preview edges ignore build-plate tags
+**Status:** pending
 - Files: Modify `internal/smartqueue/edges.go`, `internal/smartqueue/edges_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -154,6 +165,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Calling group matching, the printers page
 
 ### Task 2.3: Choose the current job and the next job
+**Status:** pending
 - Files: Create `internal/web/printers_next.go`, `internal/web/printers_next_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -175,9 +187,11 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: HTTP, group-matching retries
 
 ## Batch 3: Printers page
+**Status:** pending
 **Scope:** Nav, `/printers`, the ready post, the printers socket, and the HTML tests for every flow. Excludes: changing `Edges` or which jobs `GetPrintJobs` returns.
 
 ### Task 3.1: Nav, empty page, printer load failure, name order
+**Status:** pending
 - Files: Modify `internal/web/templates/base.html`, `internal/web/templates/queue.html`, `internal/web/server.go`, Create `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, Modify `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 9 steps 1 and 2
@@ -198,6 +212,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.2: Running block
+**Status:** pending
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 2, Flow 9 step 4
@@ -216,6 +231,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.3: Ready, unmatched, and offline blocks
+**Status:** pending
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 3, Flow 5, Flow 6
@@ -231,6 +247,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.4: Shared next job while smart queue is off
+**Status:** pending
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 4
@@ -248,6 +265,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.5: Error overlay
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 7
@@ -262,6 +280,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.6: Ready toggle
+**Status:** pending
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 8
@@ -282,6 +301,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.7: Job, catalog, and match failures
+**Status:** pending
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 9 steps 3 and 5, match row in `error-handling.md`
@@ -297,6 +317,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.8: Printers socket
+**Status:** pending
 - Files: Modify `internal/web/live_hub.go`, `internal/web/live_hub_test.go`, `internal/web/server.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1 step 5, Flow 10, Flow 12 step 2
@@ -316,6 +337,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.9: Script for the printers root
+**Status:** pending
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 8 steps 1 and 6, Flow 12
@@ -334,6 +356,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.10: Stale line on the printers page
+**Status:** pending
 - Files: Modify `internal/web/printers_page_test.go`, `internal/web/live_hub_test.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 11
