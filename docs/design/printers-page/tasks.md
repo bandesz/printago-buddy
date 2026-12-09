@@ -247,7 +247,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.4: Shared next job while smart queue is off
-**Status:** in progress
+**Status:** done — `db47660` (+ review fixes: `bfa18f5`)
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 4
@@ -265,7 +265,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.5: Error overlay
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 7
