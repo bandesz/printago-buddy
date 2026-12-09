@@ -314,6 +314,237 @@ func TestStoreApplyPrinterReadyFields(t *testing.T) {
 	}
 }
 
+func TestStoreConfirmPrinterReady(t *testing.T) {
+	t.Run("sets the stored bool", func(t *testing.T) {
+		api := &snapshotClient{}
+		store := printago.NewStore(api)
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": false}`, ""))
+
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", true); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+		if got := storedPrinter(t, store, "p1"); !got.ConfirmedReady || got.Name != "A1" {
+			t.Fatalf("printer = %+v, want confirmedReady true and name A1", got)
+		}
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", false); err != nil {
+			t.Fatalf("ConfirmPrinterReady false: %v", err)
+		}
+		if got := storedPrinter(t, store, "p1"); got.ConfirmedReady || got.Name != "A1" {
+			t.Fatalf("printer = %+v, want confirmedReady false and name A1", got)
+		}
+		wantPosts := []confirmPost{{id: "p1", ready: true}, {id: "p1", ready: false}}
+		if got := api.confirmPosts(); !reflect.DeepEqual(got, wantPosts) {
+			t.Fatalf("confirm posts = %+v, want %+v", got, wantPosts)
+		}
+	})
+
+	t.Run("error leaves the printer", func(t *testing.T) {
+		api := &snapshotClient{confirmReadyErr: errors.New("API error 500 for PATCH /v1/printers/confirm-ready: no")}
+		store := printago.NewStore(api)
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": true}`, ""))
+
+		err := store.ConfirmPrinterReady(context.Background(), "p1", false)
+		if err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("ConfirmPrinterReady err = %v, want an error that includes 500", err)
+		}
+		if got := storedPrinter(t, store, "p1"); !got.ConfirmedReady || got.Name != "A1" {
+			t.Fatalf("printer = %+v, want confirmedReady true and name A1", got)
+		}
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": false}`, ""))
+		if got := storedPrinter(t, store, "p1"); got.ConfirmedReady {
+			t.Fatalf("printer = %+v, want the failed post to leave no hold", got)
+		}
+	})
+
+	t.Run("mqtt replace", func(t *testing.T) {
+		api := &snapshotClient{}
+		store := printago.NewStore(api)
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": false}, "p2": {"id": "p2", "name": "B2", "confirmedReady": false}`, ""))
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", true); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Stale", "confirmedReady": false}, "p2": {"id": "p2", "name": "Other", "confirmedReady": false}`, ""))
+		p1 := storedPrinter(t, store, "p1")
+		if p1.Name != "Stale" || !p1.ConfirmedReady {
+			t.Fatalf("after a different replace p1 = %+v, want name Stale and confirmedReady true", p1)
+		}
+		p2 := storedPrinter(t, store, "p2")
+		if p2.Name != "Other" || p2.ConfirmedReady {
+			t.Fatalf("p2 = %+v, want name Other and confirmedReady false", p2)
+		}
+
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", "", `{
+			"p1": {"name": {"old": "Stale", "new": "Renamed"}}
+		}`))
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "AfterName", "confirmedReady": false}`, ""))
+		p1 = storedPrinter(t, store, "p1")
+		if p1.Name != "AfterName" || !p1.ConfirmedReady {
+			t.Fatalf("after a name change p1 = %+v, want the hold kept", p1)
+		}
+
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", "", `{
+			"p1": {"confirmedReady": {"old": true, "new": false}}
+		}`))
+		if got := storedPrinter(t, store, "p1"); !got.ConfirmedReady {
+			t.Fatalf("after a confirmedReady change p1 = %+v, want the hold kept", got)
+		}
+
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Echo", "confirmedReady": true}`, ""))
+		p1 = storedPrinter(t, store, "p1")
+		if p1.Name != "Echo" || !p1.ConfirmedReady {
+			t.Fatalf("after the echo p1 = %+v, want name Echo and confirmedReady true", p1)
+		}
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Echo", "confirmedReady": false}`, ""))
+		if got := storedPrinter(t, store, "p1"); got.ConfirmedReady {
+			t.Fatalf("after the hold cleared p1 = %+v, want confirmedReady false", got)
+		}
+	})
+
+	t.Run("holds false", func(t *testing.T) {
+		store := printago.NewStore(&snapshotClient{})
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": true}`, ""))
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", false); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Stale", "confirmedReady": true}`, ""))
+		if got := storedPrinter(t, store, "p1"); got.Name != "Stale" || got.ConfirmedReady {
+			t.Fatalf("after a different replace p1 = %+v, want name Stale and confirmedReady false", got)
+		}
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Echo", "confirmedReady": false}`, ""))
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "Next", "confirmedReady": true}`, ""))
+		if got := storedPrinter(t, store, "p1"); got.Name != "Next" || !got.ConfirmedReady {
+			t.Fatalf("after the hold cleared p1 = %+v, want name Next and confirmedReady true", got)
+		}
+	})
+
+	t.Run("refresh replace", func(t *testing.T) {
+		api := &snapshotClient{printers: []printago.Printer{
+			{ID: "p1", Name: "A1", ConfirmedReady: false},
+			{ID: "p2", Name: "B2", ConfirmedReady: true},
+		}}
+		store := printago.NewStore(api)
+		store.RefreshPrinters(context.Background())
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", true); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+
+		api.setPrinters([]printago.Printer{
+			{ID: "p1", Name: "Stale", ConfirmedReady: false},
+			{ID: "p2", Name: "B2", ConfirmedReady: false},
+		})
+		store.RefreshPrinters(context.Background())
+		p1 := storedPrinter(t, store, "p1")
+		if p1.Name != "Stale" || !p1.ConfirmedReady {
+			t.Fatalf("after a stale refresh p1 = %+v, want name Stale and confirmedReady true", p1)
+		}
+		p2 := storedPrinter(t, store, "p2")
+		if p2.ConfirmedReady {
+			t.Fatalf("p2 = %+v, want the refreshed confirmedReady false", p2)
+		}
+
+		api.setPrinters([]printago.Printer{{ID: "p1", Name: "Echo", ConfirmedReady: true}})
+		store.RefreshPrinters(context.Background())
+		p1 = storedPrinter(t, store, "p1")
+		if p1.Name != "Echo" || !p1.ConfirmedReady {
+			t.Fatalf("after the echo p1 = %+v, want name Echo and confirmedReady true", p1)
+		}
+		if _, ok := store.Printers()["p2"]; ok {
+			t.Fatal("p2 survived the refresh that omitted it")
+		}
+
+		api.setPrinters([]printago.Printer{{ID: "p1", Name: "Echo", ConfirmedReady: false}})
+		store.RefreshPrinters(context.Background())
+		if got := storedPrinter(t, store, "p1"); got.ConfirmedReady {
+			t.Fatalf("after the hold cleared p1 = %+v, want confirmedReady false", got)
+		}
+	})
+
+	t.Run("connected replace", func(t *testing.T) {
+		api := &snapshotClient{printers: []printago.Printer{{ID: "p1", Name: "A1", ConfirmedReady: false}}}
+		store := printago.NewStore(api)
+		store.Connected(context.Background())
+		if err := store.ConfirmPrinterReady(context.Background(), "p1", true); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+
+		api.setPrinters([]printago.Printer{{ID: "p1", Name: "Stale", ConfirmedReady: false}})
+		store.Connected(context.Background())
+		if got := storedPrinter(t, store, "p1"); got.Name != "Stale" || !got.ConfirmedReady {
+			t.Fatalf("after a stale snapshot p1 = %+v, want name Stale and confirmedReady true", got)
+		}
+
+		api.setPrinters([]printago.Printer{{ID: "p1", Name: "Echo", ConfirmedReady: true}})
+		store.Connected(context.Background())
+		api.setPrinters([]printago.Printer{{ID: "p1", Name: "Next", ConfirmedReady: false}})
+		store.Connected(context.Background())
+		if got := storedPrinter(t, store, "p1"); got.Name != "Next" || got.ConfirmedReady {
+			t.Fatalf("after the hold cleared p1 = %+v, want name Next and confirmedReady false", got)
+		}
+	})
+
+	t.Run("missing printer does not insert", func(t *testing.T) {
+		api := &snapshotClient{}
+		store := printago.NewStore(api)
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": false}`, ""))
+
+		if err := store.ConfirmPrinterReady(context.Background(), "missing", true); err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+		if _, ok := store.Printers()["missing"]; ok {
+			t.Fatal("missing printer was inserted")
+		}
+		if got := storedPrinter(t, store, "p1"); got.ConfirmedReady || got.Name != "A1" {
+			t.Fatalf("p1 = %+v, want it unchanged", got)
+		}
+		want := []confirmPost{{id: "missing", ready: true}}
+		if got := api.confirmPosts(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("confirm posts = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("does not hold the store lock across the patch", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		api := &snapshotClient{
+			printers: []printago.Printer{{ID: "p1", Name: "A1"}},
+			blockConfirmPrinterReady: func() {
+				close(entered)
+				<-release
+			},
+		}
+		store := printago.NewStore(api)
+		store.RefreshPrinters(context.Background())
+
+		errc := make(chan error, 1)
+		go func() {
+			errc <- store.ConfirmPrinterReady(context.Background(), "p1", true)
+		}()
+		waitSnapshot(t, entered)
+
+		read := make(chan error, 1)
+		go func() {
+			_, err := store.GetPrinters(context.Background())
+			read <- err
+		}()
+		select {
+		case err := <-read:
+			if err != nil {
+				t.Fatalf("GetPrinters: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("GetPrinters blocked while confirm-ready was in flight")
+		}
+		close(release)
+		if err := <-errc; err != nil {
+			t.Fatalf("ConfirmPrinterReady: %v", err)
+		}
+		if got := storedPrinter(t, store, "p1"); !got.ConfirmedReady {
+			t.Fatalf("printer = %+v, want confirmedReady true", got)
+		}
+	})
+}
+
 func printerByID(t *testing.T, store *printago.Store, id string) printago.Printer {
 	t.Helper()
 	printers, err := store.GetPrinters(context.Background())
@@ -3547,6 +3778,11 @@ type snapshotCall struct {
 	partID string
 }
 
+type confirmPost struct {
+	id    string
+	ready bool
+}
+
 type printerResult struct {
 	printers []printago.Printer
 	err      error
@@ -3581,6 +3817,9 @@ type snapshotClient struct {
 	settingsErr              error
 	runSet                   bool
 	runErr                   error
+	confirmLog               []confirmPost
+	confirmReadyErr          error
+	blockConfirmPrinterReady func()
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -3689,6 +3928,31 @@ func (c *snapshotClient) GetPartMaterialAssignments(_ context.Context, partID st
 func (c *snapshotClient) UpdatePrinterTags(context.Context, string, []string) error {
 	c.record("UpdatePrinterTags", "")
 	return errors.New("unexpected UpdatePrinterTags")
+}
+
+func (c *snapshotClient) ConfirmPrinterReady(_ context.Context, id string, ready bool) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, snapshotCall{method: "ConfirmPrinterReady", partID: id})
+	c.confirmLog = append(c.confirmLog, confirmPost{id: id, ready: ready})
+	err := c.confirmReadyErr
+	block := c.blockConfirmPrinterReady
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return err
+}
+
+func (c *snapshotClient) setPrinters(rows []printago.Printer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.printers = rows
+}
+
+func (c *snapshotClient) confirmPosts() []confirmPost {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]confirmPost(nil), c.confirmLog...)
 }
 
 func (c *snapshotClient) CancelPrintJob(_ context.Context, jobID string) error {

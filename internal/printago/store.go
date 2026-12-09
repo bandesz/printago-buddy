@@ -78,6 +78,7 @@ type Store struct {
 	announced   string
 	wake        chan struct{}
 	touched     map[string]map[string]struct{}
+	readyHold   map[string]bool
 	inner       ClientInterface
 	now         func() time.Time
 	mu          sync.Mutex
@@ -121,6 +122,7 @@ func NewStore(inner ClientInterface) *Store {
 		statusEvery: refreshStatusInterval,
 		wake:        make(chan struct{}, 1),
 		touched:     map[string]map[string]struct{}{},
+		readyHold:   map[string]bool{},
 		inner:       inner,
 		now:         time.Now,
 	}
@@ -187,6 +189,22 @@ func (s *Store) GetMaterialVariants(context.Context) ([]MaterialVariant, error) 
 
 func (s *Store) UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error {
 	return s.inner.UpdatePrinterTags(ctx, printerID, tags)
+}
+
+func (s *Store) ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error {
+	if err := s.inner.ConfirmPrinterReady(ctx, printerID, ready); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.printers[printerID]
+	if !ok {
+		return nil
+	}
+	row.ConfirmedReady = ready
+	s.printers[printerID] = row
+	s.readyHold[printerID] = ready
+	return nil
 }
 
 func (s *Store) GetPrintJobs(context.Context) ([]PrintJob, error) {
@@ -373,7 +391,7 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	now := s.now()
 	if printersErr == nil {
-		s.printers = indexByID(printers, func(row Printer) string { return row.ID })
+		s.replacePrinters(indexByID(printers, func(row Printer) string { return row.ID }))
 		s.restAt[printersEntity] = now
 	}
 	s.rememberRead(printersEntity, printersErr)
@@ -467,7 +485,7 @@ func (s *Store) RefreshPrinters(ctx context.Context) {
 	s.refreshIndexed(ctx, printersEntity,
 		func(ctx context.Context) ([]Printer, error) { return s.inner.GetPrinters(ctx) },
 		func(row Printer) string { return row.ID },
-		func(rows map[string]Printer) { s.printers = rows },
+		func(rows map[string]Printer) { s.replacePrinters(rows) },
 	)
 }
 
@@ -1121,10 +1139,66 @@ func (s *Store) deletePrintJobs(msg entityMessage) bool {
 	})
 }
 
+func (s *Store) replacePrinters(rows map[string]Printer) {
+	for id, row := range rows {
+		rows[id] = s.applyReadyHold(id, row)
+	}
+	s.printers = rows
+}
+
+// applyReadyHold writes a posted confirmedReady back onto row until a decoded
+// value echoes it. The caller holds s.mu.
+func (s *Store) applyReadyHold(id string, row Printer) Printer {
+	hold, ok := s.readyHold[id]
+	if !ok {
+		return row
+	}
+	if row.ConfirmedReady == hold {
+		delete(s.readyHold, id)
+		return row
+	}
+	row.ConfirmedReady = hold
+	return row
+}
+
+func (s *Store) upsertPrinters(msg entityMessage) (bool, error) {
+	changed := false
+	for id, raw := range msg.Entities {
+		var row Printer
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return changed, fmt.Errorf("%s: %w", id, err)
+		}
+		s.printers[id] = s.applyReadyHold(id, row)
+		changed = true
+	}
+	if msg.Action != "UPDATE" {
+		return changed, nil
+	}
+	for id, fields := range msg.Changes {
+		if _, ok := msg.Entities[id]; ok {
+			continue
+		}
+		prev, ok := s.printers[id]
+		if !ok {
+			continue
+		}
+		row, err := mergeRow(prev, id, fields)
+		if err != nil {
+			return changed, err
+		}
+		if _, carries := fields["confirmedReady"]; carries {
+			row = s.applyReadyHold(id, row)
+		}
+		s.printers[id] = row
+		changed = true
+	}
+	return changed, nil
+}
+
 func (s *Store) upsertRows(suffix string, msg entityMessage) (bool, error) {
 	switch suffix {
 	case printersEntity:
-		return upsertMap(s.printers, msg, nil)
+		return s.upsertPrinters(msg)
 	case printerSlotsEntity:
 		return upsertMap(s.slots, msg, nil)
 	case materialsEntity:

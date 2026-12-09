@@ -634,6 +634,11 @@ func (c *viewClient) UpdatePrinterTags(context.Context, string, []string) error 
 	return nil
 }
 
+func (c *viewClient) ConfirmPrinterReady(context.Context, string, bool) error {
+	c.record("confirm-printer-ready")
+	return nil
+}
+
 func (c *viewClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	c.record("get-jobs")
 	if c.jobsErr != nil {

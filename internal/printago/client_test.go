@@ -284,6 +284,60 @@ func TestUpdatePrinterTags_apiError(t *testing.T) {
 	}
 }
 
+func TestConfirmPrinterReady(t *testing.T) {
+	for _, ready := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ready %t", ready), func(t *testing.T) {
+			var gotMethod, gotPath string
+			var gotBody map[string]any
+			_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Fatal(err)
+				}
+				w.WriteHeader(http.StatusOK)
+			})))
+
+			if err := client.ConfirmPrinterReady(context.Background(), "printer123", ready); err != nil {
+				t.Fatalf("ConfirmPrinterReady: %v", err)
+			}
+			if gotMethod != http.MethodPatch {
+				t.Errorf("method = %q, want PATCH", gotMethod)
+			}
+			if gotPath != "/v1/printers/confirm-ready" {
+				t.Errorf("path = %q, want /v1/printers/confirm-ready", gotPath)
+			}
+			if len(gotBody) != 2 {
+				t.Errorf("body = %#v, want ids and ready", gotBody)
+			}
+			ids, ok := gotBody["ids"].([]any)
+			if !ok || len(ids) != 1 || ids[0] != "printer123" {
+				t.Errorf("ids = %#v, want [printer123]", gotBody["ids"])
+			}
+			gotReady, ok := gotBody["ready"].(bool)
+			if !ok || gotReady != ready {
+				t.Errorf("ready = %#v, want %t", gotBody["ready"], ready)
+			}
+		})
+	}
+
+	t.Run("api error", func(t *testing.T) {
+		_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.Write([]byte(`{"error":"rejected"}`))
+		}))
+
+		err := client.ConfirmPrinterReady(context.Background(), "printer123", true)
+		if err == nil {
+			t.Fatal("expected error on 422 response, got nil")
+		}
+		const want = `API error 422 for PATCH /v1/printers/confirm-ready: {"error":"rejected"}`
+		if err.Error() != want {
+			t.Fatalf("error = %q, want %q", err.Error(), want)
+		}
+	})
+}
+
 // Archived jobs stay status=pending after they are cleared from the Printago
 // queue; the queue view only includes hidden=false.
 func TestGetPrintJobs_excludesArchivedJobs(t *testing.T) {

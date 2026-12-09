@@ -39,6 +39,7 @@ type ClientInterface interface {
 	GetMaterials(ctx context.Context) ([]Material, error)
 	GetMaterialVariants(ctx context.Context) ([]MaterialVariant, error)
 	UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error
+	ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error
 	GetPrintJobs(ctx context.Context) ([]PrintJob, error)
 	GetPartMaterialAssignments(ctx context.Context, partID string) ([]PartMaterialAssignment, error)
 	CancelPrintJob(ctx context.Context, jobID string) error
@@ -180,6 +181,18 @@ func (c *Client) GetMaterialVariants(ctx context.Context) ([]MaterialVariant, er
 func (c *Client) UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error {
 	body := map[string]any{"tags": tags}
 	return c.do(ctx, http.MethodPatch, "/v1/printers/"+printerID, body, nil)
+}
+
+// ConfirmPrinterReady marks one printer ready or not ready to receive jobs.
+func (c *Client) ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error {
+	body := struct {
+		IDs   []string `json:"ids"`
+		Ready bool     `json:"ready"`
+	}{
+		IDs:   []string{printerID},
+		Ready: ready,
+	}
+	return c.do(ctx, http.MethodPatch, "/v1/printers/confirm-ready", body, nil)
 }
 
 // GetPartMaterialAssignments returns the material assignments for a part,

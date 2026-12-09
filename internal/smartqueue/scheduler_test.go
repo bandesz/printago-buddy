@@ -1805,6 +1805,10 @@ func (a *enableAPI) UpdatePrinterTags(context.Context, string, []string) error {
 	return nil
 }
 
+func (a *enableAPI) ConfirmPrinterReady(context.Context, string, bool) error {
+	return nil
+}
+
 func (a *enableAPI) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

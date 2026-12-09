@@ -1104,6 +1104,11 @@ func (c *recordingClient) UpdatePrinterTags(context.Context, string, []string) e
 	return nil
 }
 
+func (c *recordingClient) ConfirmPrinterReady(context.Context, string, bool) error {
+	c.record("confirm-printer-ready")
+	return nil
+}
+
 func (c *recordingClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
