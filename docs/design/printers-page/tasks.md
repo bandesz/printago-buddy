@@ -301,7 +301,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.7: Job, catalog, and match failures
-**Status:** in progress
+**Status:** done — `7ec06c3`
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 9 steps 3 and 5, match row in `error-handling.md`
@@ -317,7 +317,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.8: Printers socket
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/live_hub.go`, `internal/web/live_hub_test.go`, `internal/web/server.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1 step 5, Flow 10, Flow 12 step 2
