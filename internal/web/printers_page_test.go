@@ -59,6 +59,22 @@ func TestPrintersPageEmpty(t *testing.T) {
 	}
 }
 
+func TestPrintersPageDataStatusStale(t *testing.T) {
+	api := &viewClient{printers: []printago.Printer{{ID: "alpha", Name: "Alpha", IsOnline: true}}}
+	cs := newCountedStore(t, api)
+	srv := newViewServer(t, api, nil)
+	srv.SetDataStatus(cs.store.DataStatusText)
+
+	fresh := renderPrinters(t, srv)
+	assertPrintersStatus(t, fresh, "")
+	assertPrinterName(t, fresh, "printer-alpha", "Alpha")
+
+	cs.staleFromActiveClock(t)
+	stale := renderPrinters(t, srv)
+	assertPrintersStatus(t, stale, "Data is stale")
+	assertPrinterName(t, stale, "printer-alpha", "Alpha")
+}
+
 func TestPrintersPagePrinterLoadError(t *testing.T) {
 	api := &viewClient{printersErr: errors.New("disk full")}
 	srv := newViewServer(t, api, nil)
@@ -2177,4 +2193,83 @@ func classText(html, class string) (string, bool) {
 		return "", false
 	}
 	return html[contentStart : contentStart+closeAt], true
+}
+
+// countedStore loads every collection the stale line counts, including one
+// successful active-job refresh, on a clock the test moves.
+type countedStore struct {
+	store *printago.Store
+	now   time.Time
+}
+
+func newCountedStore(t *testing.T, api *viewClient) *countedStore {
+	t.Helper()
+	cs := &countedStore{now: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)}
+	cs.store = printago.NewStore(api)
+	cs.store.SetNow(func() time.Time { return cs.now })
+	cs.refreshCounted(t)
+	cs.store.RefreshActivePrintJobs(context.Background())
+	if got := cs.store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty after the first active success", got)
+	}
+	if cs.store.RESTAt("active_print_jobs").IsZero() {
+		t.Fatal("active clock unset after the first success")
+	}
+	return cs
+}
+
+func (cs *countedStore) refreshCounted(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	cs.store.RefreshPrinters(ctx)
+	cs.store.RefreshPrinterSlots(ctx)
+	cs.store.RefreshMaterials(ctx)
+	cs.store.RefreshMaterialVariants(ctx)
+	cs.store.RefreshPrintJobs(ctx)
+	cs.store.RefreshPartAssignments(ctx)
+}
+
+// staleFromActiveClock leaves the active-job clock one nanosecond past one
+// minute and refreshes every other counted clock inside its interval.
+func (cs *countedStore) staleFromActiveClock(t *testing.T) {
+	t.Helper()
+	activeAt := cs.store.RESTAt("active_print_jobs")
+	cs.now = activeAt.Add(time.Minute)
+	cs.refreshCounted(t)
+	cs.now = activeAt.Add(time.Minute + time.Nanosecond)
+	if got := cs.store.DataStatusText(); got != "Data is stale" {
+		t.Fatalf("DataStatusText = %q, want Data is stale from the active clock", got)
+	}
+	cs.assertOthersFresh(t)
+	if age := cs.now.Sub(cs.store.RESTAt("active_print_jobs")); age <= time.Minute {
+		t.Fatalf("active clock age = %s, want older than one minute", age)
+	}
+}
+
+func (cs *countedStore) assertCountedFresh(t *testing.T) {
+	t.Helper()
+	cs.assertOthersFresh(t)
+	if age := cs.now.Sub(cs.store.RESTAt("active_print_jobs")); age > time.Minute {
+		t.Fatalf("active clock age = %s, want within one minute", age)
+	}
+}
+
+func (cs *countedStore) assertOthersFresh(t *testing.T) {
+	t.Helper()
+	short := []string{"printers", "printer_slots", "part_material_assignments", "print_jobs"}
+	for _, name := range short {
+		at := cs.store.RESTAt(name)
+		if at.IsZero() || cs.now.Sub(at) > time.Minute {
+			t.Fatalf("%s clock %s is not fresh at %s", name, at, cs.now)
+		}
+	}
+	for _, name := range []string{"materials", "material_variants"} {
+		at := cs.store.RESTAt(name)
+		if at.IsZero() || cs.now.Sub(at) > 5*time.Minute {
+			t.Fatalf("%s clock %s is not fresh at %s", name, at, cs.now)
+		}
+	}
+	if at := cs.store.PartBuildAt(); at.IsZero() || cs.now.Sub(at) > time.Minute {
+		t.Fatalf("part build clock %s is not fresh at %s", at, cs.now)
+	}
 }

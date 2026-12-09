@@ -404,6 +404,40 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 			t.Fatalf("frames = %#v, want one upsert and one data-status", got)
 		}
 	})
+
+	t.Run("active clock", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", true)}}
+		cs := newCountedStore(t, api)
+		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetDataStatus(cs.store.DataStatusText)
+		frames := dialLivePageRaw(t, fx, "printers")
+
+		got := awaitRawFrames(t, frames)
+		assertOpeningStatus(t, got, `{"type":"data-status","text":""}`)
+		var snap LiveMessage
+		if err := json.Unmarshal([]byte(got[0]), &snap); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(snap.HTML, `id="printer-alpha"`) {
+			t.Fatalf("snapshot = %s, want the printer article", snap.HTML)
+		}
+
+		cs.staleFromActiveClock(t)
+		fx.hub.Refresh(context.Background())
+		got = awaitRawFrames(t, frames)
+		for _, raw := range got {
+			var msg LiveMessage
+			if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+				t.Fatalf("frame %s: %v", raw, err)
+			}
+			if msg.Type == "snapshot" || msg.Type == "upsert" || msg.Type == "remove" {
+				t.Fatalf("frames = %q, want no snapshot, upsert, or remove", got)
+			}
+		}
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
+			t.Fatalf("frames = %q, want one stale data-status", got)
+		}
+	})
 }
 
 // partialRefreshClient blocks one active-job read inside BuildPrintersView and,

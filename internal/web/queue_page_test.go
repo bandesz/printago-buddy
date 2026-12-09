@@ -156,14 +156,67 @@ func TestQueuePageDataStatusEmptyQueue(t *testing.T) {
 }
 
 func TestQueuePageDataStatusStale(t *testing.T) {
-	srv := newViewServer(t, &viewClient{}, nil)
-	srv.SetDataStatus(func() string { return "Data is stale" })
-	html := renderQueue(t, srv)
-	if !strings.Contains(html, "No pending print jobs.") {
-		t.Fatalf("empty queue text missing:\n%s", html)
-	}
-	assertConnecting(t, html)
-	assertDataStatus(t, html, "Data is stale")
+	t.Run("active clock", func(t *testing.T) {
+		api := &viewClient{}
+		cs := newCountedStore(t, api)
+		srv := newViewServer(t, api, nil)
+		srv.SetDataStatus(cs.store.DataStatusText)
+
+		fresh := renderQueue(t, srv)
+		assertDataStatus(t, fresh, "")
+
+		cs.staleFromActiveClock(t)
+		html := renderQueue(t, srv)
+		if !strings.Contains(html, "No pending print jobs.") {
+			t.Fatalf("empty queue text missing:\n%s", html)
+		}
+		assertConnecting(t, html)
+		assertDataStatus(t, html, "Data is stale")
+	})
+
+	t.Run("telemetry age", func(t *testing.T) {
+		percent := 42.5
+		api := &viewClient{
+			activeJobs: []printago.PrintJob{{ID: "job-active", PartName: "plate", Status: "printing"}},
+			telemetry: map[string]printago.PrintTelemetry{
+				"job-active": {
+					Percent: &percent,
+					Event: &printago.TelemetryEvent{
+						Severity: "info", Message: "old", At: "2020-01-01T00:00:00Z",
+					},
+				},
+			},
+		}
+		cs := newCountedStore(t, api)
+		cs.now = cs.now.Add(2 * time.Minute)
+		cs.refreshCounted(t)
+		cs.store.RefreshActivePrintJobs(context.Background())
+		cs.assertCountedFresh(t)
+
+		sample, err := cs.store.GetPrintJobTelemetry(context.Background(), "job-active")
+		if err != nil {
+			t.Fatalf("GetPrintJobTelemetry: %v", err)
+		}
+		if sample.Event == nil || sample.Event.At != "2020-01-01T00:00:00Z" {
+			t.Fatalf("telemetry = %+v, want the sample from 2020", sample)
+		}
+		eventAt, err := time.Parse(time.RFC3339, sample.Event.At)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cs.now.Sub(eventAt) <= time.Minute {
+			t.Fatalf("telemetry age = %s, want older than one minute", cs.now.Sub(eventAt))
+		}
+		if got := cs.store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty when only the telemetry sample is old", got)
+		}
+
+		srv := newViewServer(t, api, nil)
+		srv.SetDataStatus(cs.store.DataStatusText)
+		html := renderQueue(t, srv)
+		assertConnecting(t, html)
+		assertDataStatus(t, html, "")
+	})
 }
 
 func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
