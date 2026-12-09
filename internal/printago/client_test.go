@@ -371,6 +371,50 @@ func TestGetPrintJobs_excludesArchivedJobs(t *testing.T) {
 	}
 }
 
+func TestGetPrintJobs_decodesStatusFields(t *testing.T) {
+	var gotQuery url.Values
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/print-jobs" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		gotQuery = r.URL.Query()
+		w.Header().Set("content-type", "application/json")
+		if _, err := w.Write([]byte(`[
+			{"id":"job-set","assignedPrinterId":"printer-1","errorMessage":"nozzle clog","printingStartedAt":"2026-12-09T15:00:00Z"},
+			{"id":"job-null","assignedPrinterId":null,"errorMessage":null,"printingStartedAt":null}
+		]`)); err != nil {
+			t.Fatal(err)
+		}
+	}))
+
+	got, err := client.GetPrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if gotQuery.Get("status") != "pending" {
+		t.Errorf("status = %q, want pending", gotQuery.Get("status"))
+	}
+	byID := make(map[string]printago.PrintJob, len(got))
+	for _, job := range got {
+		byID[job.ID] = job
+	}
+	if len(byID) != 2 {
+		t.Fatalf("GetPrintJobs = %+v, want two jobs", got)
+	}
+
+	set := byID["job-set"]
+	if set.AssignedPrinterID == nil || *set.AssignedPrinterID != "printer-1" ||
+		set.ErrorMessage == nil || *set.ErrorMessage != "nozzle clog" ||
+		set.PrintingStartedAt == nil || *set.PrintingStartedAt != "2026-12-09T15:00:00Z" {
+		t.Errorf("job-set = printer %v error %v started %v, want printer-1, nozzle clog, 2026-12-09T15:00:00Z", set.AssignedPrinterID, set.ErrorMessage, set.PrintingStartedAt)
+	}
+
+	nulls := byID["job-null"]
+	if nulls.AssignedPrinterID != nil || nulls.ErrorMessage != nil || nulls.PrintingStartedAt != nil {
+		t.Errorf("job-null = printer %v error %v started %v, want nil, nil, nil", nulls.AssignedPrinterID, nulls.ErrorMessage, nulls.PrintingStartedAt)
+	}
+}
+
 // A full page is followed by the next offset. A shorter page ends the list,
 // and the result is page one followed by page two.
 func TestGetPrintJobsPages(t *testing.T) {

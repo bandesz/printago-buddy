@@ -59,6 +59,9 @@ type PrintJob struct {
 	CreatedAt           string              `json:"createdAt"`
 	MaterialAssignments MaterialAssignments `json:"materialAssignments"`
 	PartBuild           *PartBuild          `json:"partBuild"`
+	AssignedPrinterID   *string             `json:"assignedPrinterId"`
+	ErrorMessage        *string             `json:"errorMessage"`
+	PrintingStartedAt   *string             `json:"printingStartedAt"`
 }
 
 // PreviewURI returns the image to show for this job. buildThumbnailUri is the

@@ -140,6 +140,80 @@ func TestStoreApplyPrintJobChangesLabelKeepsPartBuild(t *testing.T) {
 	}
 }
 
+func TestStoreApplyPrintJobStatusFields(t *testing.T) {
+	store := printago.NewStore(nil)
+	insertPrintJob(t, store, "job1", `{
+		"id": "job1",
+		"partName": "clip",
+		"assignedPrinterId": "printer-1",
+		"errorMessage": "nozzle clog",
+		"printingStartedAt": "2026-12-09T15:00:00Z"
+	}`)
+	insertPrintJob(t, store, "job-omit", `{
+		"id": "job-omit",
+		"partName": "plain"
+	}`)
+
+	seeded := storedPrintJob(t, store, "job1")
+	if seeded.PartName != "clip" ||
+		seeded.AssignedPrinterID == nil || *seeded.AssignedPrinterID != "printer-1" ||
+		seeded.ErrorMessage == nil || *seeded.ErrorMessage != "nozzle clog" ||
+		seeded.PrintingStartedAt == nil || *seeded.PrintingStartedAt != "2026-12-09T15:00:00Z" {
+		t.Fatalf("seeded = partName %q printer %v error %v started %v, want clip, printer-1, nozzle clog, 2026-12-09T15:00:00Z", seeded.PartName, seeded.AssignedPrinterID, seeded.ErrorMessage, seeded.PrintingStartedAt)
+	}
+	omittedInsert := storedPrintJob(t, store, "job-omit")
+	if omittedInsert.PartName != "plain" || omittedInsert.AssignedPrinterID != nil || omittedInsert.ErrorMessage != nil || omittedInsert.PrintingStartedAt != nil {
+		t.Fatalf("job-omit = partName %q printer %v error %v started %v, want plain and nil fields", omittedInsert.PartName, omittedInsert.AssignedPrinterID, omittedInsert.ErrorMessage, omittedInsert.PrintingStartedAt)
+	}
+
+	applyPrintJobs(t, store, `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {
+			"job1": {"id": "job1", "partName": "hook", "status": "printing"}
+		},
+		"changes": {}
+	}`)
+
+	replaced := storedPrintJob(t, store, "job1")
+	if replaced.ID != "job1" || replaced.PartName != "hook" || replaced.Status != "printing" {
+		t.Errorf("replaced = id %q partName %q status %q, want job1, hook, printing", replaced.ID, replaced.PartName, replaced.Status)
+	}
+	if replaced.AssignedPrinterID != nil || replaced.ErrorMessage != nil || replaced.PrintingStartedAt != nil {
+		t.Errorf("replaced status fields = printer %v error %v started %v, want nil, nil, nil", replaced.AssignedPrinterID, replaced.ErrorMessage, replaced.PrintingStartedAt)
+	}
+
+	insertPrintJob(t, store, "job1", `{
+		"id": "job1",
+		"partName": "clip",
+		"assignedPrinterId": "printer-1",
+		"errorMessage": "nozzle clog",
+		"printingStartedAt": "2026-12-09T15:00:00Z"
+	}`)
+	applyPrintJobs(t, store, `{
+		"action": "UPDATE",
+		"entityType": "print_jobs",
+		"entities": {},
+		"changes": {
+			"job1": {"errorMessage": {"old": "nozzle clog", "new": "filament runout"}}
+		}
+	}`)
+
+	merged := storedPrintJob(t, store, "job1")
+	if merged.ErrorMessage == nil || *merged.ErrorMessage != "filament runout" {
+		t.Errorf("errorMessage = %v, want filament runout", merged.ErrorMessage)
+	}
+	if merged.AssignedPrinterID == nil || *merged.AssignedPrinterID != "printer-1" {
+		t.Errorf("assignedPrinterId = %v, want printer-1", merged.AssignedPrinterID)
+	}
+	if merged.PrintingStartedAt == nil || *merged.PrintingStartedAt != "2026-12-09T15:00:00Z" {
+		t.Errorf("printingStartedAt = %v, want 2026-12-09T15:00:00Z", merged.PrintingStartedAt)
+	}
+	if merged.PartName != "clip" {
+		t.Errorf("partName = %q, want clip", merged.PartName)
+	}
+}
+
 func TestStoreApplyPrintJobDelete(t *testing.T) {
 	store := printago.NewStore(nil)
 	insertPrintJob(t, store, "job1", seededPrintJobJSON("job1"))
