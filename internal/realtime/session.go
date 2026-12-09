@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -17,7 +16,7 @@ import (
 )
 
 const (
-	dialURL                     = "mqtts://realtime.printago.io:8883"
+	dialURL                     = "wss://realtime.printago.io"
 	clientIDKeyLen              = 24
 	defaultConnectRetryInterval = 5 * time.Second
 )
@@ -100,11 +99,6 @@ const (
 	// MessageEntity is one of the six entity topics.
 	MessageEntity
 )
-
-// BrokerTLSConfig is the MQTT dial TLS config. REST keeps the default TLS config.
-func BrokerTLSConfig() *tls.Config {
-	return &tls.Config{InsecureSkipVerify: true} //nolint:gosec // G402: realtime.printago.io certificate expired; MQTT dial only.
-}
 
 // Store receives broker connection state and entity payloads.
 type Store interface {
@@ -246,7 +240,6 @@ func (s *Session) clientOptions(ctx context.Context, dialer mqtt.OpenConnectionF
 	opts.SetConnectRetry(true)
 	opts.SetConnectRetryInterval(s.connectRetryInterval())
 	opts.SetOrderMatters(false)
-	opts.SetTLSConfig(BrokerTLSConfig())
 	opts.SetOnConnectHandler(func(client mqtt.Client) {
 		s.subscribe(client)
 		if store := s.currentStore(); store != nil {

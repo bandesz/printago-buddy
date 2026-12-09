@@ -80,7 +80,7 @@ The process exits immediately on startup if either required variable is missing.
 
 - `cmd/printago-buddy/main.go` — entry point; loads config, builds `printago.NewStore` around the REST client, passes that store to the MQTT session, the smart queue scheduler, the filament tagger, and the web server, and calls `store.Run`. It registers cron jobs, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
 - `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, and `SMART_QUEUE_STATE_FILE`)
-- `internal/realtime/` — Printago MQTT session; `Session.Run` stays connected to the store topics and entity MQTT messages update `printago.Store`. The MQTT dial skips certificate verification until the `realtime.printago.io` certificate is renewed
+- `internal/realtime/` — Printago MQTT session; `Session.Run` dials `wss://realtime.printago.io` and verifies the server certificate. It stays connected to the store topics, and entity MQTT messages update `printago.Store`
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`. `Enable` and `Disable` save the desired switch and update matching settings before returning; tag writes run on the following pass
 - `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types

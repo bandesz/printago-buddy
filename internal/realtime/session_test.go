@@ -68,7 +68,7 @@ func TestSessionConfig(t *testing.T) {
 	})
 
 	t.Run("dialURL", func(t *testing.T) {
-		const want = "mqtts://realtime.printago.io:8883"
+		const want = "wss://realtime.printago.io"
 		if first.DialURL != want {
 			t.Errorf("DialURL = %q, want %q", first.DialURL, want)
 		}
@@ -227,18 +227,18 @@ func TestPrinterStats(t *testing.T) {
 }
 
 func TestBrokerTLSConfig(t *testing.T) {
-	cfg := realtime.BrokerTLSConfig()
-	if cfg == nil || !cfg.InsecureSkipVerify {
-		t.Errorf("BrokerTLSConfig().InsecureSkipVerify = false, want true")
-	}
-
 	s := testSession()
 	var mu sync.Mutex
-	var saw, skip bool
-	dialer := func(_ *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
+	var saw bool
+	var server string
+	var tlsSet bool
+	dialer := func(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
 		mu.Lock()
 		saw = true
-		skip = opts.TLSConfig != nil && opts.TLSConfig.InsecureSkipVerify
+		if uri != nil {
+			server = uri.String()
+		}
+		tlsSet = opts.TLSConfig != nil
 		mu.Unlock()
 		return nil, errors.New("dial failed")
 	}
@@ -265,8 +265,12 @@ func TestBrokerTLSConfig(t *testing.T) {
 	if !saw {
 		t.Fatal("timed out waiting for dial")
 	}
-	if !skip {
-		t.Error("clientOptions TLSConfig.InsecureSkipVerify = false, want BrokerTLSConfig")
+	const want = "wss://realtime.printago.io"
+	if server != want {
+		t.Errorf("broker = %q, want %q", server, want)
+	}
+	if tlsSet {
+		t.Error("clientOptions TLSConfig is set, want nil so the dial verifies the server certificate")
 	}
 }
 
@@ -493,8 +497,8 @@ func TestSessionRun(t *testing.T) {
 		if gotClean {
 			t.Fatal("CleanSession = true, want the SessionConfig value false")
 		}
-		if gotServer != "mqtts://realtime.printago.io:8883" {
-			t.Fatalf("broker = %q, want mqtts://realtime.printago.io:8883", gotServer)
+		if gotServer != "wss://realtime.printago.io" {
+			t.Fatalf("broker = %q, want wss://realtime.printago.io", gotServer)
 		}
 
 		cancel()
@@ -529,8 +533,8 @@ func TestSessionRun(t *testing.T) {
 		if !clean {
 			t.Fatal("CleanSession = false, want the SessionConfig value true")
 		}
-		if server != "mqtts://realtime.printago.io:8883" {
-			t.Fatalf("broker = %q, want mqtts://realtime.printago.io:8883", server)
+		if server != "wss://realtime.printago.io" {
+			t.Fatalf("broker = %q, want wss://realtime.printago.io", server)
 		}
 	})
 
