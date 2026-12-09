@@ -191,7 +191,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 **Scope:** Nav, `/printers`, the ready post, the printers socket, and the HTML tests for every flow. Excludes: changing `Edges` or which jobs `GetPrintJobs` returns.
 
 ### Task 3.1: Nav, empty page, printer load failure, name order
-**Status:** in progress
+**Status:** done — `f520a16`
 - Files: Modify `internal/web/templates/base.html`, `internal/web/templates/queue.html`, `internal/web/server.go`, Create `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, Modify `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 9 steps 1 and 2
@@ -212,7 +212,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.2: Running block
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 2, Flow 9 step 4
