@@ -989,6 +989,84 @@ func TestLiveHubJobUpsertAndRemove(t *testing.T) {
 	assertEmptySnapshot(t, secondFrames)
 }
 
+func TestPrintersLiveLoadErrorThenRecovery(t *testing.T) {
+	t.Run("printers", func(t *testing.T) {
+		api := &viewClient{printersErr: errors.New("disk full")}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+
+		msg := awaitLive(t, frames)
+		assertSnapshotContains(t, msg, `id="printers-live"`, "Failed to load printers: disk full")
+		if strings.Contains(msg.HTML, "<article") || strings.Contains(msg.HTML, `class="printer"`) {
+			t.Fatalf("load error rendered article.printer:\n%s", msg.HTML)
+		}
+
+		api.printersErr = nil
+		api.printers = []printago.Printer{livePrinter("alpha", "Alpha", false)}
+		fx.hub.Refresh(context.Background())
+
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" {
+			t.Fatalf("frames = %#v, want one snapshot", got)
+		}
+		html := got[0].HTML
+		if !strings.Contains(html, `id="printers-live"`) ||
+			!strings.Contains(html, `id="printer-alpha"`) ||
+			strings.Contains(html, "Failed to load printers: disk full") {
+			t.Fatalf("recovery snapshot = %s", html)
+		}
+	})
+
+	t.Run("jobs", func(t *testing.T) {
+		const thumb = "https://cdn.example/active.png"
+		offJob := "job-off"
+		runJob := "job-run"
+		empty := ""
+		partID := "part-run"
+		api := newAssignedClient(
+			printago.Printer{ID: "p-off", Name: "Down", IsOnline: false, PrintingJobID: &offJob},
+			printago.Printer{ID: "p-idle", Name: "Idle", IsOnline: true, PrintingJobID: &empty, ConfirmedReady: true},
+			printago.Printer{ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob, ConfirmedReady: true},
+		)
+		api.jobsErr = errors.New("disk full")
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+
+		msg := awaitLive(t, frames)
+		assertSnapshotContains(t, msg, `id="printers-live"`, "Failed to load print jobs: disk full")
+		if strings.Contains(msg.HTML, "job-thumbnail") || strings.Contains(msg.HTML, "<img") {
+			t.Fatalf("job-load failure showed a thumbnail:\n%s", msg.HTML)
+		}
+		if !strings.Contains(msg.HTML, `id="printer-p-off"`) || !strings.Contains(msg.HTML, `data-status="offline"`) ||
+			!strings.Contains(msg.HTML, `id="printer-p-idle"`) || !strings.Contains(msg.HTML, `data-status="unmatched"`) ||
+			!strings.Contains(msg.HTML, `id="printer-p-run"`) || !strings.Contains(msg.HTML, `data-status="running"`) {
+			t.Fatalf("job-load failure is not the degraded blocks:\n%s", msg.HTML)
+		}
+
+		api.jobsErr = nil
+		api.activeJobs = []printago.PrintJob{{
+			ID:                runJob,
+			Status:            "printing",
+			PartID:            &partID,
+			BuildThumbnailURI: uriPtr(thumb),
+		}}
+		fx.hub.Refresh(context.Background())
+
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" {
+			t.Fatalf("frames = %#v, want one snapshot", got)
+		}
+		html := got[0].HTML
+		if strings.Contains(html, "Failed to load print jobs:") {
+			t.Fatalf("recovery snapshot kept the job-load banner:\n%s", html)
+		}
+		running := articleByID(t, html, "printer-p-run")
+		if !strings.Contains(running, `<img class="job-thumbnail" src="`+thumb+`"`) {
+			t.Fatalf("running printer = %s, want thumbnail %s", running, thumb)
+		}
+	})
+}
+
 func TestLiveHubLoadErrorThenRecovery(t *testing.T) {
 	api := &viewClient{jobsErr: errors.New("disk full")}
 	fx := newLiveFixture(t, api, nil)
