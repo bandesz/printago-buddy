@@ -317,7 +317,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.8: Printers socket
-**Status:** in progress
+**Status:** done — `df20ae4` (+ review fixes: `d74f335`, `0517ab9`)
 - Files: Modify `internal/web/live_hub.go`, `internal/web/live_hub_test.go`, `internal/web/server.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1 step 5, Flow 10, Flow 12 step 2
@@ -337,7 +337,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.9: Script for the printers root
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 8 steps 1 and 6, Flow 12
