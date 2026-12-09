@@ -46,9 +46,10 @@
         main { flex: 1; padding: 28px 32px; overflow: auto; }
     </style>
 </head>
-<body>
+<body data-live-page="{{.Page}}" data-live-root="{{.Page}}-live">
     <nav>
         <div class="nav-brand">Printago Buddy</div>
+        <a id="nav-printers" href="/printers"{{if eq .Page "printers"}} class="active"{{end}}>Printers</a>
         <a href="/queue"{{if eq .Page "queue"}} class="active"{{end}}>Print Queue</a>
     </nav>
     <main>

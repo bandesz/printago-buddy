@@ -1,0 +1,31 @@
+{{define "content"}}
+<style>
+    h1 { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
+    .error {
+        background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
+        padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px;
+    }
+    .empty { color: #64748b; font-size: 14px; }
+    #printers { display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px; }
+    article.printer { width: 240px; height: 320px; position: relative; }
+    .printer-name { color: #fff; }
+</style>
+
+<h1>Printers</h1>
+<span id="live-status">Connecting…</span>
+<span id="data-status">{{.DataStatus}}</span>
+{{.PrintersLive}}
+{{template "live-script"}}
+{{end}}
+
+{{define "printers-live"}}<div id="printers-live">
+{{if .Banner}}<div class="error">{{.Banner}}</div>{{end}}
+{{if .Printers}}
+<div id="printers">
+{{range .Printers}}<article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>
+{{end}}
+</div>
+{{else if not .Banner}}
+<p id="printers-empty" class="empty">No printers.</p>
+{{end}}
+</div>{{end}}

@@ -29,12 +29,13 @@ type queueScheduler interface {
 
 // Server serves the Printago Buddy web UI.
 type Server struct {
-	client     printago.ClientInterface
-	scheduler  queueScheduler
-	port       int
-	queueTmpl  *template.Template
-	hub        *Hub
-	dataStatus func() string
+	client       printago.ClientInterface
+	scheduler    queueScheduler
+	port         int
+	queueTmpl    *template.Template
+	printersTmpl *template.Template
+	hub          *Hub
+	dataStatus   func() string
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any
@@ -45,31 +46,48 @@ func NewServer(client printago.ClientInterface, scheduler *smartqueue.Scheduler,
 		return nil, fmt.Errorf("parse base template: %w", err)
 	}
 
-	queueClone, err := base.Clone()
-	if err != nil {
-		return nil, fmt.Errorf("clone base template: %w", err)
-	}
-	queueTmpl, err := queueClone.ParseFS(templateFS, "templates/queue.html")
-	if err != nil {
-		return nil, fmt.Errorf("parse queue template: %w", err)
-	}
 	liveJS, err := templateFS.ReadFile("templates/live.js")
 	if err != nil {
 		return nil, fmt.Errorf("read live script: %w", err)
 	}
-	_, err = queueTmpl.New("live-script").Parse("<script>\n" + string(liveJS) + "\n</script>")
+	queueTmpl, err := parsePageTemplate(base, "templates/queue.html", "queue", string(liveJS))
 	if err != nil {
-		return nil, fmt.Errorf("parse live script: %w", err)
+		return nil, err
+	}
+	printersTmpl, err := parsePageTemplate(base, "templates/printers.html", "printers", string(liveJS))
+	if err != nil {
+		return nil, err
 	}
 
 	var stored queueScheduler
 	if scheduler != nil {
 		stored = scheduler
 	}
-	return &Server{client: client, scheduler: stored, port: port, queueTmpl: queueTmpl}, nil
+	return &Server{
+		client:       client,
+		scheduler:    stored,
+		port:         port,
+		queueTmpl:    queueTmpl,
+		printersTmpl: printersTmpl,
+	}, nil
 }
 
-// SetDataStatus stores the function the queue page reads for #data-status.
+func parsePageTemplate(base *template.Template, file, label, liveJS string) (*template.Template, error) {
+	clone, err := base.Clone()
+	if err != nil {
+		return nil, fmt.Errorf("clone base template: %w", err)
+	}
+	page, err := clone.ParseFS(templateFS, file)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s template: %w", label, err)
+	}
+	if _, err := page.New("live-script").Parse("<script>\n" + liveJS + "\n</script>"); err != nil {
+		return nil, fmt.Errorf("parse live script: %w", err)
+	}
+	return page, nil
+}
+
+// SetDataStatus stores the function the queue and printers pages read for #data-status.
 // A nil function yields an empty string.
 func (s *Server) SetDataStatus(fn func() string) {
 	s.dataStatus = fn
@@ -100,6 +118,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/queue", s.handleQueue)
+	mux.HandleFunc("/printers", s.handlePrinters)
 	mux.HandleFunc("/smart-queue", s.handleSmartQueue)
 	mux.HandleFunc("/cancel-job", s.handleCancelJob)
 	mux.HandleFunc("/prioritize-job", s.handlePrioritizeJob)
