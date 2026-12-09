@@ -44,8 +44,14 @@ type printerCard struct {
 	Overlay         string
 }
 
+// readyConfirmKey marks the refresh started by a successful ready post.
+// The value is the confirm generation that refresh has to publish.
+type readyConfirmKey struct{}
+
 type printersView struct {
 	HTML string
+	// commit is set when this view may replace the hub's printers view.
+	commit bool
 }
 
 func (s *Server) handlePrinters(w http.ResponseWriter, r *http.Request) {
@@ -118,12 +124,13 @@ func (s *Server) handlePrinterReady(w http.ResponseWriter, r *http.Request) {
 		redirectPrinters(w, r, "Failed to update printer ready: "+err.Error())
 		return
 	}
+	gen := s.readyGen.Add(1)
 	redirectPrinters(w, r, "")
 	if s.hub != nil {
 		go func() { //nolint:gosec // G118: request context is already done; a child stores a false load error and drops open sockets
 			refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			s.hub.Refresh(refreshCtx)
+			s.hub.Refresh(context.WithValue(refreshCtx, readyConfirmKey{}, gen))
 		}()
 	}
 }
@@ -142,37 +149,50 @@ func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) 
 
 // BuildPrintersView reads the store and returns the live fragment.
 // It stops at the first collection error. GetPrintJobTelemetry is the cache read.
+// A canceled build does not replace the kept articles. A build that read printers
+// before the latest successful confirm does not either. The ready-post refresh
+// finishes matching after its deadline once that read saw the posted confirm.
 func (s *Server) BuildPrintersView(ctx context.Context) printersView {
+	observed := s.readyGen.Load()
 	printers, err := s.client.GetPrinters(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch printers", "error", err)
-		s.forgetArticles()
-		return s.printersBanner("Failed to load printers: " + err.Error())
+		return s.printersReadError(ctx, "Failed to load printers: "+err.Error())
 	}
 	slots, err := s.client.GetPrinterSlots(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch printer slots", "error", err)
-		return s.printersKeptOrBanner("Failed to load printer slots: " + err.Error())
+		return s.printersReadError(ctx, "Failed to load printer slots: "+err.Error())
 	}
 	materials, err := s.client.GetMaterials(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch materials", "error", err)
-		return s.printersKeptOrBanner("Failed to load materials: " + err.Error())
+		return s.printersReadError(ctx, "Failed to load materials: "+err.Error())
 	}
 	variants, err := s.client.GetMaterialVariants(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch material variants", "error", err)
-		return s.printersKeptOrBanner("Failed to load material variants: " + err.Error())
+		return s.printersReadError(ctx, "Failed to load material variants: "+err.Error())
 	}
 	pending, err := s.client.GetPrintJobs(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch print jobs", "error", err)
-		return s.printersJobFailure(printers, err)
+		if ctx.Err() != nil {
+			return printersView{}
+		}
+		return s.printersJobFailure(ctx, printers, err, observed)
 	}
 	active, err := s.client.GetActivePrintJobs(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch active print jobs", "error", err)
-		return s.printersJobFailure(printers, err)
+		if ctx.Err() != nil {
+			return printersView{}
+		}
+		return s.printersJobFailure(ctx, printers, err, observed)
+	}
+	detached := s.readyPostCurrent(ctx, observed)
+	if ctx.Err() != nil && !detached {
+		return printersView{}
 	}
 
 	sortPrinters(printers)
@@ -190,12 +210,16 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	var nextPlan *smartqueue.Plan
 	var groups []smartqueue.PlanGroup
 	var banner string
+	matchCtx := ctx
+	if detached {
+		matchCtx = context.WithoutCancel(ctx)
+	}
 	if plan != nil && plan.Enabled {
 		nextPlan = plan
 		banner = plan.Err
 	} else {
 		var matchErr error
-		groups, matchErr = s.previewGroups(ctx, printers, slots, pending, active)
+		groups, matchErr = s.previewGroups(matchCtx, printers, slots, pending, active)
 		if matchErr != nil {
 			banner = "Failed to match print jobs: " + matchErr.Error()
 			groups = nil
@@ -213,8 +237,12 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		}
 		cards = append(cards, s.printerCard(ctx, printer, active, next, variantsByID, materialsByID))
 	}
+	view := s.renderPrinterCards(banner, cards)
+	if !s.keepSnapshot(ctx, observed, detached) {
+		return view
+	}
 	s.storeArticles(cards)
-	return s.renderPrinterCards(banner, cards)
+	return commitPrinters(view)
 }
 
 func (s *Server) printersBanner(banner string) printersView {
@@ -235,14 +263,47 @@ func (s *Server) printersKeptOrBanner(banner string) printersView {
 	return s.printersBanner(banner)
 }
 
-func (s *Server) printersJobFailure(printers []printago.Printer, cause error) printersView {
-	banner := "Failed to load print jobs: " + cause.Error()
-	if cards, ok := s.storedArticles(); ok {
-		return s.renderPrinterCards(banner, cards)
+func (s *Server) printersReadError(ctx context.Context, banner string) printersView {
+	if ctx.Err() != nil {
+		return printersView{}
 	}
-	cards := degradedPrinterCards(printers)
-	s.storeArticles(cards)
-	return s.renderPrinterCards(banner, cards)
+	return commitPrinters(s.printersKeptOrBanner(banner))
+}
+
+func (s *Server) printersJobFailure(ctx context.Context, printers []printago.Printer, cause error, observed uint64) printersView {
+	banner := "Failed to load print jobs: " + cause.Error()
+	cards, kept := s.storedArticles()
+	if !kept {
+		cards = degradedPrinterCards(printers)
+	}
+	view := s.renderPrinterCards(banner, cards)
+	if !s.keepSnapshot(ctx, observed, false) {
+		return view
+	}
+	if !kept {
+		s.storeArticles(cards)
+	}
+	return commitPrinters(view)
+}
+
+func (s *Server) readyPostCurrent(ctx context.Context, observed uint64) bool {
+	gen, ok := ctx.Value(readyConfirmKey{}).(uint64)
+	return ok && gen == observed && s.readyGen.Load() == observed
+}
+
+func (s *Server) keepSnapshot(ctx context.Context, observed uint64, detached bool) bool {
+	if s.readyGen.Load() != observed {
+		return false
+	}
+	if ctx.Err() != nil && !detached {
+		return false
+	}
+	return true
+}
+
+func commitPrinters(view printersView) printersView {
+	view.commit = true
+	return view
 }
 
 func (s *Server) storeArticles(cards []printerCard) {
@@ -259,13 +320,6 @@ func (s *Server) storedArticles() ([]printerCard, bool) {
 		return nil, false
 	}
 	return append([]printerCard(nil), s.lastArticles...), true
-}
-
-func (s *Server) forgetArticles() {
-	s.articlesMu.Lock()
-	defer s.articlesMu.Unlock()
-	s.articlesSet = false
-	s.lastArticles = nil
 }
 
 func sortPrinters(printers []printago.Printer) {

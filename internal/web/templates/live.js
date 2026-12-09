@@ -128,6 +128,17 @@ function fieldValue(form, name) {
     return null;
 }
 
+function restoreReadyCheckbox(form) {
+    var ready = fieldValue(form, "ready");
+    if (ready !== "on" && ready !== "off") return;
+    var els = form.elements;
+    for (var i = 0; i < els.length; i++) {
+        if (String(els[i].type || "").toLowerCase() !== "checkbox") continue;
+        els[i].checked = ready === "off";
+        return;
+    }
+}
+
 function formBody(form) {
     var parts = [];
     var els = form.elements;
@@ -164,6 +175,7 @@ document.onsubmit = function (ev) {
         if (res.status === 422) {
             return res.text().then(function (text) {
                 liveSetActionError(text);
+                restoreReadyCheckbox(form);
             });
         }
         if (res.status === 204) {

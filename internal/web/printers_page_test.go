@@ -262,26 +262,31 @@ func TestPrintersPageCatalogLoadError(t *testing.T) {
 		})
 	}
 
-	t.Run("printer error drops previous", func(t *testing.T) {
+	t.Run("printer error keeps previous", func(t *testing.T) {
 		const keptURI = "https://cdn.example/kept.png"
 		api := newRunningClient(runningJob("printing", keptURI, ""), nil)
 		srv := newPrintersServer(t, api)
 		page := renderPrinters(t, srv)
-		if !strings.Contains(page, keptURI) {
+		article := articleByID(t, page, "printer-p-run")
+		if !strings.Contains(article, keptURI) {
 			t.Fatalf("first view dropped the thumbnail:\n%s", page)
 		}
+		api.printers[0].Name = "Renamed"
 		api.printersErr = errors.New("disk full")
 		page = renderPrinters(t, srv)
-		assertCatalogBanner(t, page, "Failed to load printers: disk full")
-		if strings.Contains(page, keptURI) {
-			t.Fatalf("printer error kept the previous view:\n%s", page)
+		assertBannerTexts(t, page, "Failed to load printers: disk full")
+		if articleByID(t, page, "printer-p-run") != article {
+			t.Fatalf("printer error replaced the previous article:\n%s", page)
+		}
+		if strings.Contains(page, "Renamed") {
+			t.Fatalf("printer error rebuilt the printer:\n%s", page)
 		}
 		api.printersErr = nil
 		api.slotsErr = errors.New("disk full")
 		page = renderPrinters(t, srv)
-		assertCatalogBanner(t, page, "Failed to load printer slots: disk full")
-		if strings.Contains(page, "<article") || strings.Contains(page, keptURI) {
-			t.Fatalf("printer error left articles for the next getter error:\n%s", page)
+		assertBannerTexts(t, page, "Failed to load printer slots: disk full")
+		if articleByID(t, page, "printer-p-run") != article || !strings.Contains(page, keptURI) {
+			t.Fatalf("slots error after a printer error dropped the previous article:\n%s", page)
 		}
 	})
 

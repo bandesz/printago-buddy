@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -45,6 +46,9 @@ type Server struct {
 	articlesMu   sync.Mutex
 	lastArticles []printerCard
 	articlesSet  bool
+	// readyGen advances after each successful confirm. A printers build records
+	// the value it observed when it read printers.
+	readyGen atomic.Uint64
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any

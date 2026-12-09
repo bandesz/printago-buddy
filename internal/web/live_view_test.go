@@ -600,6 +600,8 @@ type viewClient struct {
 	readyErr     error
 	readyCalls   []printerReadyCall
 	onJobs       func(context.Context)
+	onActive     func(context.Context)
+	onGroup      func(context.Context)
 }
 
 // printerReadyCall is one ConfirmPrinterReady invocation.
@@ -699,6 +701,18 @@ func (c *viewClient) setJobsHook(fn func(context.Context)) {
 	c.mu.Unlock()
 }
 
+func (c *viewClient) setActiveHook(fn func(context.Context)) {
+	c.mu.Lock()
+	c.onActive = fn
+	c.mu.Unlock()
+}
+
+func (c *viewClient) setGroupHook(fn func(context.Context)) {
+	c.mu.Lock()
+	c.onGroup = fn
+	c.mu.Unlock()
+}
+
 func (c *viewClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
 	c.record("get-jobs")
 	c.mu.Lock()
@@ -721,8 +735,14 @@ func (c *viewClient) GetPrintJobsByStatus(context.Context, string) ([]printago.P
 	return nil, nil
 }
 
-func (c *viewClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+func (c *viewClient) GetActivePrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
 	c.record("get-active-jobs")
+	c.mu.Lock()
+	hook := c.onActive
+	c.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	if c.activeJobsErr != nil {
 		return c.activeJobs, c.activeJobsErr
 	}
@@ -777,6 +797,12 @@ func (c *viewClient) UpdateStoreSettings(context.Context, printago.StoreSettings
 }
 
 func (c *viewClient) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	c.mu.Lock()
+	hook := c.onGroup
+	c.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "group-matching")

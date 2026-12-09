@@ -105,7 +105,10 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 // A read that started earlier does not replace a view committed by a read that started later.
 // A queue-only commit does not discard an older printers result or advance the printers sequence.
 // A socket that is already writing keeps the new diff behind bytes already in flight.
-// A canceled read leaves that view in place. When both reads are canceled, Refresh broadcasts nothing.
+// A canceled read leaves that view in place, unless it is the ready-post refresh
+// that already read the posted confirm: that refresh finishes matching and may commit.
+// A printers view read before the latest successful confirm does not commit.
+// When both reads are canceled, Refresh broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -123,9 +126,9 @@ func (h *Hub) Refresh(ctx context.Context) {
 	printersOK := false
 	if ctx.Err() == nil {
 		built := h.server.BuildPrintersView(ctx)
-		printersOK = ctx.Err() == nil
-		if printersOK {
+		if built.commit {
 			nextPrinters = parsePrintersLive(built.HTML)
+			printersOK = true
 		}
 	}
 	if !queueOK && !printersOK {

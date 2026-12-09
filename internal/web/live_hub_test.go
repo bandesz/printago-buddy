@@ -136,6 +136,180 @@ func TestPrintersLiveSnapshot(t *testing.T) {
 	})
 }
 
+func TestReadyRefresh(t *testing.T) {
+	t.Run("older read does not replace posted ready", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", "https://cdn.example/pending.png", "")}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, frames)
+		assertReadyToggle(t, opening.HTML, readyToggleID, false)
+		api.mu.Lock()
+		for i := range api.printers {
+			if api.printers[i].ID == readyToggleID {
+				api.printers[i].Tags = []string{"buddy"}
+			}
+		}
+		api.mu.Unlock()
+
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		entered := make(chan struct{})
+		var blockNext atomic.Bool
+		blockNext.Store(true)
+		api.setGroupHook(func(context.Context) {
+			if !blockNext.CompareAndSwap(true, false) {
+				return
+			}
+			close(entered)
+			<-release
+		})
+
+		olderDone := make(chan struct{})
+		go func() {
+			fx.hub.Refresh(context.Background())
+			close(olderDone)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not reach group matching")
+		}
+
+		postPrinterReadyOK(t, fx)
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "upsert" || got[0].ID != readyToggleID {
+			t.Fatalf("frames = %#v, want one upsert for %s", got, readyToggleID)
+		}
+		assertReadyToggle(t, got[0].HTML, readyToggleID, true)
+		if strings.Contains(got[0].HTML, "Failed to match print jobs") {
+			t.Fatalf("ready refresh published an aborted match:\n%s", got[0].HTML)
+		}
+		if calls := groupMatchingCalls(api); calls != 2 {
+			t.Fatalf("group-matching calls = %d, want the opening read and the ready-post refresh", calls)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-olderDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not finish")
+		}
+		expectQuiet(t, frames)
+		fx.hub.mu.Lock()
+		html := ""
+		if fx.hub.printers != nil {
+			html = fx.hub.printers.HTML
+		}
+		fx.hub.mu.Unlock()
+		assertReadyToggle(t, html, readyToggleID, true)
+
+		api.setGroupHook(nil)
+		api.printersErr = errors.New("disk full")
+		kept := fx.hub.server.BuildPrintersView(context.Background())
+		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") {
+			t.Fatalf("kept view = %s, want the printer-load banner", kept.HTML)
+		}
+		assertReadyToggle(t, articleByID(t, kept.HTML, "printer-"+readyToggleID), readyToggleID, true)
+	})
+
+	t.Run("canceled build is not kept", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, frames)
+		if !strings.Contains(opening.HTML, "Idle") {
+			t.Fatalf("opening = %s, want Idle", opening.HTML)
+		}
+
+		api.mu.Lock()
+		for i := range api.printers {
+			if api.printers[i].ID == readyToggleID {
+				api.printers[i].Name = "Renamed"
+				api.printers[i].ConfirmedReady = true
+			}
+		}
+		api.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		api.setActiveHook(func(context.Context) { cancel() })
+		fx.hub.Refresh(ctx)
+		expectQuiet(t, frames)
+		fx.hub.mu.Lock()
+		html := ""
+		if fx.hub.printers != nil {
+			html = fx.hub.printers.HTML
+		}
+		fx.hub.mu.Unlock()
+		if !strings.Contains(html, "Idle") || strings.Contains(html, "Renamed") {
+			t.Fatalf("hub printers = %s, want the view from before the canceled build", html)
+		}
+
+		api.setActiveHook(nil)
+		api.printersErr = errors.New("disk full")
+		kept := fx.hub.server.BuildPrintersView(context.Background())
+		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") {
+			t.Fatalf("kept view = %s, want the printer-load banner", kept.HTML)
+		}
+		if !strings.Contains(kept.HTML, "Idle") || strings.Contains(kept.HTML, "Renamed") || !strings.Contains(kept.HTML, `id="printer-`+readyToggleID+`"`) {
+			t.Fatalf("canceled build became the kept articles:\n%s", kept.HTML)
+		}
+	})
+
+	t.Run("ready post finishes matching after cancel", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", "https://cdn.example/pending.png", "")}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, frames)
+		assertReadyToggle(t, opening.HTML, readyToggleID, false)
+
+		api.mu.Lock()
+		for i := range api.printers {
+			if api.printers[i].ID == readyToggleID {
+				api.printers[i].ConfirmedReady = true
+				api.printers[i].Tags = []string{"buddy"}
+			}
+		}
+		api.mu.Unlock()
+		gen := fx.hub.server.readyGen.Add(1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = context.WithValue(ctx, readyConfirmKey{}, gen)
+		api.setGroupHook(func(context.Context) { cancel() })
+
+		fx.hub.Refresh(ctx)
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "upsert" || got[0].ID != readyToggleID {
+			t.Fatalf("frames = %#v, want the posted checkbox", got)
+		}
+		if strings.Contains(got[0].HTML, "Failed to match print jobs") {
+			t.Fatalf("ready refresh published an aborted match:\n%s", got[0].HTML)
+		}
+		assertReadyToggle(t, got[0].HTML, readyToggleID, true)
+
+		api.setGroupHook(nil)
+		api.printersErr = errors.New("disk full")
+		kept := fx.hub.server.BuildPrintersView(context.Background())
+		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") || !strings.Contains(kept.HTML, "checked") {
+			t.Fatalf("canceled ready refresh was not the kept articles:\n%s", kept.HTML)
+		}
+		assertReadyToggle(t, articleByID(t, kept.HTML, "printer-"+readyToggleID), readyToggleID, true)
+	})
+}
+
+func groupMatchingCalls(api *viewClient) int {
+	n := 0
+	for _, call := range api.callList() {
+		if call == "group-matching" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 	t.Run("next and last", func(t *testing.T) {
 		api := &viewClient{printers: []printago.Printer{
