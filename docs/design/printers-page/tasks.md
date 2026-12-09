@@ -87,7 +87,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The refresh loop, `DataStatusText`, HTML
 
 ### Task 1.6: Refresh active jobs and count them toward stale
-**Status:** in progress
+**Status:** done — `5e883e0` (+ review fixes: `74164a2`)
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 11
@@ -105,7 +105,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Telemetry, HTML
 
 ### Task 1.7: Cache the latest telemetry sample
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/types.go`, `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
