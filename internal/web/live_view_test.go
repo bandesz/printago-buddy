@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
@@ -585,6 +586,16 @@ type viewClient struct {
 	materialsErr  error
 	variantsErr   error
 	partErr       error
+	// groupResult is returned when groupScript is empty.
+	groupResult  printago.GroupMatchingResult
+	groupErr     error
+	groupScript  []printago.GroupMatchingResult
+	groupIDs     [][]string
+	groupLimit   time.Duration
+	groupLimited bool
+	troubleByID  map[string]printago.MatchingTroubleshootResult
+	troubleErr   error
+	troubleIDs   []string
 }
 
 func (c *viewClient) callList() []string {
@@ -710,14 +721,59 @@ func (c *viewClient) UpdateStoreSettings(context.Context, printago.StoreSettings
 	return nil
 }
 
-func (c *viewClient) GroupMatching(context.Context, []string) (printago.GroupMatchingResult, error) {
-	c.record("group-matching")
-	return printago.GroupMatchingResult{}, nil
+func (c *viewClient) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "group-matching")
+	c.groupIDs = append(c.groupIDs, append([]string(nil), ids...))
+	if !c.groupLimited {
+		if deadline, ok := ctx.Deadline(); ok {
+			c.groupLimit = time.Until(deadline)
+			c.groupLimited = true
+		}
+	}
+	if len(c.groupScript) > 0 {
+		result := c.groupScript[0]
+		c.groupScript = c.groupScript[1:]
+		return result, nil
+	}
+	return c.groupResult, c.groupErr
 }
 
-func (c *viewClient) MatchingTroubleshoot(context.Context, string) (printago.MatchingTroubleshootResult, error) {
-	c.record("troubleshoot")
-	return printago.MatchingTroubleshootResult{}, nil
+func (c *viewClient) groupIDCalls() [][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([][]string, len(c.groupIDs))
+	for i, ids := range c.groupIDs {
+		out[i] = append([]string(nil), ids...)
+	}
+	return out
+}
+
+func (c *viewClient) groupDeadline() (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.groupLimit, c.groupLimited
+}
+
+func (c *viewClient) MatchingTroubleshoot(_ context.Context, id string) (printago.MatchingTroubleshootResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "troubleshoot")
+	c.troubleIDs = append(c.troubleIDs, id)
+	if c.troubleErr != nil {
+		return printago.MatchingTroubleshootResult{}, c.troubleErr
+	}
+	if c.troubleByID == nil {
+		return printago.MatchingTroubleshootResult{}, nil
+	}
+	return c.troubleByID[id], nil
+}
+
+func (c *viewClient) troubleshootIDCalls() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.troubleIDs...)
 }
 
 func (c *viewClient) RunQueue(context.Context) error {

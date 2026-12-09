@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -36,6 +37,11 @@ type Server struct {
 	printersTmpl *template.Template
 	hub          *Hub
 	dataStatus   func() string
+	matchMu      sync.Mutex
+	matchKey     string
+	matchGroups  []smartqueue.PlanGroup
+	matchErr     error
+	matchSet     bool
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any

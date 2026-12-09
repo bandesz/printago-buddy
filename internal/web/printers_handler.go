@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -63,7 +65,8 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		slog.Error("web: failed to fetch printers", "error", err)
 		return s.printersBanner("Failed to load printers: " + err.Error())
 	}
-	if _, err = s.client.GetPrinterSlots(ctx); err != nil {
+	slots, err := s.client.GetPrinterSlots(ctx)
+	if err != nil {
 		slog.Error("web: failed to fetch printer slots", "error", err)
 		return s.printersBanner("Failed to load printer slots: " + err.Error())
 	}
@@ -106,12 +109,22 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 
 	plan := s.currentPlan()
 	var nextPlan *smartqueue.Plan
+	var groups []smartqueue.PlanGroup
 	var banner string
 	if plan != nil && plan.Enabled {
 		nextPlan = plan
 		banner = plan.Err
+	} else {
+		var matchErr error
+		groups, matchErr = s.previewGroups(ctx, printers, slots, pending, active)
+		if matchErr != nil {
+			banner = "Failed to match print jobs: " + matchErr.Error()
+			groups = nil
+		} else if plan != nil {
+			banner = plan.Err
+		}
 	}
-	nextByPrinter := NextJobs(printers, pending, active, nextPlan, nil)
+	nextByPrinter := NextJobs(printers, pending, active, nextPlan, groups)
 
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
@@ -193,4 +206,252 @@ func (s *Server) renderPrintersTemplate(name string, data any) string {
 		return ""
 	}
 	return strings.TrimSpace(buf.String())
+}
+
+type previewKey struct {
+	Jobs     []string            `json:"jobs"`
+	Printers []previewKeyPrinter `json:"printers"`
+}
+
+type previewKeyPrinter struct {
+	ID    string           `json:"id"`
+	Tags  []string         `json:"tags"`
+	Slots []previewKeySlot `json:"slots"`
+}
+
+type previewKeySlot struct {
+	ID       string `json:"id"`
+	Material string `json:"material"`
+	Variant  string `json:"variant"`
+}
+
+func (s *Server) previewGroups(ctx context.Context, printers []printago.Printer, slots []printago.PrinterSlot, pending, active []printago.PrintJob) ([]smartqueue.PlanGroup, error) {
+	key, ids, ok := previewMatchKey(printers, slots, pending, active)
+	if !ok {
+		return nil, nil
+	}
+	if groups, hit, err := s.cachedPreview(key); hit {
+		return groups, err
+	}
+	groups, err := s.fetchPreviewGroups(ctx, ids)
+	if err != nil {
+		slog.Error("web: failed to match print jobs", "error", err)
+		groups = nil
+	}
+	s.storePreview(key, groups, err)
+	return groups, err
+}
+
+func (s *Server) cachedPreview(key string) ([]smartqueue.PlanGroup, bool, error) {
+	s.matchMu.Lock()
+	defer s.matchMu.Unlock()
+	if !s.matchSet || s.matchKey != key {
+		return nil, false, nil
+	}
+	return s.matchGroups, true, s.matchErr
+}
+
+func (s *Server) storePreview(key string, groups []smartqueue.PlanGroup, err error) {
+	s.matchMu.Lock()
+	defer s.matchMu.Unlock()
+	s.matchKey = key
+	s.matchSet = true
+	s.matchErr = err
+	if err != nil {
+		s.matchGroups = nil
+		return
+	}
+	s.matchGroups = groups
+}
+
+func (s *Server) fetchPreviewGroups(ctx context.Context, ids []string) ([]smartqueue.PlanGroup, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	result, err := s.client.GroupMatching(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if result.Truncated {
+		retry, retryErr := s.client.GroupMatching(ctx, missingGroupIDs(ids, result.Groups))
+		if retryErr != nil {
+			return nil, retryErr
+		}
+		if retry.Truncated {
+			return nil, errors.New("group matching truncated")
+		}
+		result.Groups = append(result.Groups, retry.Groups...)
+	}
+	return convertMatchGroups(ctx, s.client, result.Groups)
+}
+
+func previewMatchKey(printers []printago.Printer, slots []printago.PrinterSlot, pending, active []printago.PrintJob) (string, []string, bool) {
+	ids := parentlessJobIDs(pending)
+	idle := idlePrinterList(printers, active)
+	if len(ids) == 0 || len(idle) == 0 {
+		return "", nil, false
+	}
+	byPrinter := slotsByPrinter(slots)
+	keyPrinters := make([]previewKeyPrinter, 0, len(idle))
+	for _, printer := range idle {
+		keyPrinters = append(keyPrinters, previewKeyPrinter{
+			ID:    printer.ID,
+			Tags:  sortedCopy(printer.Tags),
+			Slots: keySlots(byPrinter[printer.ID]),
+		})
+	}
+	raw, err := json.Marshal(previewKey{Jobs: ids, Printers: keyPrinters})
+	if err != nil {
+		return "", nil, false
+	}
+	return string(raw), ids, true
+}
+
+func parentlessJobIDs(pending []printago.PrintJob) []string {
+	ids := make([]string, 0, len(pending))
+	for _, job := range pending {
+		if parentSet(job) {
+			continue
+		}
+		ids = append(ids, job.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func idlePrinterList(printers []printago.Printer, active []printago.PrintJob) []printago.Printer {
+	idle := make([]printago.Printer, 0, len(printers))
+	for _, printer := range printers {
+		if printer.IsOnline && CurrentJob(printer, active) == nil {
+			idle = append(idle, printer)
+		}
+	}
+	slices.SortFunc(idle, func(a, b printago.Printer) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return idle
+}
+
+func slotsByPrinter(slots []printago.PrinterSlot) map[string][]printago.PrinterSlot {
+	out := make(map[string][]printago.PrinterSlot)
+	for _, slot := range slots {
+		out[slot.PrinterID] = append(out[slot.PrinterID], slot)
+	}
+	return out
+}
+
+func sortedCopy(tags []string) []string {
+	out := append([]string{}, tags...)
+	slices.Sort(out)
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func keySlots(slots []printago.PrinterSlot) []previewKeySlot {
+	ordered := append([]printago.PrinterSlot(nil), slots...)
+	slices.SortFunc(ordered, func(a, b printago.PrinterSlot) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	out := make([]previewKeySlot, 0, len(ordered))
+	for _, slot := range ordered {
+		out = append(out, previewKeySlot{
+			ID:       slot.ID,
+			Material: derefStr(slot.MaterialID),
+			Variant:  derefStr(slot.VariantID),
+		})
+	}
+	return out
+}
+
+func derefStr(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func missingGroupIDs(ids []string, groups []printago.MatchGroup) []string {
+	seen := make(map[string]struct{})
+	for _, group := range groups {
+		for _, id := range group.MemberPrintJobIDs {
+			seen[id] = struct{}{}
+		}
+	}
+	missing := make([]string, 0)
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	return missing
+}
+
+func convertMatchGroups(ctx context.Context, client printago.ClientInterface, groups []printago.MatchGroup) ([]smartqueue.PlanGroup, error) {
+	out := make([]smartqueue.PlanGroup, 0, len(groups))
+	for _, group := range groups {
+		var checks map[string][]smartqueue.Check
+		if needsTroubleshoot(group.Printers) {
+			trouble, err := client.MatchingTroubleshoot(ctx, group.RepresentativePrintJobID)
+			if err != nil {
+				return nil, err
+			}
+			checks = convertTroubleChecks(trouble)
+		}
+		out = append(out, smartqueue.PlanGroup{
+			MemberIDs:        group.MemberPrintJobIDs,
+			RepresentativeID: group.RepresentativePrintJobID,
+			Verdicts:         convertVerdicts(group.Printers),
+			Checks:           checks,
+		})
+	}
+	return out, nil
+}
+
+func needsTroubleshoot(printers []printago.MatchPrinterVerdict) bool {
+	for _, printer := range printers {
+		if printer.FirstFailedCheck == "tags-match" {
+			return true
+		}
+	}
+	return false
+}
+
+func convertVerdicts(printers []printago.MatchPrinterVerdict) []smartqueue.Verdict {
+	out := make([]smartqueue.Verdict, len(printers))
+	for i, printer := range printers {
+		out[i] = smartqueue.Verdict{
+			PrinterID:        printer.PrinterID,
+			Matched:          printer.Matched,
+			Compatible:       printer.Compatible,
+			FirstFailedCheck: printer.FirstFailedCheck,
+		}
+	}
+	return out
+}
+
+func convertTroubleChecks(result printago.MatchingTroubleshootResult) map[string][]smartqueue.Check {
+	checks := make(map[string][]smartqueue.Check, len(result.Printers))
+	for _, printer := range result.Printers {
+		converted := make([]smartqueue.Check, len(printer.Checks))
+		for i, check := range printer.Checks {
+			comparisons := make([]smartqueue.Comparison, len(check.Comparisons))
+			for j, comparison := range check.Comparisons {
+				comparisons[j] = smartqueue.Comparison{
+					Key:         comparison.Key,
+					Requirement: comparison.Requirement,
+					Matched:     comparison.Matched,
+				}
+			}
+			converted[i] = smartqueue.Check{
+				Code:        check.Code,
+				Passed:      check.Passed,
+				Comparisons: comparisons,
+			}
+		}
+		checks[printer.PrinterID] = converted
+	}
+	return checks
 }
