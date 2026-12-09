@@ -125,7 +125,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Colour, overlay copy, the printers page
 
 ## Batch 2: Block decision
-**Status:** in progress
+**Status:** done
 **Scope:** Pure functions. Excludes: HTTP routes and templates.
 
 ### Task 2.1: Classify a printer and format progress
@@ -165,7 +165,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Calling group matching, the printers page
 
 ### Task 2.3: Choose the current job and the next job
-**Status:** in progress
+**Status:** done — `ae04efa`
 - Files: Create `internal/web/printers_next.go`, `internal/web/printers_next_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -187,11 +187,11 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: HTTP, group-matching retries
 
 ## Batch 3: Printers page
-**Status:** pending
+**Status:** in progress
 **Scope:** Nav, `/printers`, the ready post, the printers socket, and the HTML tests for every flow. Excludes: changing `Edges` or which jobs `GetPrintJobs` returns.
 
 ### Task 3.1: Nav, empty page, printer load failure, name order
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/base.html`, `internal/web/templates/queue.html`, `internal/web/server.go`, Create `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, Modify `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 9 steps 1 and 2
