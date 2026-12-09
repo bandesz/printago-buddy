@@ -30,7 +30,7 @@ New route. Compatibility: **new**.
 
 The server upgrades that request to a WebSocket. The browser sends no text frames. The server ignores any text frame it receives. The first server frame is a `snapshot`, and it is the same view a `GET /queue` would render at that moment.
 
-`page` any value other than `queue`, including `printers`: `400` and body `unknown page`, with no upgrade.
+`page=queue` is this socket. `page=printers` is specified by [printers-page](../printers-page/). Any other value is `400` and body `unknown page`, with no upgrade.
 
 A GET that does not ask to upgrade: `400`.
 
@@ -48,7 +48,7 @@ The server sends a `snapshot`, and does not send `upsert` or `remove`, when any 
 
 Valid: after the upgrade the first frame is `{"type":"snapshot","html":"<div id=\"queue-live\">…</div>"}`.
 
-Invalid: `GET /live?page=printers` returns `400` with body `unknown page`.
+Invalid: `GET /live?page=other` returns `400` with body `unknown page`.
 
 `#live-status` is `Live` after the first `snapshot` is applied, and `Reconnecting…` when a socket that had opened then closes. Until the first open, it stays `Connecting…`. The script connects again after 1s, then 2s, then 4s, then every 15s. When the document becomes visible, or on `pageshow`, it connects immediately if the socket is not open. A `204` does not change the table. The following socket frame does.
 

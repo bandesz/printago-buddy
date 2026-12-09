@@ -210,7 +210,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
   - The first frames on an accepted socket are the `snapshot`, then `{"type":"data-status","text":""}` or the stale text when that is current
   - A later text change sends one `data-status` frame and does not send `snapshot`, `upsert`, or `remove`
   - A row change and a text change in one refresh send the row frames and one `data-status` frame
-  - `GET /live?page=printers` is still `400` with body `unknown page`
+  - `GET /live?page=printers` is still `400` with body `unknown page` (superseded by [printers-page](../printers-page/), which accepts that page)
 - Out of scope: `AGENTS.md`
 - Domain skills: none
 

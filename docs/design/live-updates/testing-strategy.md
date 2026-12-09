@@ -28,7 +28,7 @@ The script functions in `architecture.md` are the ones the goja tests call, agai
 | Flow 10 step 2 | `TestLiveHubLoadErrorThenRecovery` |
 | Header absent still redirects | `TestSmartQueuePost`, `TestPrioritizePost`, `TestQueueHalfLife` |
 
-`TestLiveSocketSurvivesWriteTimeout` covers the 15-second silence rule on `GET /live`. `TestLivePageQuery` covers `page=printers`.
+`TestLiveSocketSurvivesWriteTimeout` covers the 15-second silence rule on `GET /live`. `TestLivePageQuery` covers an unknown page. [printers-page](../printers-page/) changes that unknown example from `page=printers` to `page=other`.
 
 Unit coverage lives in the batch 1 and batch 2 verify commands: session config, message classify, `Invalidate`, coalesce, `Diff`, the plan listener, and `PrinterStats`.
 

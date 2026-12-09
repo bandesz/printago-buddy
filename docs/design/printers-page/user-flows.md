@@ -9,31 +9,35 @@ Block markup, on every flow that renders a printer:
 - `#ready-{id}` is a checkbox. It is checked when `confirmedReady` is true. It is disabled only when `data-status` is `running`.
 - The article is 240×320 pixels. Its background is `#94a3b8` offline, `#2563eb` running, `#16a34a` ready, `#ea580c` unmatched, `#dc2626` error.
 
+`#live-status` and `#data-status` sit outside `#printers-live`. `#printers-live` contains `.error` when a banner is showing, then either `#printers-empty` or `#printers`.
+
 ## Flow 1: Open the printers page
 **Actor:** operator
-**Precondition:** the daemon is running and at least one printer exists
+**Precondition:** the daemon is running and the store has at least one printer
 **Steps:**
 1. Open `/printers`, or click **Printers** (`#nav-printers`, the first nav link) → the URL stays `/printers`, `#nav-printers` is active, and the **Print Queue** link is second.
-2. The page shows a heading `Printers` and `#printers`, a left-to-right wrap of the blocks, one per printer, ordered A–Z by name ignoring case, then by printer id.
-3. The page does not show `#last-refresh`, and its script does not call `location.reload()`.
-4. Updates after the first response are specified by a follow-up to [live-updates](../live-updates/), not by this design.
+2. The page shows a heading `Printers`, `#live-status` reading `Connecting…`, and `#data-status` with the store's current text (empty or `Data is stale`).
+3. `#printers-live` shows `#printers`, a left-to-right wrap of the blocks, one per printer, ordered A–Z by name ignoring case, then by printer id.
+4. The script does not call `location.reload()`. The socket URL is `/live?page=printers`.
+5. The socket connects → the first frame is a `snapshot` of `#printers-live`, the next frame is `data-status`, and `#live-status` reads `Live`. The document does not reload.
 **Error paths:**
-- Loading printers fails → Flow 9 step 2.
+- The socket never connects → the first paint stays, and `#live-status` stays `Connecting…`.
+- Loading printers has never succeeded → Flow 9 step 2.
 - The store has no printers → Flow 9 step 1.
 
 ## Flow 2: Printer running a job
 **Actor:** operator
-**Precondition:** the printer is online and its current job status is `printing`, `sending-to-printer`, or `paused`, and the latest telemetry event is absent or is not severity `error`
+**Precondition:** the printer is online and its current job status is `printing`, `sending-to-printer`, or `paused`, and the cached telemetry event is absent or is not severity `error`
 **Steps:**
 1. Open `/printers` → `#printer-{id}` has `data-status="running"`.
 2. The block shows `img.job-thumbnail` whose `src` is the job's `PreviewURI`. When that URI is empty, the block shows `.job-thumbnail-placeholder` and no `img`.
 3. The block shows that job's filament chips with the same classes as the queue page (`.material-list`, `.filament-chip`, `.material-name`).
-4. When the latest sample has a percent, `.progress` contains the whole-number percent (`42.5` → `43%`, clamped to `0%`–`100%`) and `.time-left` shows the remaining seconds as `1h 12m` (`4332`), `1h 0m` (`3600`), `1m` (`90`), `<1m` (`1`–`59`), or `0m` (`0` or negative).
+4. When the cached sample has a percent, `.progress` contains the whole-number percent (`42.5` → `43%`, clamped to `0%`–`100%`) and `.time-left` shows the remaining seconds as `1h 12m` (`4332`), `1h 0m` (`3600`), `1m` (`90`), `<1m` (`1`–`59`), or `0m` (`0` or negative).
 5. When the sample has a percent and `timeRemaining` is null, `.progress` is present and `.time-left` is absent.
-6. When the sample has no percent, `.progress` and `.time-left` are absent. The thumbnail and filaments stay.
+6. When the cache has no sample, or the sample has no percent, `.progress` and `.time-left` are absent. The thumbnail and filaments stay. There is no telemetry banner.
 7. `#ready-{id}` is disabled.
 **Error paths:**
-- Telemetry for this printer fails → Flow 9 step 4.
+- The active job body is missing → Flow 9 step 3 for this printer.
 
 ## Flow 3: Next job while smart queue is on
 **Actor:** operator
@@ -44,6 +48,7 @@ Block markup, on every flow that renders a printer:
 3. `#ready-{id}` is enabled. It is checked when `confirmedReady` is true and unchecked when it is false. The colour stays ready in both cases.
 **Error paths:**
 - The plan is enabled and has no assignment for this printer → Flow 5.
+- This request does not call group matching.
 
 ## Flow 4: Next job while smart queue is off
 **Actor:** operator
@@ -54,8 +59,9 @@ Block markup, on every flow that renders a printer:
 3. A printer that only partly matches the job's filaments has `data-status="unmatched"`.
 4. A job whose only failing tag comparison has key `build_plate_textured`, or whose only missing `user.tags` token is `build_plate_textured`, shows on that printer.
 5. A job that requires `&=build_plate_textured|nozzle_0.4` does not show on a printer that lacks `nozzle_0.4`.
+6. A second rebuild with the same match key does not call group matching again. The blocks stay as they were.
 **Error paths:**
-- Group matching or troubleshoot fails → `error-handling.md`. The idle printers render as Flow 5.
+- Group matching or troubleshoot fails → `.error` shows `Failed to match print jobs: ` plus the cause. The idle printers render as Flow 5. A later rebuild with the same match key does not call matching again and keeps that banner.
 
 ## Flow 5: No compatible job
 **Actor:** operator
@@ -73,35 +79,73 @@ Block markup, on every flow that renders a printer:
 
 ## Flow 7: Error
 **Actor:** operator
-**Precondition:** the printer is online, and its current job status is `failed` or the latest telemetry event has severity `error`
+**Precondition:** the printer is online, and its current job status is `failed` or the cached telemetry event has severity `error`
 **Steps:**
 1. Open `/printers` → `#printer-{id}` has `data-status="error"`.
 2. The block shows the current job's thumbnail and filament chips.
 3. `.error-overlay` covers the top of the thumbnail. Its text is the latest error event's message when that message is non-empty, otherwise the job's `errorMessage` when that is non-empty, otherwise `Error`.
-4. A paused job whose latest event is not severity `error` stays on Flow 2.
+4. A paused job whose latest cached event is not severity `error` stays on Flow 2.
 5. `#ready-{id}` is enabled.
 **Error paths:**
-- Telemetry fails and the job status is `failed` → the block stays error. The overlay uses the job's `errorMessage` or `Error`. The banner is Flow 9 step 4.
+- The cache has no event and the job status is `failed` → the block stays error. The overlay uses the job's `errorMessage` or `Error`.
 
 ## Flow 8: Ready toggle
 **Actor:** operator
 **Precondition:** on `/printers`, the printer's `data-status` is not `running`
 **Steps:**
-1. Activate `#ready-{id}` while it is unchecked → `POST /printers/ready` with `id` set to that printer id and `ready=on`. The browser lands on `/printers` and the checkbox is checked.
-2. Activate it while it is checked → the same post with `ready=off`. The browser lands on `/printers` and the checkbox is unchecked. `data-status` is unchanged.
-3. `#ready-{id}` on a running printer is disabled and does not submit.
-4. Printago rejects the update → the browser lands on `/printers?error=Failed%20to%20update%20printer%20ready%3A%20...` and `.error` shows `Failed to update printer ready: ` plus the cause. The checkbox stays as it was before the post.
+1. Activate `#ready-{id}` while it is unchecked → the script `POST`s `/printers/ready` with `X-Buddy-Inline: 1`, `id` set to that printer id, and `ready=on`. The response is `204`. The URL stays `/printers`.
+2. The next socket frame shows `#ready-{id}` checked. `data-status` is unchanged.
+3. Activate it while it is checked → the same post with `ready=off`, response `204`. The next frame shows the checkbox unchecked. `data-status` is unchanged.
+4. A printer refresh that still has the old `confirmedReady` does not flip the checkbox back. A later printer payload whose `confirmedReady` equals the posted value clears that hold. Later payloads then apply as stored.
+5. `#ready-{id}` on a running printer is disabled and does not submit.
+6. Printago rejects the update → the response is `422` and the body is `Failed to update printer ready: ` plus the cause. `.error` shows that text. The URL stays `/printers`. The checkbox stays as it was.
 **Error paths:**
-- `id` is not 24 lowercase alphanumeric characters → `303` to `/printers?error=invalid%20printer%20id`, and `.error` shows `invalid printer id`.
-- `ready` is neither `on` nor `off` → `303` to `/printers?error=invalid%20ready%20value`, and `.error` shows `invalid ready value`.
+- `id` is not 24 lowercase alphanumeric characters, with the inline header → `422` and the body `invalid printer id`. `.error` shows `invalid printer id`. The blocks stay.
+- `ready` is neither `on` nor `off`, with the inline header → `422` and the body `invalid ready value`. `.error` shows `invalid ready value`.
+- The same rejections without the header → `303` to `/printers?error=` with that text, and the following page shows it in `.error`.
+- A success without the header → `303` to `/printers`.
 - `GET /printers/ready` → `405` and the body `method not allowed`.
+- An action error stays in `.error` across later block upserts. A snapshot whose server banner is non-empty replaces it. A snapshot with no server banner puts the action error back. A later `204` clears it.
 
-## Flow 9: Empty and load failure
+## Flow 9: Empty and first load failure
 **Actor:** operator
 **Steps:**
-1. The store has no printers → `#printers-empty` says `No printers.` and `#printers` has no `article.printer`.
-2. Loading printers fails → `.error` shows `Failed to load printers: ` plus the cause, and there are no blocks.
-3. Loading print jobs fails → `.error` shows `Failed to load print jobs: ` plus the cause. Offline printers stay `offline`. A printer with a non-empty `printingJobId` is `running` with no thumbnail, no filaments, and no `.progress`. Any other online printer is `unmatched` with no thumbnail.
-4. Telemetry for one current job fails → `.error` shows `Failed to load print progress: ` plus the cause. That printer stays `running` when the job is not `failed` and the failure is the telemetry call. The thumbnail and filaments stay. `.progress` and `.time-left` are absent.
+1. The store has loaded printers and the list is empty → `#printers-empty` says `No printers.` and there is no `article.printer`.
+2. Printers have never loaded → `.error` shows `Failed to load printers: ` plus the cause, and there are no blocks.
+3. Pending jobs or active jobs have never loaded, and printers have loaded → `.error` shows `Failed to load print jobs: ` plus the cause. Offline printers stay `offline`. A printer with a non-empty `printingJobId` is `running` with no thumbnail, no filaments, and no `.progress`. Any other online printer is `unmatched` with no thumbnail.
+4. The telemetry cache has no sample for a running job → there is no added banner. The thumbnail and filaments stay. `.progress` and `.time-left` are absent.
+5. A later snapshot whose load succeeded → the load banner clears and the blocks follow Flows 2–7.
 **Error paths:**
-- Slots, materials, or variants fail → `.error` shows `Failed to load printer slots: `, `Failed to load materials: `, or `Failed to load material variants: ` plus the cause. There are no blocks.
+- Slots, materials, or variants have never loaded → `.error` shows the first of `Failed to load printer slots: `, `Failed to load materials: `, or `Failed to load material variants: ` plus the cause. There are no blocks. The view stops at that first error.
+- A previous printers view exists and a getter then returns an error → the blocks stay as last painted and `.error` shows that one line.
+- A refresh that fails after a collection has succeeded does not take steps 2 or 3. The getters return the last copy and Flow 11 applies.
+
+## Flow 10: A block changes while the page is open
+**Actor:** operator
+**Precondition:** `#live-status` is `Live`
+**Steps:**
+1. A printer entity sets `isOnline` false → that `#printer-{id}` becomes Flow 6. Other blocks and the scroll position stay.
+2. The plan assigns a pending job to an idle online printer → that block becomes Flow 3 and shows that job. The document does not reload.
+3. `printingJobId` points at a job whose status is `printing` → that block becomes Flow 2. `.progress` appears only after the telemetry cache has a percent, which can lag until the one-minute refresh.
+4. Printago deletes a printer → the frame removes `#printer-{id}`.
+5. Printago adds a printer → a frame inserts `#printer-{id}` in name order.
+**Error paths:**
+- The plan has an error and is still enabled → `.error` shows that error. Assignments stay on that plan's rows.
+
+## Flow 11: Stale store
+**Actor:** operator
+**Precondition:** `/printers` is open and the store has loaded the collections the queue stale line already requires
+**Steps:**
+1. A printers, slots, pending-job, or part-assignment clock is older than one minute, or a materials or variants clock is older than five minutes → `#data-status` reads `Data is stale`. The blocks stay. `#live-status` stays `Live`.
+2. After the first successful active-job refresh, that clock older than one minute does the same.
+3. A later refresh that leaves every counted clock inside its interval → `#data-status` is empty. Blocks that changed are updated.
+**Error paths:**
+- Telemetry older than one minute, with every other clock fresh → `#data-status` stays empty.
+
+## Flow 12: The socket drops
+**Actor:** operator
+**Precondition:** `/printers` was `Live`, then the socket closes
+**Steps:**
+1. The socket closes → `#live-status` reads `Reconnecting…`. The blocks stay as last painted.
+2. The socket connects again → a `snapshot` replaces `#printers-live` with the current blocks and server banner. `#live-status` reads `Live`.
+3. When that snapshot has no server banner, an action error from Flow 8 is put back into `#printers-live`.

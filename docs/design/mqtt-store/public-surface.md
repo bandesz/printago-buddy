@@ -22,7 +22,7 @@ Invalid result: there is no new invalid `GET /queue`.
 
 Existing socket. Compatibility: **additive**.
 
-`snapshot`, `upsert`, and `remove` stay as live-updates specifies them. `page=printers` is still `400` with body `unknown page`.
+`snapshot`, `upsert`, and `remove` stay as live-updates specifies them. `page=printers` is specified by [printers-page](../printers-page/). Any other unknown page is `400` with body `unknown page`.
 
 One new frame:
 
@@ -46,4 +46,4 @@ A `data-status` frame does not replace a row and does not clear or set `.error`.
 
 Valid: `{"type":"data-status","text":"Data is stale"}` shows that text and leaves `#job-{id}` in place.
 
-Invalid: `GET /live?page=printers` returns `400` with body `unknown page`.
+Invalid: `GET /live?page=other` returns `400` with body `unknown page`.

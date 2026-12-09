@@ -23,7 +23,7 @@ Domain skills: none.
 | Flow 5 step 1 | `TestQueuePageDataStatusEmptyQueue` |
 | Flow 5 step 2 | `TestStoreDataStatusStaleWhenClockExceedsInterval` and `TestQueuePageDataStatusStale` |
 
-`TestLivePageQuery` still covers `page=printers`. Existing live-updates form tests stay green.
+`TestLivePageQuery` covers an unknown page. [printers-page](../printers-page/) changes that unknown example from `page=printers` to `page=other`. Existing live-updates form tests stay green.
 
 ## Coverage
 

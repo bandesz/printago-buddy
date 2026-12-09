@@ -143,7 +143,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as `
 - UI flow: Flow 2, Flow 9, Flow 10
 - Verify: `go test ./internal/web/ -count=1 -run 'TestLiveHub|TestLivePageQuery|TestLiveSocketSurvivesWriteTimeout'`
 - Acceptance:
-  - `GET /live?page=printers` returns `400` and body `unknown page` and does not upgrade
+  - `GET /live?page=printers` returns `400` and body `unknown page` and does not upgrade (superseded by [printers-page](../printers-page/), which accepts that page)
   - `GET /live?page=queue` upgrades, and the first frame is a `snapshot` whose `html` contains `id="queue-live"`
   - The test changes the fake client's jobs and calls `Hub.Refresh`. A job added after connect produces an `upsert` or, when the table was empty, a `snapshot` that contains the new `#job-{id}`
   - When a view is already showing and `Refresh` then fails `GetPrintJobs`, the next frame is a `snapshot` whose banner is `Failed to load print jobs: ` plus the cause and whose rows are the previous rows

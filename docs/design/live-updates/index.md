@@ -52,7 +52,7 @@ The queue page stops reloading itself. Buddy keeps one MQTT session to Printago,
 
 ## Non-goals
 
-- No `/printers` page and no `page=printers` socket.
+- This design does not add the `/printers` page. `page=printers` is specified by [printers-page](../printers-page/).
 - No browser MQTT client and no slicer-progress subscription.
 - No change to smart queue assignment, reservations, half-life meaning, or poll interval.
 - No document reload when the iPad resumes. Resume is the socket reconnect in Flow 8.
