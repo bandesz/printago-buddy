@@ -280,7 +280,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.6: Ready toggle
-**Status:** in progress
+**Status:** done — `9b5539c`
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 8
@@ -301,7 +301,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.7: Job, catalog, and match failures
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 9 steps 3 and 5, match row in `error-handling.md`
