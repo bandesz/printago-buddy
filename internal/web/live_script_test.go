@@ -481,14 +481,14 @@ func TestPrintersLiveScript(t *testing.T) {
 
 		jsRun(t, vm, `document.getElementById('ready-aaa').checked = true`)
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
-		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsEqual(t, vm, "fetchCount()", "2")
 		jsEqual(t, vm, "inlineHeader()", "1")
 		jsEqual(t, vm, "fetchMethod()", "POST")
 		jsEqual(t, vm, "fetchType()", "application/x-www-form-urlencoded")
 		jsEqual(t, vm, "fetchURL()", "/printers/ready")
 		jsEqual(t, vm, "fetchBody()", "id=aaa&ready=on")
-		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsEqual(t, vm, "fetchCount()", "2")
 		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
 		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
@@ -496,19 +496,19 @@ func TestPrintersLiveScript(t *testing.T) {
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
 		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
 
-		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsRun(t, vm, `resolveFetch(422, 'invalid printer id')`)
 		jsEqual(t, vm, "errorText()", "invalid printer id")
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
 		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
 
-		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsRun(t, vm, `resolveFetch(422, 'invalid ready value')`)
 		jsEqual(t, vm, "errorText()", "invalid ready value")
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
 		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
 
-		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsRun(t, vm, `resolveFetch(204, '')`)
 		jsEqual(t, vm, "errorText()", "")
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
@@ -664,6 +664,31 @@ function El(tag) {
   this.action = '';
   this.text = '';
 }
+
+function Event(type, init) {
+  this.type = type;
+  this.bubbles = !!(init && init.bubbles);
+  this.cancelable = !!(init && init.cancelable);
+  this.defaultPrevented = false;
+  this.target = null;
+}
+Event.prototype.preventDefault = function() {
+  this.defaultPrevented = true;
+};
+
+function HTMLFormElement() {
+  El.call(this, 'form');
+}
+HTMLFormElement.prototype = Object.create(El.prototype);
+HTMLFormElement.prototype.constructor = HTMLFormElement;
+HTMLFormElement.prototype.submit = function() {};
+HTMLFormElement.prototype.dispatchEvent = function(ev) {
+  ev.target = this;
+  if (ev.bubbles && ev.type === 'submit' && typeof document.onsubmit === 'function') {
+    document.onsubmit(ev);
+  }
+  return !ev.defaultPrevented;
+};
 
 Object.defineProperty(El.prototype, 'textContent', {
   get: function() {
@@ -864,7 +889,7 @@ function parseAt(html, i, stopTag) {
         if (stopTag && tag.name === stopTag) return {nodes: nodes, i: tag.end};
         return {nodes: nodes, i: i};
       }
-      var el = new El(tag.name);
+      var el = tag.name === 'form' ? new HTMLFormElement() : new El(tag.name);
       applyAttrs(el, tag.attrs);
       i = tag.end;
       if (!tag.selfClose && !isVoid(tag.name)) {

@@ -141,6 +141,10 @@ function formBody(form) {
     return parts.join("&");
 }
 
+HTMLFormElement.prototype.submit = function () {
+    this.dispatchEvent(new Event("submit", {bubbles: true, cancelable: true}));
+};
+
 document.onsubmit = function (ev) {
     if (ev.defaultPrevented) return;
     ev.preventDefault();
