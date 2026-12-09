@@ -187,7 +187,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: HTTP, group-matching retries
 
 ## Batch 3: Printers page
-**Status:** in progress
+**Status:** done
 **Scope:** Nav, `/printers`, the ready post, the printers socket, and the HTML tests for every flow. Excludes: changing `Edges` or which jobs `GetPrintJobs` returns.
 
 ### Task 3.1: Nav, empty page, printer load failure, name order
