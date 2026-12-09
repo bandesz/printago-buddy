@@ -129,7 +129,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 **Scope:** Pure functions. Excludes: HTTP routes and templates.
 
 ### Task 2.1: Classify a printer and format progress
-**Status:** in progress
+**Status:** done — `12745d4`
 - Files: Create `internal/web/printers_status.go`, `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -148,7 +148,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Selecting the next job, HTML
 
 ### Task 2.2: Preview edges ignore build-plate tags
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/smartqueue/edges.go`, `internal/smartqueue/edges_test.go`
 - TDD: yes
 - UI flow: N/A
