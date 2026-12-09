@@ -125,6 +125,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/queue", s.handleQueue)
 	mux.HandleFunc("/printers", s.handlePrinters)
+	mux.HandleFunc("/printers/ready", s.handlePrinterReady)
 	mux.HandleFunc("/smart-queue", s.handleSmartQueue)
 	mux.HandleFunc("/cancel-job", s.handleCancelJob)
 	mux.HandleFunc("/prioritize-job", s.handlePrioritizeJob)

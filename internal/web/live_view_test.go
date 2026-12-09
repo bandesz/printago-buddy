@@ -596,6 +596,18 @@ type viewClient struct {
 	troubleByID  map[string]printago.MatchingTroubleshootResult
 	troubleErr   error
 	troubleIDs   []string
+	readyErr     error
+	readyCalls   []printerReadyCall
+	onJobs       func(context.Context)
+}
+
+// printerReadyCall is one ConfirmPrinterReady invocation.
+// limit is the remaining deadline when the call started.
+type printerReadyCall struct {
+	id      string
+	ready   bool
+	limit   time.Duration
+	limited bool
 }
 
 func (c *viewClient) callList() []string {
@@ -614,10 +626,12 @@ func (c *viewClient) record(name string) {
 
 func (c *viewClient) GetPrinters(context.Context) ([]printago.Printer, error) {
 	c.record("get-printers")
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.printersErr != nil {
 		return nil, c.printersErr
 	}
-	return c.printers, nil
+	return append([]printago.Printer(nil), c.printers...), nil
 }
 
 func (c *viewClient) GetPrinterSlots(context.Context) ([]printago.PrinterSlot, error) {
@@ -649,13 +663,49 @@ func (c *viewClient) UpdatePrinterTags(context.Context, string, []string) error 
 	return nil
 }
 
-func (c *viewClient) ConfirmPrinterReady(context.Context, string, bool) error {
-	c.record("confirm-printer-ready")
+func (c *viewClient) ConfirmPrinterReady(ctx context.Context, id string, ready bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "confirm-printer-ready")
+	call := printerReadyCall{id: id, ready: ready}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.limit = time.Until(deadline)
+		call.limited = true
+	}
+	c.readyCalls = append(c.readyCalls, call)
+	if c.readyErr != nil {
+		return c.readyErr
+	}
+	for i := range c.printers {
+		if c.printers[i].ID == id {
+			c.printers[i].ConfirmedReady = ready
+		}
+	}
 	return nil
 }
 
-func (c *viewClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
+func (c *viewClient) readyCallList() []printerReadyCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]printerReadyCall, len(c.readyCalls))
+	copy(out, c.readyCalls)
+	return out
+}
+
+func (c *viewClient) setJobsHook(fn func(context.Context)) {
+	c.mu.Lock()
+	c.onJobs = fn
+	c.mu.Unlock()
+}
+
+func (c *viewClient) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
 	c.record("get-jobs")
+	c.mu.Lock()
+	hook := c.onJobs
+	c.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	if c.jobsErr != nil {
 		return nil, c.jobsErr
 	}

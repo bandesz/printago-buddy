@@ -6,6 +6,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -831,6 +832,378 @@ func overlapMatchViews(t *testing.T, srv *Server, gate *gatedMatch) (printersVie
 	close(gate.release[1])
 	second := <-done1
 	return first, second
+}
+
+const (
+	readyToggleID = "abcdefghijklmnopqrstuvwx"
+	readyRunID    = "rrrrrrrrrrrrrrrrrrrrrrrr"
+)
+
+func TestPrintersReadyToggle(t *testing.T) {
+	api := newReadyToggleClient(t)
+	srv := newPrintersServer(t, api)
+	page := renderPrinters(t, srv)
+
+	idle := articleByID(t, page, "printer-"+readyToggleID)
+	status := articleStatus(t, idle)
+	id, ready, tag := readyForm(t, idle, readyToggleID)
+	if id != readyToggleID || ready != "on" || strings.Contains(tag, "checked") || strings.Contains(tag, "disabled") || strings.Contains(tag, "name=") {
+		t.Fatalf("#ready-%s form id=%s ready=%s tag=%s, want hidden ready=on and an unchecked checkbox", readyToggleID, id, ready, tag)
+	}
+	if !strings.Contains(tag, `onchange="this.form.submit()"`) {
+		t.Fatalf("#ready-%s = %s, want onchange to submit the form", readyToggleID, tag)
+	}
+
+	running := articleByID(t, page, "printer-"+readyRunID)
+	assertReadyDisabled(t, running, readyRunID)
+	runningTag := readyInput(t, running, readyRunID)
+	if strings.Contains(runningTag, "onchange") {
+		t.Fatalf("#ready-%s = %s, want no onchange", readyRunID, runningTag)
+	}
+
+	form := url.Values{"id": {id}, "ready": {ready}}
+	assertReadyPostRefreshes(t, srv, api, form, true, func(rec *httptest.ResponseRecorder) {
+		assertNoContent(t, rec)
+	})
+	calls := api.readyCallList()
+	if len(calls) != 1 || calls[0].id != readyToggleID || !calls[0].ready {
+		t.Fatalf("ConfirmPrinterReady = %+v, want %s ready", calls, readyToggleID)
+	}
+	assertAboutTenSecondsDuration(t, calls[0].limit, calls[0].limited)
+
+	view := srv.BuildPrintersView(context.Background())
+	idle = articleByID(t, view.HTML, "printer-"+readyToggleID)
+	assertReadyToggle(t, idle, readyToggleID, true)
+	if articleStatus(t, idle) != status {
+		t.Fatalf("data-status = %s, want %s after ready=on", articleStatus(t, idle), status)
+	}
+	id, ready, tag = readyForm(t, idle, readyToggleID)
+	if id != readyToggleID || ready != "off" || !strings.Contains(tag, "checked") {
+		t.Fatalf("checked form id=%s ready=%s tag=%s, want ready=off", id, ready, tag)
+	}
+
+	rec := postPrinterReady(t, srv, url.Values{"id": {id}, "ready": {ready}}, true, nil)
+	assertNoContent(t, rec)
+	view = srv.BuildPrintersView(context.Background())
+	idle = articleByID(t, view.HTML, "printer-"+readyToggleID)
+	assertReadyToggle(t, idle, readyToggleID, false)
+	if articleStatus(t, idle) != status {
+		t.Fatalf("data-status = %s, want %s after ready=off", articleStatus(t, idle), status)
+	}
+	calls = api.readyCallList()
+	if len(calls) != 2 || calls[1].id != readyToggleID || calls[1].ready {
+		t.Fatalf("ConfirmPrinterReady = %+v, want a second call with ready false", calls)
+	}
+}
+
+func TestPrintersReadyToggleRejected(t *testing.T) {
+	t.Run("printago error", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		api.readyErr = errors.New("disk full")
+		srv := newPrintersServer(t, api)
+		page := renderPrinters(t, srv)
+		idle := articleByID(t, page, "printer-"+readyToggleID)
+		status := articleStatus(t, idle)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterReady(t, srv, url.Values{"id": {readyToggleID}, "ready": {"on"}}, true, obs)
+		assertUnprocessable(t, rec, "Failed to update printer ready: disk full")
+		obs.assertQuiet(t)
+		calls := api.readyCallList()
+		if len(calls) != 1 || calls[0].id != readyToggleID || !calls[0].ready {
+			t.Fatalf("ConfirmPrinterReady = %+v, want one ready call", calls)
+		}
+		view := srv.BuildPrintersView(context.Background())
+		idle = articleByID(t, view.HTML, "printer-"+readyToggleID)
+		assertReadyToggle(t, idle, readyToggleID, false)
+		if articleStatus(t, idle) != status {
+			t.Fatalf("data-status = %s, want %s after a rejected update", articleStatus(t, idle), status)
+		}
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		srv := newPrintersServer(t, api)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterReady(t, srv, url.Values{"id": {"nope"}, "ready": {"on"}}, true, obs)
+		assertUnprocessable(t, rec, "invalid printer id")
+		obs.assertQuiet(t)
+		if calls := api.readyCallList(); len(calls) != 0 {
+			t.Fatalf("ConfirmPrinterReady = %+v, want no call", calls)
+		}
+	})
+
+	t.Run("invalid ready", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		srv := newPrintersServer(t, api)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterReady(t, srv, url.Values{"id": {readyToggleID}, "ready": {"maybe"}}, true, obs)
+		assertUnprocessable(t, rec, "invalid ready value")
+		obs.assertQuiet(t)
+		if calls := api.readyCallList(); len(calls) != 0 {
+			t.Fatalf("ConfirmPrinterReady = %+v, want no call", calls)
+		}
+	})
+
+	t.Run("without header", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		srv := newPrintersServer(t, api)
+		page := renderPrinters(t, srv)
+		idle := articleByID(t, page, "printer-"+readyToggleID)
+		id, ready, _ := readyForm(t, idle, readyToggleID)
+		assertReadyPostRefreshes(t, srv, api, url.Values{"id": {id}, "ready": {ready}}, false, func(rec *httptest.ResponseRecorder) {
+			assertSeeOther(t, rec, "/printers")
+		})
+		view := srv.BuildPrintersView(context.Background())
+		assertReadyToggle(t, articleByID(t, view.HTML, "printer-"+readyToggleID), readyToggleID, true)
+
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterReady(t, srv, url.Values{"id": {"nope"}, "ready": {"on"}}, false, obs)
+		assertSeeOther(t, rec, "/printers?error=invalid%20printer%20id")
+		obs.assertQuiet(t)
+		if calls := api.readyCallList(); len(calls) != 1 {
+			t.Fatalf("ConfirmPrinterReady = %+v, want the successful call only", calls)
+		}
+		followed := renderPrintersURL(t, srv, rec.Header().Get("Location"))
+		assertBannerTexts(t, followed, "invalid printer id")
+		live := outerElementByID(t, followed, "printers-live")
+		if !strings.Contains(live, "invalid printer id") {
+			t.Fatalf("query error is outside #printers-live:\n%s", followed)
+		}
+		if strings.Contains(srv.BuildPrintersView(context.Background()).HTML, "invalid printer id") {
+			t.Fatal("query error leaked into BuildPrintersView")
+		}
+		again := renderPrinters(t, srv)
+		if strings.Contains(again, `class="error"`) {
+			t.Fatalf("query error persisted onto the next response:\n%s", again)
+		}
+	})
+
+	t.Run("get", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		srv := newPrintersServer(t, api)
+		rec := postRaw(t, srv, http.MethodGet, "/printers/ready", "", "", false)
+		assertStatusText(t, rec, http.StatusMethodNotAllowed, "method not allowed")
+		if calls := api.readyCallList(); len(calls) != 0 {
+			t.Fatalf("ConfirmPrinterReady = %+v, want no call", calls)
+		}
+	})
+}
+
+func newReadyToggleClient(t *testing.T) *viewClient {
+	t.Helper()
+	if len(readyToggleID) != 24 || len(readyRunID) != 24 {
+		t.Fatalf("ready fixture ids are %d and %d, want 24", len(readyToggleID), len(readyRunID))
+	}
+	jobID := "job-run"
+	return &viewClient{
+		printers: []printago.Printer{
+			{ID: readyToggleID, Name: "Idle", IsOnline: true},
+			{ID: readyRunID, Name: "Runner", IsOnline: true, PrintingJobID: &jobID},
+		},
+		activeJobs: []printago.PrintJob{{ID: jobID, Status: "printing"}},
+	}
+}
+
+func readyForm(t *testing.T, article, id string) (hiddenID, ready, tag string) {
+	t.Helper()
+	marker := `id="ready-` + id + `"`
+	i := strings.Index(article, marker)
+	if i < 0 {
+		t.Fatalf("#ready-%s missing:\n%s", id, article)
+	}
+	start := strings.LastIndex(article[:i], "<form")
+	if start < 0 {
+		t.Fatalf("#ready-%s has no form:\n%s", id, article)
+	}
+	end := strings.Index(article[start:], "</form>")
+	if end < 0 {
+		t.Fatalf("#ready-%s form is not closed:\n%s", id, article)
+	}
+	form := article[start : start+end+len("</form>")]
+	if !strings.Contains(form, `method="POST"`) || !strings.Contains(form, `action="/printers/ready"`) {
+		t.Fatalf("#ready-%s form = %s, want POST /printers/ready", id, form)
+	}
+	return hiddenInput(t, form, "id"), hiddenInput(t, form, "ready"), readyInput(t, article, id)
+}
+
+func hiddenInput(t *testing.T, form, name string) string {
+	t.Helper()
+	needle := `<input type="hidden" name="` + name + `" value="`
+	i := strings.Index(form, needle)
+	if i < 0 {
+		t.Fatalf("hidden %s missing:\n%s", name, form)
+	}
+	rest := form[i+len(needle):]
+	end := strings.Index(rest, `"`)
+	if end < 0 {
+		t.Fatalf("hidden %s is not closed:\n%s", name, form)
+	}
+	return rest[:end]
+}
+
+func articleStatus(t *testing.T, article string) string {
+	t.Helper()
+	const marker = `data-status="`
+	i := strings.Index(article, marker)
+	if i < 0 {
+		t.Fatalf("data-status missing:\n%s", article)
+	}
+	rest := article[i+len(marker):]
+	end := strings.Index(rest, `"`)
+	if end < 0 {
+		t.Fatalf("data-status is not closed:\n%s", article)
+	}
+	return rest[:end]
+}
+
+type readyRefreshObs struct {
+	mu        sync.Mutex
+	committed bool
+	early     bool
+	block     bool
+	ctx       context.Context
+	started   chan struct{}
+	release   chan struct{}
+}
+
+func armReadyRefresh(api *viewClient, srv *Server, block bool) *readyRefreshObs {
+	NewHub(srv)
+	obs := &readyRefreshObs{
+		block:   block,
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	api.setJobsHook(obs.noteJobs)
+	return obs
+}
+
+func (o *readyRefreshObs) noteJobs(ctx context.Context) {
+	o.mu.Lock()
+	if o.ctx != nil {
+		o.mu.Unlock()
+		return
+	}
+	o.ctx = ctx
+	if !o.committed {
+		o.early = true
+	}
+	block := o.block
+	o.mu.Unlock()
+	o.started <- struct{}{}
+	if block {
+		<-o.release
+	}
+}
+
+func (o *readyRefreshObs) markCommitted() {
+	o.mu.Lock()
+	o.committed = true
+	o.mu.Unlock()
+}
+
+func (o *readyRefreshObs) assertQuiet(t *testing.T) {
+	t.Helper()
+	select {
+	case <-o.started:
+		t.Fatal("rejection called Hub.Refresh")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+type commitWriter struct {
+	http.ResponseWriter
+	onCommit func()
+	once     sync.Once
+}
+
+func (w *commitWriter) WriteHeader(status int) {
+	w.ResponseWriter.WriteHeader(status)
+	if w.onCommit != nil {
+		w.once.Do(w.onCommit)
+	}
+}
+
+func postPrinterReady(t *testing.T, srv *Server, form url.Values, inline bool, obs *readyRefreshObs) *httptest.ResponseRecorder {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/printers/ready", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if inline {
+		req.Header.Set("X-Buddy-Inline", "1")
+	}
+	rec := httptest.NewRecorder()
+	var w http.ResponseWriter = rec
+	if obs != nil {
+		w = &commitWriter{ResponseWriter: rec, onCommit: func() {
+			obs.markCommitted()
+			cancel()
+		}}
+	}
+	srv.routes().ServeHTTP(w, req)
+	return rec
+}
+
+func assertReadyPostRefreshes(t *testing.T, srv *Server, api *viewClient, form url.Values, inline bool, want func(*httptest.ResponseRecorder)) {
+	t.Helper()
+	obs := armReadyRefresh(api, srv, true)
+	var once sync.Once
+	release := func() { once.Do(func() { close(obs.release) }) }
+	t.Cleanup(release)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postPrinterReady(t, srv, form, inline, obs)
+	}()
+	select {
+	case <-obs.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("successful post did not call Hub.Refresh")
+	}
+	select {
+	case rec := <-done:
+		want(rec)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ready handler waited for Hub.Refresh")
+	}
+	obs.mu.Lock()
+	early := obs.early
+	ctx := obs.ctx
+	obs.mu.Unlock()
+	if early {
+		t.Fatal("Hub.Refresh ran before the response status was written")
+	}
+	assertAboutTenSeconds(t, ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("refresh context = %v, want a live background context", err)
+	}
+	release()
+}
+
+func assertAboutTenSeconds(t *testing.T, ctx context.Context) {
+	t.Helper()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("context has no deadline")
+	}
+	assertAboutTenSecondsDuration(t, time.Until(deadline), true)
+}
+
+func assertAboutTenSecondsDuration(t *testing.T, remaining time.Duration, limited bool) {
+	t.Helper()
+	if !limited || remaining < 9*time.Second || remaining > 10*time.Second {
+		t.Fatalf("deadline remaining = %s (set %v), want 10s", remaining, limited)
+	}
+}
+
+func renderPrintersURL(t *testing.T, srv *Server, rawURL string) string {
+	t.Helper()
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, nil)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body:\n%s", rawURL, rec.Code, rec.Body.String())
+	}
+	return rec.Body.String()
 }
 
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {

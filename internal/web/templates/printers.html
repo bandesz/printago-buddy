@@ -12,6 +12,8 @@
 </div>
 {{end}}
 
+{{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><input id="ready-{{.ID}}" type="checkbox"{{if eq .Status "running"}} disabled{{else}} onchange="this.form.submit()"{{end}}{{if .ReadyChecked}} checked{{end}}></form>{{end}}
+
 {{define "content"}}
 <style>
     h1 { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
@@ -102,7 +104,7 @@
 {{if eq .Status "running"}}
 <article class="printer status-running" id="printer-{{.ID}}" data-status="running">
 <div class="printer-name">{{.Name}}</div>
-<input id="ready-{{.ID}}" type="checkbox" disabled{{if .ReadyChecked}} checked{{end}}>
+{{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress">{{.Progress}}</div>{{end}}
@@ -111,14 +113,14 @@
 {{else if eq .Status "ready"}}
 <article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
 <div class="printer-name">{{.Name}}</div>
-<input id="ready-{{.ID}}" type="checkbox"{{if .ReadyChecked}} checked{{end}}>
+{{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 </article>
 {{else if eq .Status "error"}}
 <article class="printer status-error" id="printer-{{.ID}}" data-status="error">
 <div class="printer-name">{{.Name}}</div>
-<input id="ready-{{.ID}}" type="checkbox"{{if .ReadyChecked}} checked{{end}}>
+{{template "ready-toggle" .}}
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 <div class="error-overlay">{{.Overlay}}</div>
@@ -128,7 +130,7 @@
 {{else if or (eq .Status "unmatched") (eq .Status "offline")}}
 <article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
 <div class="printer-name">{{.Name}}</div>
-<input id="ready-{{.ID}}" type="checkbox"{{if .ReadyChecked}} checked{{end}}>
+{{template "ready-toggle" .}}
 </article>
 {{else}}
 <article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>

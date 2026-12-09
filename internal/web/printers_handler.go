@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -54,8 +55,88 @@ func (s *Server) handlePrinters(w http.ResponseWriter, r *http.Request) {
 	s.render(w, s.printersTmpl, printersPageData{
 		Page:         "printers",
 		DataStatus:   s.dataStatusText(),
-		PrintersLive: renderedHTML(view.HTML),
+		PrintersLive: renderedHTML(applyPrintersQueryError(view.HTML, r.URL.Query().Get("error"))),
 	})
+}
+
+// applyPrintersQueryError shows a non-empty error query in .error on this response.
+// BuildPrintersView stays free of that query. The query is escaped as template text.
+func applyPrintersQueryError(snapshot, query string) string {
+	if query == "" {
+		return snapshot
+	}
+	escaped := template.HTMLEscapeString(query)
+	const open = `<div class="error">`
+	if i := strings.Index(snapshot, open); i >= 0 {
+		rest := snapshot[i+len(open):]
+		end := strings.Index(rest, "</div>")
+		if end >= 0 {
+			if rest[:end] == "" {
+				return snapshot[:i+len(open)] + escaped + rest[end:]
+			}
+			return snapshot[:i+len(open)] + escaped + "<br>" + rest
+		}
+	}
+	const live = `<div id="printers-live">`
+	if i := strings.Index(snapshot, live); i >= 0 {
+		at := i + len(live)
+		return snapshot[:at] + `<div class="error">` + escaped + `</div>` + snapshot[at:]
+	}
+	return snapshot
+}
+
+func (s *Server) handlePrinterReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	id := r.FormValue("id")
+	if !validJobID.MatchString(id) {
+		redirectPrinters(w, r, "invalid printer id")
+		return
+	}
+	var ready bool
+	switch r.FormValue("ready") {
+	case "on":
+		ready = true
+	case "off":
+		ready = false
+	default:
+		redirectPrinters(w, r, "invalid ready value")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.client.ConfirmPrinterReady(ctx, id, ready); err != nil {
+		slog.Error("web: failed to update printer ready", "printer", id, "error", err) //nolint:gosec // printer id is validated against ^[a-z0-9]{24}$ above
+		redirectPrinters(w, r, "Failed to update printer ready: "+err.Error())
+		return
+	}
+	redirectPrinters(w, r, "")
+	if s.hub != nil {
+		go func() { //nolint:gosec // G118: request context is already done; a child stores a false load error and drops open sockets
+			refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s.hub.Refresh(refreshCtx)
+		}()
+	}
+}
+
+func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) {
+	if inlinePost(r) {
+		writeInline(w, errorText)
+		return
+	}
+	loc := "/printers"
+	if errorText != "" {
+		loc += "?error=" + strings.ReplaceAll(url.QueryEscape(errorText), "+", "%20")
+	}
+	http.Redirect(w, r, loc, http.StatusSeeOther)
 }
 
 // BuildPrintersView reads the store and returns the live fragment.
