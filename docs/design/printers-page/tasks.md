@@ -42,7 +42,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The `/printers/ready` route
 
 ### Task 1.3: Decode assigned printer, error message, and printing start
-**Status:** in progress
+**Status:** done — `56d1ed4`
 - Files: Modify `internal/printago/types.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -55,7 +55,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The active-job map, telemetry
 
 ### Task 1.4: REST reads for one job and for active statuses
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/client.go`, `internal/printago/client_test.go`, `internal/printago/store.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
