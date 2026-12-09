@@ -27,10 +27,10 @@ func TestLivePageQuery(t *testing.T) {
 	t.Run("unknown page", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=printers", nil)
+		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=other", nil)
 		if err == nil {
 			conn.Close(websocket.StatusNormalClosure, "")
-			t.Fatal("page=printers upgraded")
+			t.Fatal("page=other upgraded")
 		}
 		if resp == nil {
 			t.Fatalf("dial: %v", err)
@@ -51,6 +51,13 @@ func TestLivePageQuery(t *testing.T) {
 		}
 	})
 
+	t.Run("queue", func(t *testing.T) {
+		queue := newLiveFixture(t, &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}, nil)
+		_, frames := queue.dial(t)
+		msg := awaitLive(t, frames)
+		assertSnapshotContains(t, msg, `id="queue-live"`, `id="job-job-a"`)
+	})
+
 	t.Run("plain get", func(t *testing.T) {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fx.srv.URL+"/live?page=queue", nil)
 		if err != nil {
@@ -68,6 +75,371 @@ func TestLivePageQuery(t *testing.T) {
 			t.Fatal("plain GET upgraded")
 		}
 	})
+}
+
+func TestPrintersLiveSnapshot(t *testing.T) {
+	t.Run("opening", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}, nil)
+		frames := dialLivePageRaw(t, fx, "printers")
+
+		got := awaitRawFrames(t, frames)
+		assertOpeningStatus(t, got, `{"type":"data-status","text":""}`)
+		var msg LiveMessage
+		if err := json.Unmarshal([]byte(got[0]), &msg); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg.HTML, `id="printers-live"`) {
+			t.Fatalf("snapshot = %s, want id=printers-live", msg.HTML)
+		}
+	})
+
+	t.Run("reconnect", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}
+		fx := newLiveFixture(t, api, nil)
+		conn, frames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, frames)
+		if !strings.Contains(opening.HTML, "Alpha") {
+			t.Fatalf("snapshot = %s, want Alpha", opening.HTML)
+		}
+
+		api.printers = []printago.Printer{livePrinter("alpha", "Zulu", false)}
+		fx.hub.Refresh(context.Background())
+		awaitFrames(t, frames)
+		conn.Close(websocket.StatusNormalClosure, "")
+
+		_, again := fx.dialPage(t, "printers")
+		snap := awaitLive(t, again)
+		if !strings.Contains(snap.HTML, `id="printers-live"`) || !strings.Contains(snap.HTML, "Zulu") {
+			t.Fatalf("reconnect snapshot = %s, want the current printers view", snap.HTML)
+		}
+	})
+
+	t.Run("ready post", func(t *testing.T) {
+		api := newReadyToggleClient(t)
+		fx := newLiveFixture(t, api, nil)
+		_, queueFrames := fx.dialPage(t, "queue")
+		awaitLive(t, queueFrames)
+		_, printerFrames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, printerFrames)
+		assertReadyToggle(t, opening.HTML, readyToggleID, false)
+
+		postPrinterReadyOK(t, fx)
+		got := awaitFrames(t, printerFrames)
+		if len(got) != 1 || got[0].Type != "upsert" || got[0].ID != readyToggleID {
+			t.Fatalf("frames = %#v, want one upsert for %s", got, readyToggleID)
+		}
+		if !strings.Contains(got[0].HTML, `id="printer-`+readyToggleID+`"`) {
+			t.Fatalf("upsert = %s, want the printer article", got[0].HTML)
+		}
+		assertReadyToggle(t, got[0].HTML, readyToggleID, true)
+		expectQuiet(t, queueFrames)
+	})
+}
+
+func TestPrintersLiveUpsertAndRemove(t *testing.T) {
+	t.Run("next and last", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{
+			livePrinter("charlie", "Charlie", false),
+			livePrinter("alpha", "Alpha", false),
+		}}
+		fx := newLiveFixture(t, api, nil)
+		frames := dialLivePageRaw(t, fx, "printers")
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		api.printers = []printago.Printer{
+			livePrinter("alpha", "Alpha", true),
+			livePrinter("charlie", "Charlie", false),
+		}
+		fx.hub.Refresh(context.Background())
+		lines := awaitRawFrames(t, frames)
+		msgs := decodeLive(t, lines)
+		if len(msgs) != 1 || msgs[0].Type != "upsert" || msgs[0].ID != "alpha" || msgs[0].Before != "charlie" {
+			t.Fatalf("frames = %#v, want an alpha upsert before charlie", msgs)
+		}
+		if !strings.Contains(lines[0], `"before":"charlie"`) || !strings.Contains(msgs[0].HTML, `id="printer-alpha"`) {
+			t.Fatalf("frame = %s, want before charlie and the alpha article", lines[0])
+		}
+
+		api.printers = []printago.Printer{
+			livePrinter("alpha", "Alpha", true),
+			livePrinter("charlie", "Charlie", true),
+		}
+		fx.hub.Refresh(context.Background())
+		lines = awaitRawFrames(t, frames)
+		msgs = decodeLive(t, lines)
+		if len(msgs) != 1 || msgs[0].Type != "upsert" || msgs[0].ID != "charlie" || msgs[0].Before != "" {
+			t.Fatalf("frames = %#v, want a charlie upsert last", msgs)
+		}
+		if !strings.Contains(lines[0], `"before":""`) || !strings.Contains(msgs[0].HTML, `id="printer-charlie"`) {
+			t.Fatalf("frame = %s, want before empty and the charlie article", lines[0])
+		}
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{
+			livePrinter("alpha", "Alpha", false),
+			livePrinter("charlie", "Charlie", false),
+		}}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		awaitLive(t, frames)
+
+		api.printers = []printago.Printer{livePrinter("charlie", "Charlie", false)}
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, frames)
+		removed, ok := liveFrame(got, "remove", "alpha")
+		if !ok || removed.ID != "alpha" {
+			t.Fatalf("frames = %#v, want remove alpha", got)
+		}
+		for _, msg := range got {
+			if msg.Type == "snapshot" || msg.Type == "upsert" {
+				t.Fatalf("frames = %#v, want remove without snapshot or upsert", got)
+			}
+		}
+	})
+
+	t.Run("insert order", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{
+			livePrinter("alpha", "Alpha", false),
+			livePrinter("charlie", "Charlie", false),
+		}}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		awaitLive(t, frames)
+
+		api.printers = []printago.Printer{
+			livePrinter("alpha", "Alpha", false),
+			livePrinter("bravo", "Bravo", false),
+			livePrinter("charlie", "Charlie", false),
+		}
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, frames)
+		if len(got) != 2 ||
+			got[0].Type != "upsert" || got[0].ID != "bravo" || got[0].Before != "charlie" ||
+			got[1].Type != "upsert" || got[1].ID != "alpha" || got[1].Before != "bravo" {
+			t.Fatalf("frames = %#v, want bravo then alpha", got)
+		}
+		if !strings.Contains(got[0].HTML, `id="printer-bravo"`) || !strings.Contains(got[1].HTML, `id="printer-alpha"`) {
+			t.Fatalf("frames = %#v, want printer articles", got)
+		}
+	})
+
+	t.Run("banner", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{
+			livePrinter("alpha", "Alpha", false),
+			livePrinter("charlie", "Charlie", false),
+		}}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		awaitLive(t, frames)
+
+		api.slotsErr = errors.New("disk full")
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" {
+			t.Fatalf("frames = %#v, want one snapshot", got)
+		}
+		html := got[0].HTML
+		if !strings.Contains(html, "Failed to load printer slots: disk full") ||
+			!strings.Contains(html, `id="printer-alpha"`) ||
+			!strings.Contains(html, `id="printer-charlie"`) {
+			t.Fatalf("snapshot = %s", html)
+		}
+		for _, msg := range got {
+			if msg.Type == "upsert" || msg.Type == "remove" {
+				t.Fatalf("frames = %#v, want no upsert or remove", got)
+			}
+		}
+	})
+
+	t.Run("grid", func(t *testing.T) {
+		api := &viewClient{}
+		fx := newLiveFixture(t, api, nil)
+		_, frames := fx.dialPage(t, "printers")
+		opening := awaitLive(t, frames)
+		if !strings.Contains(opening.HTML, `id="printers-empty"`) {
+			t.Fatalf("snapshot = %s, want an empty grid", opening.HTML)
+		}
+
+		api.printers = []printago.Printer{livePrinter("alpha", "Alpha", false)}
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" || !strings.Contains(got[0].HTML, `id="printer-alpha"`) {
+			t.Fatalf("frames = %#v, want one snapshot when the grid appears", got)
+		}
+		for _, msg := range got {
+			if msg.Type == "upsert" || msg.Type == "remove" {
+				t.Fatalf("frames = %#v, want no upsert or remove", got)
+			}
+		}
+
+		api.printers = nil
+		fx.hub.Refresh(context.Background())
+		got = awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" || !strings.Contains(got[0].HTML, `id="printers-empty"`) {
+			t.Fatalf("frames = %#v, want one snapshot when the grid disappears", got)
+		}
+		for _, msg := range got {
+			if msg.Type == "upsert" || msg.Type == "remove" {
+				t.Fatalf("frames = %#v, want no upsert or remove", got)
+			}
+		}
+	})
+
+	t.Run("other page", func(t *testing.T) {
+		api := &viewClient{
+			jobs:     []printago.PrintJob{liveJob("job-a", "Alpha job")},
+			printers: []printago.Printer{livePrinter("alpha", "Alpha", false)},
+		}
+		fx := newLiveFixture(t, api, nil)
+		_, queueFrames := fx.dialPage(t, "queue")
+		awaitLive(t, queueFrames)
+		_, printerFrames := fx.dialPage(t, "printers")
+		awaitLive(t, printerFrames)
+
+		api.printers = []printago.Printer{livePrinter("alpha", "Alpha", false)}
+		api.printers[0].ConfirmedReady = true
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, printerFrames)
+		upsert, ok := liveFrame(got, "upsert", "alpha")
+		if !ok || !strings.Contains(upsert.HTML, `id="printer-alpha"`) || strings.Contains(upsert.HTML, `id="job-`) {
+			t.Fatalf("frames = %#v, want a printer upsert", got)
+		}
+		for _, msg := range got {
+			if msg.Type == "snapshot" || strings.Contains(msg.HTML, `id="job-`) {
+				t.Fatalf("frames = %#v, want no queue upsert", got)
+			}
+		}
+		expectQuiet(t, queueFrames)
+
+		api.jobs = append(api.jobs, liveJob("job-b", "Beta job"))
+		fx.hub.Refresh(context.Background())
+		queueGot := awaitFrames(t, queueFrames)
+		job, ok := liveFrame(queueGot, "upsert", "job-b")
+		if !ok || !strings.Contains(job.HTML, `id="job-job-b"`) {
+			t.Fatalf("frames = %#v, want a queue upsert for job-b", queueGot)
+		}
+		for _, msg := range queueGot {
+			if strings.Contains(msg.HTML, `id="printer-`) {
+				t.Fatalf("frames = %#v, want no printer frame", queueGot)
+			}
+		}
+		expectQuiet(t, printerFrames)
+	})
+}
+
+func TestPrintersLiveDataStatus(t *testing.T) {
+	t.Run("opening", func(t *testing.T) {
+		fx := newLiveFixture(t, &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}, nil)
+		fx.hub.server.SetDataStatus(func() string { return "Data is stale" })
+		frames := dialLivePageRaw(t, fx, "printers")
+
+		got := awaitRawFrames(t, frames)
+		assertOpeningStatus(t, got, `{"type":"data-status","text":"Data is stale"}`)
+		var msg LiveMessage
+		if err := json.Unmarshal([]byte(got[0]), &msg); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg.HTML, `id="printers-live"`) {
+			t.Fatalf("snapshot = %s, want id=printers-live", msg.HTML)
+		}
+	})
+
+	t.Run("text change", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}
+		fx := newLiveFixture(t, api, nil)
+		text := ""
+		fx.hub.server.SetDataStatus(func() string { return text })
+		frames := dialLivePageRaw(t, fx, "printers")
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		text = "Data is stale"
+		fx.hub.Refresh(context.Background())
+		got := awaitRawFrames(t, frames)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
+			t.Fatalf("frames = %q, want one stale data-status", got)
+		}
+
+		fx.hub.Refresh(context.Background())
+		expectRawQuiet(t, frames)
+
+		text = ""
+		fx.hub.Refresh(context.Background())
+		got = awaitRawFrames(t, frames)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":""}` {
+			t.Fatalf("frames = %q, want one empty data-status", got)
+		}
+	})
+
+	t.Run("article and text", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}
+		fx := newLiveFixture(t, api, nil)
+		text := ""
+		fx.hub.server.SetDataStatus(func() string { return text })
+		_, frames := fx.dialPage(t, "printers")
+		awaitLive(t, frames)
+
+		text = "Data is stale"
+		api.printers = []printago.Printer{livePrinter("alpha", "Alpha", true)}
+		fx.hub.Refresh(context.Background())
+		got := awaitFrames(t, frames)
+		var status, upsert int
+		for _, msg := range got {
+			switch msg.Type {
+			case "data-status":
+				status++
+				if msg.Text != "Data is stale" {
+					t.Fatalf("data-status = %+v", msg)
+				}
+			case "upsert":
+				if msg.ID != "alpha" || !strings.Contains(msg.HTML, `id="printer-alpha"`) {
+					t.Fatalf("upsert = %+v, want alpha", msg)
+				}
+				upsert++
+			default:
+				t.Fatalf("frame type %q in %#v, want the article and one data-status", msg.Type, got)
+			}
+		}
+		if status != 1 || upsert != 1 {
+			t.Fatalf("frames = %#v, want one upsert and one data-status", got)
+		}
+	})
+}
+
+func postPrinterReadyOK(t *testing.T, fx *liveFixture) {
+	t.Helper()
+	form := url.Values{"id": {readyToggleID}, "ready": {"on"}}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, fx.srv.URL+"/printers/ready", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Buddy-Inline", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 body %s", resp.StatusCode, body)
+	}
+}
+
+func decodeLive(t *testing.T, lines []string) []LiveMessage {
+	t.Helper()
+	msgs := make([]LiveMessage, 0, len(lines))
+	for _, line := range lines {
+		var msg LiveMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			t.Fatalf("frame %s: %v", line, err)
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs
 }
 
 func TestLiveHubDataStatus(t *testing.T) {
@@ -184,10 +556,10 @@ func TestLiveHubDataStatus(t *testing.T) {
 		fx := newLiveFixture(t, &viewClient{}, nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=printers", nil)
+		conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=other", nil)
 		if err == nil {
 			conn.Close(websocket.StatusNormalClosure, "")
-			t.Fatal("page=printers upgraded")
+			t.Fatal("page=other upgraded")
 		}
 		if resp == nil {
 			t.Fatalf("dial: %v", err)
@@ -382,7 +754,8 @@ func TestRefreshCancelledContextKeepsView(t *testing.T) {
 	expectQuiet(t, frames)
 }
 
-// gateJobs blocks the second GetPrintJobs until ctx is canceled, then returns ctx.Err().
+// gateJobs blocks the queue read of the refresh under test until ctx is canceled, then returns ctx.Err().
+// Opening the socket reads jobs for the queue view and again for the printers view.
 type gateJobs struct {
 	*viewClient
 	mu      sync.Mutex
@@ -397,7 +770,7 @@ func (c *gateJobs) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error
 	c.n++
 	n := c.n
 	c.mu.Unlock()
-	if n >= 2 {
+	if n >= 3 {
 		c.signal.Do(func() { close(c.entered) })
 		select {
 		case <-ctx.Done():
@@ -681,8 +1054,8 @@ func TestLiveHubOverlappingRefreshWritesInCommitOrder(t *testing.T) {
 	}
 }
 
-// blockingThenStale blocks the second GetPrintJobs and returns the old job list.
-// Later calls return the job list that includes job-b.
+// blockingThenStale blocks the queue read of the refresh under test and returns the old job list.
+// Opening the socket reads jobs twice. Later calls return the job list that includes job-b.
 type blockingThenStale struct {
 	*viewClient
 	mu      sync.Mutex
@@ -698,9 +1071,9 @@ func (c *blockingThenStale) GetPrintJobs(ctx context.Context) ([]printago.PrintJ
 	n := c.n
 	c.mu.Unlock()
 	switch n {
-	case 1:
+	case 1, 2:
 		return []printago.PrintJob{liveJob("job-a", "Alpha")}, nil
-	case 2:
+	case 3:
 		c.signal.Do(func() { close(c.entered) })
 		select {
 		case <-ctx.Done():
@@ -1277,9 +1650,14 @@ func newLiveHTTP(t *testing.T, srv *Server) *httptest.Server {
 
 func (f *liveFixture) dial(t *testing.T) (*websocket.Conn, <-chan LiveMessage) {
 	t.Helper()
+	return f.dialPage(t, "queue")
+}
+
+func (f *liveFixture) dialPage(t *testing.T, page string) (*websocket.Conn, <-chan LiveMessage) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	conn, resp, err := websocket.Dial(ctx, f.srv.URL+"/live?page=queue", nil)
+	conn, resp, err := websocket.Dial(ctx, f.srv.URL+"/live?page="+page, nil)
 	if err != nil {
 		body := ""
 		if resp != nil && resp.Body != nil {
@@ -1323,9 +1701,14 @@ func collectLive(t *testing.T, conn *websocket.Conn) <-chan LiveMessage {
 
 func dialLiveRaw(t *testing.T, fx *liveFixture) <-chan string {
 	t.Helper()
+	return dialLivePageRaw(t, fx, "queue")
+}
+
+func dialLivePageRaw(t *testing.T, fx *liveFixture, page string) <-chan string {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page=queue", nil)
+	conn, resp, err := websocket.Dial(ctx, fx.srv.URL+"/live?page="+page, nil)
 	if err != nil {
 		body := ""
 		if resp != nil && resp.Body != nil {
@@ -1474,6 +1857,10 @@ func liveFrame(frames []LiveMessage, kind, id string) (LiveMessage, bool) {
 
 func liveJob(id, name string) printago.PrintJob {
 	return printago.PrintJob{ID: id, PartName: name, Priority: 100}
+}
+
+func livePrinter(id, name string, online bool) printago.Printer {
+	return printago.Printer{ID: id, Name: name, IsOnline: online}
 }
 
 // pauseNextLiveWrite blocks the next writeMsgs before it takes the connection lock.

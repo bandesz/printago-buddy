@@ -20,7 +20,7 @@ const (
 	liveWriteTimeout = 5 * time.Second
 )
 
-// Hub fans live queue fragments out to open sockets.
+// Hub fans live queue and printers fragments out to open sockets.
 type Hub struct {
 	mu           sync.Mutex
 	server       *Server
@@ -29,7 +29,11 @@ type Hub struct {
 	wake         chan struct{}
 	clients      map[*liveConn]struct{}
 	view         *QueueView
+	printers     *printersLiveView
 	succeeded    bool
+	// printersSucceeded is set when a printers view is committed that is not a
+	// load failure. Opening a printers socket refreshes until that happens.
+	printersSucceeded bool
 	// seq is the next read's start order. applied is the newest start order
 	// whose view was committed. dataStatus is the text last queued for the
 	// existing clients. Opening a socket does not move it. All three are
@@ -41,6 +45,8 @@ type Hub struct {
 
 type liveConn struct {
 	conn *websocket.Conn
+	// page is queue or printers. It selects which diff this socket receives.
+	page string
 	// mu guards Conn.Write and Conn.Ping. It is never held while Hub.mu is held.
 	mu sync.Mutex
 
@@ -48,6 +54,20 @@ type liveConn struct {
 	pending []LiveMessage
 	writing bool
 	closed  bool
+}
+
+// printersLiveView is one rendered printers fragment, ready to compare.
+type printersLiveView struct {
+	Banner   string
+	Grid     bool
+	HTML     string
+	Articles []printerArticle
+}
+
+// printerArticle is one ordered printer block. HTML is the article markup.
+type printerArticle struct {
+	ID   string
+	HTML string
 }
 
 // NewHub attaches a hub to server. The ping interval is 30 seconds.
@@ -77,10 +97,12 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 	h.writeTimeout = d
 }
 
-// Refresh rebuilds the queue view, queues each client's diff, and waits for writers it starts.
-// The Printago read runs without Hub.mu. A read that started earlier does not replace a view
-// committed by a read that started later. A socket that is already writing keeps the new diff
-// behind bytes already in flight. A canceled ctx leaves the current view in place and broadcasts nothing.
+// Refresh rebuilds the queue view and the printers view, queues each client's diff, and waits
+// for writers it starts. Both reads, including group matching, run without Hub.mu. A printers
+// failure does not replace the queue view, and a queue failure does not replace the printers view.
+// A read that started earlier does not replace a view committed by a read that started later.
+// A socket that is already writing keeps the new diff behind bytes already in flight.
+// A canceled read leaves that view in place. When both reads are canceled, Refresh broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -92,7 +114,18 @@ func (h *Hub) Refresh(ctx context.Context) {
 	h.mu.Unlock()
 
 	next := h.server.BuildQueueView(ctx, previous)
-	if ctx.Err() != nil {
+	queueOK := ctx.Err() == nil
+
+	var nextPrinters *printersLiveView
+	printersOK := false
+	if ctx.Err() == nil {
+		built := h.server.BuildPrintersView(ctx)
+		printersOK = ctx.Err() == nil
+		if printersOK {
+			nextPrinters = parsePrintersLive(built.HTML)
+		}
+	}
+	if !queueOK && !printersOK {
 		return
 	}
 
@@ -101,21 +134,37 @@ func (h *Hub) Refresh(ctx context.Context) {
 		h.mu.Unlock()
 		return
 	}
-	msgs := Diff(h.view, next)
-	if !loadFailed(next) {
-		h.succeeded = true
+	var queueMsgs, printerMsgs []LiveMessage
+	if queueOK {
+		queueMsgs = Diff(h.view, next)
+		if !loadFailed(next) {
+			h.succeeded = true
+		}
+		h.view = next
 	}
-	h.view = next
+	if printersOK {
+		printerMsgs = printersDiff(h.printers, nextPrinters)
+		if !printersLoadFailed(nextPrinters) {
+			h.printersSucceeded = true
+		}
+		h.printers = nextPrinters
+	}
 	h.applied = seq
 	text := h.server.dataStatusText()
+	var status []LiveMessage
 	if text != h.dataStatus {
-		msgs = append(msgs, LiveMessage{Type: "data-status", Text: text})
+		status = []LiveMessage{{Type: "data-status", Text: text}}
 		h.dataStatus = text
 	}
 	timeout := h.writeTimeout
-	starters := h.enqueue(h.clientSlice(), msgs)
+	starters := h.enqueuePages(h.clientSlice(), queueMsgs, printerMsgs, status)
 	h.mu.Unlock()
-	h.drop(h.writeClients(ctx, starters, timeout))
+
+	broadcastCtx := ctx
+	if ctx.Err() != nil {
+		broadcastCtx = context.WithoutCancel(ctx)
+	}
+	h.drop(h.writeClients(broadcastCtx, starters, timeout))
 }
 
 // PlanListener is installed on the scheduler. It wakes the hub and does not read REST.
@@ -141,7 +190,8 @@ func (h *Hub) Start(ctx context.Context) {
 }
 
 func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("page") != "queue" {
+	page := r.URL.Query().Get("page")
+	if page != "queue" && page != "printers" {
 		writePlain(w, http.StatusBadRequest, "unknown page")
 		return
 	}
@@ -157,6 +207,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
+	page := r.URL.Query().Get("page")
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -168,17 +219,24 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	needRead := !h.succeeded
+	if page == "printers" {
+		needRead = !h.printersSucceeded
+	}
 	h.mu.Unlock()
 	if needRead {
 		h.Refresh(ctx)
 	}
 
-	client := &liveConn{conn: conn}
+	client := &liveConn{conn: conn, page: page}
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
 	text := h.server.dataStatusText()
+	snap := snapshotMessage(h.view)
+	if page == "printers" {
+		snap = LiveMessage{Type: "snapshot", HTML: h.printers.HTML}
+	}
 	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
-		snapshotMessage(h.view),
+		snap,
 		{Type: "data-status", Text: text},
 	})
 	timeout := h.writeTimeout
@@ -210,6 +268,33 @@ func (h *Hub) enqueue(clients []*liveConn, msgs []LiveMessage) []*liveConn {
 	var starters []*liveConn
 	for _, client := range clients {
 		if client.closed {
+			continue
+		}
+		client.pending = append(client.pending, msgs...)
+		if !client.writing {
+			client.writing = true
+			starters = append(starters, client)
+		}
+	}
+	return starters
+}
+
+// enqueuePages appends the diff for each client's page, then status when it changed.
+// The caller holds h.mu. Clients that were not already writing are returned so the caller can start them.
+func (h *Hub) enqueuePages(clients []*liveConn, queueMsgs, printerMsgs, status []LiveMessage) []*liveConn {
+	var starters []*liveConn
+	for _, client := range clients {
+		if client.closed {
+			continue
+		}
+		var msgs []LiveMessage
+		if client.page == "printers" {
+			msgs = append(msgs, printerMsgs...)
+		} else {
+			msgs = append(msgs, queueMsgs...)
+		}
+		msgs = append(msgs, status...)
+		if len(msgs) == 0 {
 			continue
 		}
 		client.pending = append(client.pending, msgs...)
@@ -370,11 +455,126 @@ func loadFailed(view *QueueView) bool {
 	if view == nil {
 		return true
 	}
-	return strings.HasPrefix(view.Banner, "Failed to load print jobs: ") ||
-		strings.HasPrefix(view.Banner, "Failed to load printers: ") ||
-		strings.HasPrefix(view.Banner, "Failed to load printer slots: ") ||
-		strings.HasPrefix(view.Banner, "Failed to load materials: ") ||
-		strings.HasPrefix(view.Banner, "Failed to load material variants: ")
+	return loadBanner(view.Banner)
+}
+
+func printersLoadFailed(view *printersLiveView) bool {
+	if view == nil {
+		return true
+	}
+	return loadBanner(view.Banner)
+}
+
+func loadBanner(banner string) bool {
+	return strings.HasPrefix(banner, "Failed to load print jobs: ") ||
+		strings.HasPrefix(banner, "Failed to load printers: ") ||
+		strings.HasPrefix(banner, "Failed to load printer slots: ") ||
+		strings.HasPrefix(banner, "Failed to load materials: ") ||
+		strings.HasPrefix(banner, "Failed to load material variants: ")
+}
+
+// printersDiff returns the messages that turn previous into next.
+// A nil previous view, a banner change, or the grid appearing or disappearing
+// yields a single snapshot. Otherwise it returns removes for disappeared ids,
+// then upserts in reverse display order for articles whose html or before changed.
+// before is the next printer id, or "" when the article is last.
+func printersDiff(previous, next *printersLiveView) []LiveMessage {
+	if previous == nil || previous.Banner != next.Banner || previous.Grid != next.Grid {
+		return []LiveMessage{{
+			Type: "snapshot",
+			HTML: next.HTML,
+		}}
+	}
+
+	nextID := make(map[string]struct{}, len(next.Articles))
+	for _, article := range next.Articles {
+		nextID[article.ID] = struct{}{}
+	}
+	var msgs []LiveMessage
+	for _, article := range previous.Articles {
+		if _, ok := nextID[article.ID]; !ok {
+			msgs = append(msgs, LiveMessage{Type: "remove", ID: article.ID})
+		}
+	}
+
+	prevHTML := make(map[string]string, len(previous.Articles))
+	prevBefore := make(map[string]string, len(previous.Articles))
+	for i, article := range previous.Articles {
+		prevHTML[article.ID] = article.HTML
+		prevBefore[article.ID] = articleBefore(previous.Articles, i)
+	}
+	var upserts []LiveMessage
+	for i, article := range next.Articles {
+		before := articleBefore(next.Articles, i)
+		html, seen := prevHTML[article.ID]
+		if seen && html == article.HTML && prevBefore[article.ID] == before {
+			continue
+		}
+		upserts = append(upserts, LiveMessage{
+			Type:   "upsert",
+			ID:     article.ID,
+			Before: before,
+			HTML:   article.HTML,
+		})
+	}
+	for i := len(upserts) - 1; i >= 0; i-- {
+		msgs = append(msgs, upserts[i])
+	}
+	return msgs
+}
+
+func articleBefore(articles []printerArticle, i int) string {
+	if i+1 < len(articles) {
+		return articles[i+1].ID
+	}
+	return ""
+}
+
+func parsePrintersLive(html string) *printersLiveView {
+	view := &printersLiveView{
+		HTML: html,
+		Grid: strings.Contains(html, `<div id="printers">`),
+	}
+	const open = `<div class="error">`
+	if i := strings.Index(html, open); i >= 0 {
+		rest := html[i+len(open):]
+		if end := strings.Index(rest, "</div>"); end >= 0 {
+			view.Banner = rest[:end]
+		}
+	}
+	rest := html
+	for {
+		i := strings.Index(rest, "<article ")
+		if i < 0 {
+			break
+		}
+		rest = rest[i:]
+		end := strings.Index(rest, "</article>")
+		if end < 0 {
+			break
+		}
+		article := rest[:end+len("</article>")]
+		rest = rest[end+len("</article>"):]
+		view.Articles = append(view.Articles, printerArticle{
+			ID:   printerArticleID(article),
+			HTML: article,
+		})
+	}
+	return view
+}
+
+func printerArticleID(article string) string {
+	const marker = `id="printer-`
+	i := strings.Index(article, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := article[i+len(marker):]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
 }
 
 func closeLive(conns []*liveConn) {

@@ -1397,9 +1397,13 @@ type readyRefreshObs struct {
 	committed bool
 	early     bool
 	block     bool
+	calls     int
 	ctx       context.Context
 	started   chan struct{}
 	release   chan struct{}
+	// second receives when the refresh reads jobs for the printers view.
+	// The queue view's read is the one that blocks in noteJobs.
+	second chan struct{}
 }
 
 func armReadyRefresh(api *viewClient, srv *Server, block bool) *readyRefreshObs {
@@ -1408,6 +1412,7 @@ func armReadyRefresh(api *viewClient, srv *Server, block bool) *readyRefreshObs 
 		block:   block,
 		started: make(chan struct{}, 1),
 		release: make(chan struct{}),
+		second:  make(chan struct{}, 1),
 	}
 	api.setJobsHook(obs.noteJobs)
 	return obs
@@ -1415,8 +1420,13 @@ func armReadyRefresh(api *viewClient, srv *Server, block bool) *readyRefreshObs 
 
 func (o *readyRefreshObs) noteJobs(ctx context.Context) {
 	o.mu.Lock()
+	o.calls++
+	n := o.calls
 	if o.ctx != nil {
 		o.mu.Unlock()
+		if n == 2 {
+			o.second <- struct{}{}
+		}
 		return
 	}
 	o.ctx = ctx
@@ -1513,6 +1523,11 @@ func assertReadyPostRefreshes(t *testing.T, srv *Server, api *viewClient, form u
 		t.Fatalf("refresh context = %v, want a live background context", err)
 	}
 	release()
+	select {
+	case <-obs.second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not read print jobs for the printers view")
+	}
 }
 
 func assertAboutTenSeconds(t *testing.T, ctx context.Context) {
