@@ -28,7 +28,7 @@ type printersLiveData struct {
 	Printers []printerCard
 }
 
-// printerCard is one floor block. running, ready, unmatched, and offline
+// printerCard is one floor block. running, ready, error, unmatched, and offline
 // render their blocks. Any other status renders the name only.
 type printerCard struct {
 	ID           string
@@ -39,6 +39,7 @@ type printerCard struct {
 	Materials    []JobMaterial
 	Progress     string
 	TimeLeft     string
+	Overlay      string
 }
 
 type printersView struct {
@@ -174,6 +175,10 @@ func (s *Server) printerCard(
 				card.TimeLeft = FormatTimeLeft(*sample.TimeRemaining)
 			}
 		}
+	case "error":
+		card.Thumbnail = current.PreviewURI()
+		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
+		card.Overlay = ErrorOverlay(current, sample.Event)
 	case "ready":
 		card.Thumbnail = next.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)

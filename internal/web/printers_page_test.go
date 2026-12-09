@@ -298,6 +298,92 @@ func TestPrintersPageOffline(t *testing.T) {
 	assertNoGroupMatching(t, api)
 }
 
+func TestPrintersPageErrorOverlay(t *testing.T) {
+	const (
+		printerID = "p-run"
+		buildURI  = "https://cdn.example/failed.png"
+		partURI   = "https://cdn.example/failed-part.png"
+	)
+
+	t.Run("failed job", func(t *testing.T) {
+		job := runningJob("failed", buildURI, partURI)
+		message := "filament runout"
+		job.ErrorMessage = &message
+		api := newRunningClient(job, nil)
+		api.printers[0].ConfirmedReady = true
+
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertStatusBlock(t, page, printerID, "error", "#dc2626")
+		assertJobThumbnail(t, article, buildURI, partURI)
+		assertFilamentChip(t, article)
+		assertClassText(t, article, "error-overlay", "filament runout")
+		assertOverlayOnThumbnail(t, article)
+		assertNoProgress(t, article)
+		assertReadyToggle(t, article, printerID, true)
+		assertErrorOverlayStyle(t, page)
+	})
+
+	t.Run("empty message", func(t *testing.T) {
+		job := runningJob("failed", buildURI, partURI)
+		empty := ""
+		job.ErrorMessage = &empty
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+		})
+
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertStatusBlock(t, page, printerID, "error", "#dc2626")
+		assertJobThumbnail(t, article, buildURI, partURI)
+		assertFilamentChip(t, article)
+		assertClassText(t, article, "error-overlay", "Error")
+		assertOverlayOnThumbnail(t, article)
+		assertNoProgress(t, article)
+		assertReadyToggle(t, article, printerID, false)
+	})
+
+	t.Run("paused error event", func(t *testing.T) {
+		job := runningJob("paused", buildURI, partURI)
+		message := "filament runout"
+		job.ErrorMessage = &message
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(90),
+			Event:         &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
+		})
+
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertStatusBlock(t, page, printerID, "error", "#dc2626")
+		assertClassText(t, article, "error-overlay", "nozzle clog")
+		if strings.Contains(article, "filament runout") {
+			t.Fatalf("overlay used the job errorMessage:\n%s", article)
+		}
+		assertJobThumbnail(t, article, buildURI, partURI)
+		assertFilamentChip(t, article)
+		assertOverlayOnThumbnail(t, article)
+		assertNoProgress(t, article)
+		assertReadyToggle(t, article, printerID, false)
+	})
+
+	t.Run("paused info event", func(t *testing.T) {
+		// The cache stores only the latest event, so an older error is this info event.
+		job := runningJob("paused", buildURI, partURI)
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+			Event:         &printago.TelemetryEvent{Severity: "info", Message: "heating"},
+		})
+
+		page := renderPrinters(t, newPrintersServer(t, api))
+		article := assertRunningBlock(t, page, printerID)
+		if strings.Contains(article, "error-overlay") {
+			t.Fatalf("info event rendered .error-overlay:\n%s", article)
+		}
+		assertClassText(t, article, "progress", "43%")
+		assertClassText(t, article, "time-left", "1h 12m")
+	})
+}
+
 func TestPrintersPageSharedNextJobIgnoresBuildPlate(t *testing.T) {
 	const (
 		earlyURI = "https://cdn.example/early.png"
@@ -1102,6 +1188,47 @@ func assertClassText(t *testing.T, html, class, want string) {
 	got, ok := classText(html, class)
 	if !ok || strings.TrimSpace(got) != want {
 		t.Fatalf(".%s = %q, want %q\n%s", class, got, want, html)
+	}
+}
+
+func assertOverlayOnThumbnail(t *testing.T, article string) {
+	t.Helper()
+	img := strings.Index(article, "job-thumbnail")
+	overlay := strings.Index(article, `class="error-overlay"`)
+	if img < 0 || overlay < img {
+		t.Fatalf(".error-overlay is not on the thumbnail:\n%s", article)
+	}
+	if strings.Contains(article[img:overlay], "</div>") {
+		t.Fatalf(".error-overlay is outside the thumbnail box:\n%s", article)
+	}
+}
+
+func assertErrorOverlayStyle(t *testing.T, pageHTML string) {
+	t.Helper()
+	const marker = ".error-overlay {"
+	i := strings.Index(pageHTML, marker)
+	if i < 0 {
+		t.Fatalf(".error-overlay rule missing:\n%s", pageHTML)
+	}
+	end := strings.Index(pageHTML[i:], "}")
+	if end < 0 {
+		t.Fatalf(".error-overlay rule is not closed:\n%s", pageHTML)
+	}
+	rule := pageHTML[i : i+end+1]
+	for _, want := range []string{
+		"position: absolute",
+		"top: 0",
+		"left: 0",
+		"right: 0",
+		"white-space: nowrap",
+		"overflow: hidden",
+		"text-overflow: ellipsis",
+		"rgba(220,38,38,0.92)",
+		"color: #fff",
+	} {
+		if !strings.Contains(rule, want) {
+			t.Fatalf(".error-overlay rule = %s, want %s", rule, want)
+		}
 	}
 }
 
