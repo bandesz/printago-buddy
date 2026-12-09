@@ -855,7 +855,7 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 		assertState(t, env.path, smartqueue.State{
 			Enabled:            false,
 			HasMergingSnapshot: false,
-			AutomaticMerging:   true,
+			AutomaticMerging:   false,
 			PrioritizedJobIDs:  []string{"keep"},
 		})
 		assertDisabledKeepsRows(t, before, env.sched.Snapshot())
@@ -916,6 +916,41 @@ func TestDisableSettingsErrorLeavesSwitchOff(t *testing.T) {
 			t.Fatalf("rows = %#v, want %#v", snap, before)
 		}
 		assertNoTagOrQueue(t, env.api.calls)
+	})
+}
+
+func TestDisableWithoutSnapshotRetriesRestore(t *testing.T) {
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{
+		Enabled:            true,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   true,
+	})
+	env.api.updateErr = errors.New("restore")
+
+	err := env.sched.Disable(context.Background())
+	if !errors.Is(err, env.api.updateErr) {
+		t.Fatalf("Disable() error = %v, want %v", err, env.api.updateErr)
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: true,
+		AutomaticMerging:   false,
+	})
+
+	env.api.updateErr = nil
+	env.api.resetCalls()
+	if err = env.sched.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	if len(env.api.updates) != 1 {
+		t.Fatalf("settings patches = %d, want the restore retried", len(env.api.updates))
+	}
+	assertMatchingRestored(t, env.api.updates[0], false)
+	assertState(t, env.path, smartqueue.State{
+		Enabled:            false,
+		HasMergingSnapshot: false,
+		AutomaticMerging:   false,
 	})
 }
 

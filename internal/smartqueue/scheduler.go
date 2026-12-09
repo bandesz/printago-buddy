@@ -245,6 +245,12 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 		return err
 	}
 	state.Enabled = false
+	// No snapshot still owes matching on and merging off. Save that before the
+	// call so a failed restore is retried, including after a restart.
+	if !state.HasMergingSnapshot {
+		state.HasMergingSnapshot = true
+		state.AutomaticMerging = false
+	}
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
 		s.mu.Unlock()
 		return err
@@ -252,10 +258,7 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 	s.settingsPending = true
 	s.passGen++
 	gen := s.passGen
-	merging := false
-	if state.HasMergingSnapshot {
-		merging = state.AutomaticMerging
-	}
+	merging := state.AutomaticMerging
 	s.publishSwitch(false)
 	s.signal()
 	s.mu.Unlock()
