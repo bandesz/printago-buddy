@@ -55,7 +55,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The active-job map, telemetry
 
 ### Task 1.4: REST reads for one job and for active statuses
-**Status:** in progress
+**Status:** done — `86b4802`
 - Files: Modify `internal/printago/client.go`, `internal/printago/client_test.go`, `internal/printago/store.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -69,7 +69,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Filling the active map from refresh, telemetry
 
 ### Task 1.5: Keep active jobs out of the pending map
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
