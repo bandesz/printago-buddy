@@ -1835,6 +1835,10 @@ func (a *enableAPI) GetActivePrintJobs(context.Context) ([]printago.PrintJob, er
 	return nil, nil
 }
 
+func (a *enableAPI) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
+	return printago.PrintTelemetry{}, nil
+}
+
 func (a *enableAPI) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }

@@ -1130,6 +1130,10 @@ func (c *recordingClient) GetActivePrintJobs(context.Context) ([]printago.PrintJ
 	return nil, nil
 }
 
+func (c *recordingClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
+	return printago.PrintTelemetry{}, nil
+}
+
 func (c *recordingClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	c.record("get-part-assignments")
 	return nil, nil

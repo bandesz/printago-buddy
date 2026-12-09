@@ -659,6 +659,10 @@ func (c *viewClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, e
 	return nil, nil
 }
 
+func (c *viewClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
+	return printago.PrintTelemetry{}, nil
+}
+
 func (c *viewClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	c.record("get-part-assignments")
 	if c.partErr != nil {

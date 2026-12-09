@@ -44,6 +44,7 @@ type ClientInterface interface {
 	GetPrintJob(ctx context.Context, id string) (PrintJob, error)
 	GetPrintJobsByStatus(ctx context.Context, status string) ([]PrintJob, error)
 	GetActivePrintJobs(ctx context.Context) ([]PrintJob, error)
+	GetPrintJobTelemetry(ctx context.Context, id string) (PrintTelemetry, error)
 	GetPartMaterialAssignments(ctx context.Context, partID string) ([]PartMaterialAssignment, error)
 	CancelPrintJob(ctx context.Context, jobID string) error
 	PrioritizePrintJob(ctx context.Context, jobID string) error
@@ -248,6 +249,61 @@ func (c *Client) GetPrintJobsByStatus(ctx context.Context, status string) ([]Pri
 			return jobs, nil
 		}
 	}
+}
+
+// GetPrintJobTelemetry returns the sample and event with the greatest t for one print job.
+func (c *Client) GetPrintJobTelemetry(ctx context.Context, id string) (PrintTelemetry, error) {
+	var payload telemetryPayload
+	if err := c.do(ctx, http.MethodGet, "/v1/print-jobs/"+id+"/telemetry", nil, &payload); err != nil {
+		return PrintTelemetry{}, err
+	}
+	return latestTelemetry(payload), nil
+}
+
+type telemetryPayload struct {
+	Samples []telemetrySample `json:"samples"`
+	Events  []telemetryEvent  `json:"events"`
+}
+
+type telemetrySample struct {
+	T             float64  `json:"t"`
+	Percent       *float64 `json:"percent"`
+	TimeRemaining *float64 `json:"timeRemaining"`
+}
+
+type telemetryEvent struct {
+	T        float64 `json:"t"`
+	Severity string  `json:"severity"`
+	Message  string  `json:"message"`
+	At       string  `json:"at"`
+}
+
+func latestTelemetry(payload telemetryPayload) PrintTelemetry {
+	var out PrintTelemetry
+	if len(payload.Samples) > 0 {
+		best := payload.Samples[0]
+		for _, sample := range payload.Samples[1:] {
+			if sample.T > best.T {
+				best = sample
+			}
+		}
+		out.Percent = best.Percent
+		out.TimeRemaining = best.TimeRemaining
+	}
+	if len(payload.Events) > 0 {
+		best := payload.Events[0]
+		for _, event := range payload.Events[1:] {
+			if event.T > best.T {
+				best = event
+			}
+		}
+		out.Event = &TelemetryEvent{
+			Severity: best.Severity,
+			Message:  best.Message,
+			At:       best.At,
+		}
+	}
+	return out
 }
 
 // GetActivePrintJobs returns printing, paused, and sending-to-printer jobs.

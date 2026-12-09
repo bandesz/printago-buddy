@@ -112,6 +112,9 @@ func (c *passClient) GetPrintJobsByStatus(context.Context, string) ([]printago.P
 func (c *passClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
 	return nil, nil
 }
+func (c *passClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
+	return printago.PrintTelemetry{}, nil
+}
 func (c *passClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }

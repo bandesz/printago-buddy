@@ -50,6 +50,9 @@ func (m *mockClient) GetPrintJobsByStatus(context.Context, string) ([]printago.P
 func (m *mockClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
 	return nil, nil
 }
+func (m *mockClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {
+	return printago.PrintTelemetry{}, nil
+}
 func (m *mockClient) GetPartMaterialAssignments(_ context.Context, _ string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }

@@ -526,6 +526,129 @@ func TestGetPrintJob(t *testing.T) {
 	}
 }
 
+func TestGetPrintJobTelemetry(t *testing.T) {
+	const path = "/v1/print-jobs/job123/telemetry"
+
+	t.Run("latest sample", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [
+				{"t": 4, "percent": 1, "timeRemaining": 1, "extra": 1},
+				{"t": 10, "percent": 42.5, "timeRemaining": 90}
+			],
+			"events": [{"t": 1, "severity": "info", "message": "ok", "at": "2026-01-01T00:00:00Z"}],
+			"printerStats": {}
+		}`)
+		assertFloatPtr(t, "percent", got.Percent, floatPtr(42.5))
+		assertFloatPtr(t, "timeRemaining", got.TimeRemaining, floatPtr(90))
+	})
+
+	t.Run("null percent", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [
+				{"t": 1, "percent": 10, "timeRemaining": 5},
+				{"t": 9, "percent": null, "timeRemaining": 90}
+			],
+			"events": []
+		}`)
+		assertFloatPtr(t, "percent", got.Percent, nil)
+		assertFloatPtr(t, "timeRemaining", got.TimeRemaining, floatPtr(90))
+	})
+
+	t.Run("null time remaining", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [
+				{"t": 1, "percent": 1, "timeRemaining": 5},
+				{"t": 9, "percent": 12.5, "timeRemaining": null}
+			],
+			"events": []
+		}`)
+		assertFloatPtr(t, "percent", got.Percent, floatPtr(12.5))
+		assertFloatPtr(t, "timeRemaining", got.TimeRemaining, nil)
+	})
+
+	t.Run("no samples", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [],
+			"events": [{"t": 3, "severity": "error", "message": "jam", "at": "2026-01-01T00:00:00Z"}]
+		}`)
+		assertFloatPtr(t, "percent", got.Percent, nil)
+		assertFloatPtr(t, "timeRemaining", got.TimeRemaining, nil)
+		if got.Event == nil || got.Event.Severity != "error" || got.Event.Message != "jam" {
+			t.Fatalf("event = %+v, want the only event", got.Event)
+		}
+	})
+
+	t.Run("no events", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [{"t": 2, "percent": 3, "timeRemaining": 4}],
+			"events": []
+		}`)
+		assertFloatPtr(t, "percent", got.Percent, floatPtr(3))
+		if got.Event != nil {
+			t.Fatalf("event = %+v, want nil", *got.Event)
+		}
+	})
+
+	t.Run("later event wins", func(t *testing.T) {
+		got := fetchPrintJobTelemetry(t, path, `{
+			"samples": [{"t": 10, "percent": 42.5, "timeRemaining": 90}],
+			"events": [
+				{"t": 3, "severity": "error", "message": "jam", "at": "2026-01-01T00:00:00Z"},
+				{"t": 8, "severity": "info", "message": "resumed", "at": "2026-01-02T00:00:00Z"}
+			]
+		}`)
+		if got.Event == nil {
+			t.Fatal("event = nil, want the later event")
+		}
+		if got.Event.Severity != "info" || got.Event.Message != "resumed" || got.Event.At != "2026-01-02T00:00:00Z" {
+			t.Fatalf("event = %+v, want the later info event", *got.Event)
+		}
+	})
+}
+
+func fetchPrintJobTelemetry(t *testing.T, wantPath, body string) printago.PrintTelemetry {
+	t.Helper()
+	var gotMethod, gotPath string
+	_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		w.Header().Set("content-type", "application/json")
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	})))
+
+	got, err := client.GetPrintJobTelemetry(context.Background(), "job123")
+	if err != nil {
+		t.Fatalf("GetPrintJobTelemetry: %v", err)
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("method = %q, want GET", gotMethod)
+	}
+	if gotPath != wantPath {
+		t.Errorf("path = %q, want %s", gotPath, wantPath)
+	}
+	return got
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+func assertFloatPtr(t *testing.T, name string, got, want *float64) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Fatalf("%s = %v, want nil", name, *got)
+		}
+		return
+	}
+	if got == nil {
+		t.Fatalf("%s = nil, want %v", name, *want)
+	}
+	if *got != *want {
+		t.Fatalf("%s = %v, want %v", name, *got, *want)
+	}
+}
+
 func TestGetPrintJobsByStatus(t *testing.T) {
 	const pageSize = 200
 

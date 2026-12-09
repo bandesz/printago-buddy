@@ -240,3 +240,19 @@ func (c *TroubleshootCheck) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
+// PrintTelemetry is the latest sample and event for one print job.
+// Percent and TimeRemaining come from the sample with the greatest t.
+// A null or missing number is nil. Event is nil when the response has no events.
+type PrintTelemetry struct {
+	Percent       *float64
+	TimeRemaining *float64
+	Event         *TelemetryEvent
+}
+
+// TelemetryEvent is the telemetry event with the greatest t.
+type TelemetryEvent struct {
+	Severity string
+	Message  string
+	At       string
+}
