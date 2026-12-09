@@ -1,5 +1,12 @@
 package smartqueue
 
+import (
+	"slices"
+	"strings"
+)
+
+const buildPlatePrefix = "build_plate_"
+
 // Verdict is one printer row from group matching.
 // FirstFailedCheck is empty when that printer failed no check.
 type Verdict struct {
@@ -48,6 +55,20 @@ func Edges(jobID string, verdicts []Verdict, checks map[string][]Check) []Edge {
 	return out
 }
 
+// PreviewEdges returns every edge Edges returns, plus an edge Edges refuses
+// when the only reason is a build-plate tag this preview ignores.
+// printerTags maps a printer id to that printer's tag names.
+// A nil or missing entry means the printer has no tags.
+func PreviewEdges(jobID string, verdicts []Verdict, checks map[string][]Check, printerTags map[string][]string) []Edge {
+	var out []Edge
+	for _, v := range verdicts {
+		if verdictEligible(v) && previewHasEdge(v, checks[v.PrinterID], printerTags[v.PrinterID]) {
+			out = append(out, Edge{JobID: jobID, PrinterID: v.PrinterID})
+		}
+	}
+	return out
+}
+
 func findVerdict(verdicts []Verdict, printerID string) (Verdict, bool) {
 	for _, v := range verdicts {
 		if v.PrinterID == printerID {
@@ -82,14 +103,60 @@ func printerHasEdge(v Verdict, checks []Check) bool {
 // ready, staggered-start-hold, or subscription-slots.
 // available removes the printer, the same as enabled, online, and in-maintenance.
 func tagsMatchEdge(checks []Check) bool {
+	return tagsAllowEdge(checks, func(cmp Comparison) bool {
+		return cmp.Matched || reservationKey(cmp.Key)
+	})
+}
+
+func previewHasEdge(v Verdict, checks []Check, tags []string) bool {
+	if printerHasEdge(v, checks) {
+		return true
+	}
+	return v.FirstFailedCheck == "tags-match" && previewTagsMatchEdge(checks, tags)
+}
+
+func previewTagsMatchEdge(checks []Check, tags []string) bool {
+	return tagsAllowEdge(checks, func(cmp Comparison) bool {
+		return previewComparisonIgnored(cmp, tags)
+	})
+}
+
+func tagsAllowEdge(checks []Check, ignored func(Comparison) bool) bool {
 	for _, check := range checks {
 		if check.Code != "tags-match" && !check.Passed && !nonBlockingFailure(check.Code) {
 			return false
 		}
 		for _, cmp := range check.Comparisons {
-			if !cmp.Matched && !reservationKey(cmp.Key) {
+			if !ignored(cmp) {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// previewComparisonIgnored reports whether a failing comparison is a tag this
+// preview does not treat as a refusal. Reservation keys stay ignored.
+func previewComparisonIgnored(cmp Comparison, tags []string) bool {
+	if cmp.Matched || reservationKey(cmp.Key) || strings.HasPrefix(cmp.Key, buildPlatePrefix) {
+		return true
+	}
+	if cmp.Key != userTagsKey {
+		return false
+	}
+	return userTagsOnlyMissingBuildPlate(cmp.Requirement, tags)
+}
+
+// userTagsOnlyMissingBuildPlate is true when requirement is an &= list and
+// every token missing from tags starts with build_plate_.
+func userTagsOnlyMissingBuildPlate(requirement string, tags []string) bool {
+	if !strings.HasPrefix(requirement, andPrefix) {
+		return false
+	}
+	body := strings.TrimPrefix(requirement, andPrefix)
+	for _, token := range strings.Split(body, tagSep) {
+		if !slices.Contains(tags, token) && !strings.HasPrefix(token, buildPlatePrefix) {
+			return false
 		}
 	}
 	return true
