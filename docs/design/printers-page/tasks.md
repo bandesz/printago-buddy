@@ -212,7 +212,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.2: Running block
-**Status:** in progress
+**Status:** done — `3bf2a6b`
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 2, Flow 9 step 4
@@ -231,7 +231,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.3: Ready, unmatched, and offline blocks
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 3, Flow 5, Flow 6
