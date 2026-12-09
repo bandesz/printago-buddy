@@ -481,6 +481,170 @@ func TestGetPrintJobsPages(t *testing.T) {
 	}
 }
 
+func TestGetPrintJob(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotQuery url.Values
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
+		w.Header().Set("content-type", "application/json")
+		if _, err := w.Write([]byte(`{
+			"id": "job123",
+			"status": "failed",
+			"partBuild": {
+				"id": "build123",
+				"materialAssignments": {"1": [{"variantId": "sku-red"}]}
+			}
+		}`)); err != nil {
+			t.Fatal(err)
+		}
+	}))
+
+	got, err := client.GetPrintJob(context.Background(), "job123")
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("method = %q, want GET", gotMethod)
+	}
+	if gotPath != "/v1/print-jobs/job123" {
+		t.Errorf("path = %q, want /v1/print-jobs/job123", gotPath)
+	}
+	if gotQuery.Get("include") != "partBuild" {
+		t.Errorf("include = %q, want partBuild", gotQuery.Get("include"))
+	}
+	if got.ID != "job123" || got.Status != "failed" {
+		t.Errorf("job = %+v, want id job123 status failed", got)
+	}
+	if got.PartBuild == nil || got.PartBuild.ID != "build123" {
+		t.Fatalf("partBuild = %#v, want build123", got.PartBuild)
+	}
+	specs := got.PartBuild.MaterialAssignments["1"]
+	if len(specs) != 1 || specs[0].VariantID != "sku-red" {
+		t.Errorf("partBuild assignments = %#v, want variant sku-red", got.PartBuild.MaterialAssignments)
+	}
+}
+
+func TestGetPrintJobsByStatus(t *testing.T) {
+	const pageSize = 200
+
+	pageOne := make([]printago.PrintJob, pageSize)
+	for i := range pageOne {
+		pageOne[i] = printago.PrintJob{ID: fmt.Sprintf("print-%d", i)}
+	}
+	pageTwo := []printago.PrintJob{{
+		ID:        "print-last",
+		PartBuild: &printago.PartBuild{ID: "build-last"},
+	}}
+
+	var queries []url.Values
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %q, want GET", r.Method)
+		}
+		if r.URL.Path != "/v1/print-jobs" {
+			t.Errorf("path = %q, want /v1/print-jobs", r.URL.Path)
+		}
+		queries = append(queries, r.URL.Query())
+		switch r.URL.Query().Get("offset") {
+		case "":
+			writeJSON(t, w, pageOne)
+		case "200":
+			writeJSON(t, w, pageTwo)
+		default:
+			t.Errorf("unexpected offset %q", r.URL.Query().Get("offset"))
+			writeJSON(t, w, []printago.PrintJob{})
+		}
+	}))
+
+	got, err := client.GetPrintJobsByStatus(context.Background(), "printing")
+	if err != nil {
+		t.Fatalf("GetPrintJobsByStatus: %v", err)
+	}
+
+	if len(queries) != 2 {
+		t.Fatalf("got %d requests, want 2 (full page then a short page)", len(queries))
+	}
+	for i, q := range queries {
+		if q.Get("status") != "printing" {
+			t.Errorf("request %d status = %q, want printing", i, q.Get("status"))
+		}
+		if q.Get("hidden") != "false" {
+			t.Errorf("request %d hidden = %q, want false", i, q.Get("hidden"))
+		}
+		if q.Get("sort") != "queueOrder" {
+			t.Errorf("request %d sort = %q, want queueOrder", i, q.Get("sort"))
+		}
+		if q.Get("include") != "partBuild" {
+			t.Errorf("request %d include = %q, want partBuild", i, q.Get("include"))
+		}
+		if q.Get("limit") != "200" {
+			t.Errorf("request %d limit = %q, want 200", i, q.Get("limit"))
+		}
+	}
+	if queries[0].Get("offset") != "" {
+		t.Errorf("first offset = %q, want it omitted", queries[0].Get("offset"))
+	}
+	if queries[1].Get("offset") != "200" {
+		t.Errorf("second offset = %q, want 200", queries[1].Get("offset"))
+	}
+
+	want := append(append([]printago.PrintJob{}, pageOne...), pageTwo...)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %d jobs, want page one then page two (%d)", len(got), len(want))
+	}
+}
+
+func TestClientGetActivePrintJobs(t *testing.T) {
+	printing := printago.PrintJob{ID: "job-printing", PartBuild: &printago.PartBuild{ID: "build-printing"}}
+	paused := printago.PrintJob{ID: "job-paused"}
+	sending := printago.PrintJob{ID: "job-sending", Status: "sending-to-printer"}
+
+	var queries []url.Values
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %q, want GET", r.Method)
+		}
+		if r.URL.Path != "/v1/print-jobs" {
+			t.Errorf("path = %q, want /v1/print-jobs", r.URL.Path)
+		}
+		queries = append(queries, r.URL.Query())
+		switch r.URL.Query().Get("status") {
+		case "printing":
+			writeJSON(t, w, []printago.PrintJob{printing})
+		case "paused":
+			writeJSON(t, w, []printago.PrintJob{paused})
+		case "sending-to-printer":
+			writeJSON(t, w, []printago.PrintJob{sending})
+		default:
+			t.Errorf("status = %q, want printing, paused, or sending-to-printer", r.URL.Query().Get("status"))
+			writeJSON(t, w, []printago.PrintJob{})
+		}
+	}))
+
+	got, err := client.GetActivePrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	if len(queries) != 3 {
+		t.Fatalf("got %d requests, want printing, paused, and sending-to-printer", len(queries))
+	}
+	wantStatus := []string{"printing", "paused", "sending-to-printer"}
+	for i, q := range queries {
+		if q.Get("status") != wantStatus[i] {
+			t.Errorf("request %d status = %q, want %q", i, q.Get("status"), wantStatus[i])
+		}
+		if q.Get("hidden") != "false" || q.Get("limit") != "200" || q.Get("sort") != "queueOrder" || q.Get("include") != "partBuild" {
+			t.Errorf("request %d query = %v, want hidden=false limit=200 sort=queueOrder include=partBuild", i, q)
+		}
+	}
+	want := []printago.PrintJob{printing, paused, sending}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want printing then paused then sending-to-printer", got)
+	}
+}
+
 func TestPrintJob_decodesSKUMaterialAssignments(t *testing.T) {
 	raw := []byte(`{
 		"id": "aaaaaaaaaaaaaaaaaaaaaaaa",

@@ -41,6 +41,9 @@ type ClientInterface interface {
 	UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error
 	ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error
 	GetPrintJobs(ctx context.Context) ([]PrintJob, error)
+	GetPrintJob(ctx context.Context, id string) (PrintJob, error)
+	GetPrintJobsByStatus(ctx context.Context, status string) ([]PrintJob, error)
+	GetActivePrintJobs(ctx context.Context) ([]PrintJob, error)
 	GetPartMaterialAssignments(ctx context.Context, partID string) ([]PartMaterialAssignment, error)
 	CancelPrintJob(ctx context.Context, jobID string) error
 	PrioritizePrintJob(ctx context.Context, jobID string) error
@@ -212,10 +215,27 @@ func (c *Client) GetPartMaterialAssignments(ctx context.Context, partID string) 
 // partBuild is included because a SKU variant's resolved filament colors live
 // on the build.
 func (c *Client) GetPrintJobs(ctx context.Context) ([]PrintJob, error) {
+	return c.GetPrintJobsByStatus(ctx, "pending")
+}
+
+// GetPrintJob returns one print job, including its partBuild.
+func (c *Client) GetPrintJob(ctx context.Context, id string) (PrintJob, error) {
+	var job PrintJob
+	path := "/v1/print-jobs/" + id + "?include=partBuild"
+	if err := c.do(ctx, http.MethodGet, path, nil, &job); err != nil {
+		return PrintJob{}, err
+	}
+	return job, nil
+}
+
+// GetPrintJobsByStatus returns visible print jobs for one status. Each request
+// uses hidden=false, limit=200, sort=queueOrder, and include=partBuild, then
+// follows offset until a page is shorter than that limit.
+func (c *Client) GetPrintJobsByStatus(ctx context.Context, status string) ([]PrintJob, error) {
 	const pageSize = 200
 	var jobs []PrintJob
 	for offset := 0; ; offset += pageSize {
-		path := "/v1/print-jobs?status=pending&hidden=false&limit=200&sort=queueOrder&include=partBuild"
+		path := "/v1/print-jobs?status=" + status + "&hidden=false&limit=200&sort=queueOrder&include=partBuild"
 		if offset > 0 {
 			path += fmt.Sprintf("&offset=%d", offset)
 		}
@@ -228,6 +248,19 @@ func (c *Client) GetPrintJobs(ctx context.Context) ([]PrintJob, error) {
 			return jobs, nil
 		}
 	}
+}
+
+// GetActivePrintJobs returns printing, paused, and sending-to-printer jobs.
+func (c *Client) GetActivePrintJobs(ctx context.Context) ([]PrintJob, error) {
+	var jobs []PrintJob
+	for _, status := range []string{"printing", "paused", "sending-to-printer"} {
+		page, err := c.GetPrintJobsByStatus(ctx, status)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, page...)
+	}
+	return jobs, nil
 }
 
 // CancelPrintJob cancels a single queued or in-progress print job.

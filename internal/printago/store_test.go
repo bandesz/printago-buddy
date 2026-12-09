@@ -2135,6 +2135,45 @@ func TestStoreConnectionLost(t *testing.T) {
 	assertSnapshotFieldsKept(t, job, "build-2", secondBuild, secondPart)
 }
 
+// failIfCalled panics if a store read calls the inner client.
+type failIfCalled struct {
+	printago.ClientInterface
+}
+
+func TestStoreGetActivePrintJobs(t *testing.T) {
+	store := printago.NewStore(failIfCalled{})
+	_, err := store.GetActivePrintJobs(context.Background())
+	assertNotLoaded(t, err, "active print jobs not loaded")
+}
+
+func TestStoreGetPrintJob(t *testing.T) {
+	store := printago.NewStore(failIfCalled{})
+	job, err := store.GetPrintJob(context.Background(), "job123")
+	if err == nil || err.Error() != "print job not found" {
+		t.Fatalf("error = %v, want print job not found", err)
+	}
+	if job.ID != "" {
+		t.Fatalf("job id = %q, want empty", job.ID)
+	}
+}
+
+func TestStoreGetPrintJobsByStatus(t *testing.T) {
+	inner := &snapshotClient{}
+	store := printago.NewStore(inner)
+	got, err := store.GetPrintJobsByStatus(context.Background(), "printing")
+	if err != nil {
+		t.Fatalf("GetPrintJobsByStatus: %v", err)
+	}
+	want := []printago.PrintJob{{ID: "status-printing"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("jobs = %+v, want %+v", got, want)
+	}
+	calls := inner.snapshotCalls()
+	if len(calls) != 1 || calls[0].method != "GetPrintJobsByStatus" || calls[0].partID != "printing" {
+		t.Fatalf("inner calls = %+v, want one GetPrintJobsByStatus printing", calls)
+	}
+}
+
 func TestStoreGetBeforeAttempt(t *testing.T) {
 	store := printago.NewStore(&snapshotClient{})
 	ctx := context.Background()
@@ -3978,6 +4017,21 @@ func (c *snapshotClient) GetPrintJobs(context.Context) ([]printago.PrintJob, err
 		block()
 	}
 	return rows, err
+}
+
+func (c *snapshotClient) GetPrintJob(_ context.Context, id string) (printago.PrintJob, error) {
+	c.record("GetPrintJob", id)
+	return printago.PrintJob{}, nil
+}
+
+func (c *snapshotClient) GetPrintJobsByStatus(_ context.Context, status string) ([]printago.PrintJob, error) {
+	c.record("GetPrintJobsByStatus", status)
+	return []printago.PrintJob{{ID: "status-" + status}}, nil
+}
+
+func (c *snapshotClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	c.record("GetActivePrintJobs", "")
+	return nil, nil
 }
 
 func (c *snapshotClient) GetPartMaterialAssignments(_ context.Context, partID string) ([]printago.PartMaterialAssignment, error) {

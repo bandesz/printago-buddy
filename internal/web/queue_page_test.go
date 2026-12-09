@@ -1118,6 +1118,18 @@ func (c *recordingClient) GetPrintJobs(context.Context) ([]printago.PrintJob, er
 	return out, nil
 }
 
+func (c *recordingClient) GetPrintJob(context.Context, string) (printago.PrintJob, error) {
+	return printago.PrintJob{}, nil
+}
+
+func (c *recordingClient) GetPrintJobsByStatus(context.Context, string) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+
+func (c *recordingClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+
 func (c *recordingClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	c.record("get-part-assignments")
 	return nil, nil

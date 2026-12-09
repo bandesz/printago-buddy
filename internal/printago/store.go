@@ -38,6 +38,8 @@ var (
 	ErrMaterialsNotLoaded = errors.New("materials not loaded")
 	// ErrMaterialVariantsNotLoaded is returned when material variants have not been loaded.
 	ErrMaterialVariantsNotLoaded = errors.New("material variants not loaded")
+	// ErrActivePrintJobsNotLoaded is returned when active print jobs have not been loaded.
+	ErrActivePrintJobsNotLoaded = errors.New("active print jobs not loaded")
 )
 
 var notLoadedError = map[string]error{
@@ -224,6 +226,18 @@ func (s *Store) GetPrintJobs(context.Context) ([]PrintJob, error) {
 		return out[i].ID < out[j].ID
 	})
 	return out, nil
+}
+
+func (s *Store) GetPrintJob(context.Context, string) (PrintJob, error) {
+	return PrintJob{}, errors.New("print job not found")
+}
+
+func (s *Store) GetPrintJobsByStatus(ctx context.Context, status string) ([]PrintJob, error) {
+	return s.inner.GetPrintJobsByStatus(ctx, status)
+}
+
+func (s *Store) GetActivePrintJobs(context.Context) ([]PrintJob, error) {
+	return nil, ErrActivePrintJobsNotLoaded
 }
 
 func (s *Store) GetPartMaterialAssignments(_ context.Context, partID string) ([]PartMaterialAssignment, error) {

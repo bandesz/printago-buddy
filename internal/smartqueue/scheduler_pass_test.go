@@ -103,6 +103,15 @@ func (c *passClient) GetMaterialVariants(context.Context) ([]printago.MaterialVa
 func (c *passClient) UpdatePrinterTags(context.Context, string, []string) error { return nil }
 func (c *passClient) ConfirmPrinterReady(context.Context, string, bool) error   { return nil }
 func (c *passClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) { return nil, nil }
+func (c *passClient) GetPrintJob(context.Context, string) (printago.PrintJob, error) {
+	return printago.PrintJob{}, nil
+}
+func (c *passClient) GetPrintJobsByStatus(context.Context, string) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+func (c *passClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	return nil, nil
+}
 func (c *passClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }

@@ -1823,6 +1823,18 @@ func (a *enableAPI) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
 	return append([]printago.PrintJob(nil), a.jobs...), nil
 }
 
+func (a *enableAPI) GetPrintJob(context.Context, string) (printago.PrintJob, error) {
+	return printago.PrintJob{}, nil
+}
+
+func (a *enableAPI) GetPrintJobsByStatus(context.Context, string) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+
+func (a *enableAPI) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+
 func (a *enableAPI) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }

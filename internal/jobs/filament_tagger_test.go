@@ -41,6 +41,15 @@ func (m *mockClient) GetMaterialVariants(_ context.Context) ([]printago.Material
 func (m *mockClient) GetPrintJobs(_ context.Context) ([]printago.PrintJob, error) {
 	return nil, nil
 }
+func (m *mockClient) GetPrintJob(context.Context, string) (printago.PrintJob, error) {
+	return printago.PrintJob{}, nil
+}
+func (m *mockClient) GetPrintJobsByStatus(context.Context, string) ([]printago.PrintJob, error) {
+	return nil, nil
+}
+func (m *mockClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	return nil, nil
+}
 func (m *mockClient) GetPartMaterialAssignments(_ context.Context, _ string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }
