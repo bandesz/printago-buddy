@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
 	printJobsEntity        = "print_jobs"
+	activePrintJobsEntity  = "active_print_jobs"
 	printersEntity         = "printers"
 	printerSlotsEntity     = "printer_slots"
 	materialsEntity        = "materials"
@@ -240,15 +242,21 @@ func (s *Store) GetPrintJobsByStatus(ctx context.Context, status string) ([]Prin
 }
 
 // GetActivePrintJobs returns copies of the active map, ordered by queueOrder
-// then id. It does not call REST. Until an active status has been stored, the
-// error is ErrActivePrintJobsNotLoaded.
+// then id. It does not call REST. MQTT rows are returned once an active status
+// has been stored. Before the first REST attempt the error is
+// ErrActivePrintJobsNotLoaded. After a failed first attempt the error is that
+// REST error. After the first successful fill the map is returned, including
+// when it is empty.
 func (s *Store) GetActivePrintJobs(context.Context) ([]PrintJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.activeKnown {
-		return nil, ErrActivePrintJobsNotLoaded
+	if s.activeKnown || !s.restAt[activePrintJobsEntity].IsZero() {
+		return sortedPrintJobCopies(s.activeJobs), nil
 	}
-	return sortedPrintJobCopies(s.activeJobs), nil
+	if err := s.loadErr[activePrintJobsEntity]; err != nil {
+		return nil, err
+	}
+	return nil, ErrActivePrintJobsNotLoaded
 }
 
 func (s *Store) GetPartMaterialAssignments(_ context.Context, partID string) ([]PartMaterialAssignment, error) {
@@ -419,6 +427,12 @@ func (s *Store) Connected(ctx context.Context) {
 	variants, variantsErr := s.inner.GetMaterialVariants(ctx)
 	jobs, jobsErr := s.inner.GetPrintJobs(ctx)
 
+	activePrinters := printers
+	if printersErr != nil {
+		activePrinters = s.storedPrinters()
+	}
+	activeJobs, activeErr := s.readActivePrintJobs(ctx, activePrinters)
+
 	var partIDs []string
 	if jobsErr != nil {
 		partIDs = s.storedPartIDs()
@@ -459,6 +473,12 @@ func (s *Store) Connected(ctx context.Context) {
 		s.partBuildAt = now
 	}
 	s.rememberRead(printJobsEntity, jobsErr)
+	if activeErr == nil {
+		s.activeJobs = mergeJobMap(s.activeJobs, activeJobs, map[string]struct{}{})
+		s.restAt[activePrintJobsEntity] = now
+		s.activeKnown = true
+	}
+	s.rememberRead(activePrintJobsEntity, activeErr)
 	if assignmentsErr == nil {
 		s.assignments = indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID })
 		s.restAt[partAssignmentsEntity] = now
@@ -474,6 +494,105 @@ func (s *Store) Connected(ctx context.Context) {
 	if notify != nil {
 		notify()
 	}
+}
+
+// RefreshActivePrintJobs reads printing, paused, and sending-to-printer jobs,
+// then one job per stored printingJobId missing from that result. A 404 omits
+// that id. Any other error keeps the previous active map and clock.
+func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
+	stamp, printers := s.beginActiveRead()
+	jobs, err := s.readActivePrintJobs(ctx, printers)
+	s.mu.Lock()
+	touched := s.takeTouched(activePrintJobsEntity)
+	if s.staleRead(stamp) {
+		s.mu.Unlock()
+		return
+	}
+	if err != nil {
+		s.rememberRead(activePrintJobsEntity, err)
+		s.mu.Unlock()
+		return
+	}
+	s.activeJobs = mergeJobMap(s.activeJobs, jobs, touched)
+	s.restAt[activePrintJobsEntity] = s.now()
+	s.activeKnown = true
+	s.rememberRead(activePrintJobsEntity, nil)
+	s.mu.Unlock()
+	s.changed()
+}
+
+// beginActiveRead opens the active-job touch window and copies the printers
+// whose printingJobId values this refresh will fill. The caller does not hold s.mu.
+func (s *Store) beginActiveRead() (readStamp, []Printer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.touched[activePrintJobsEntity] = map[string]struct{}{}
+	return readStamp{generation: s.generation, epoch: s.epoch}, s.printerList()
+}
+
+func (s *Store) storedPrinters() []Printer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.printerList()
+}
+
+// printerList copies the stored printers. The caller holds s.mu.
+func (s *Store) printerList() []Printer {
+	out := make([]Printer, 0, len(s.printers))
+	for _, row := range s.printers {
+		out = append(out, row)
+	}
+	return out
+}
+
+// readActivePrintJobs loads the active list, then each stored printingJobId
+// that the list omitted. A 404 omits that id. Any other error fails the read.
+func (s *Store) readActivePrintJobs(ctx context.Context, printers []Printer) ([]PrintJob, error) {
+	jobs, err := s.inner.GetActivePrintJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	have := make(map[string]struct{}, len(jobs))
+	for _, job := range jobs {
+		have[job.ID] = struct{}{}
+	}
+	ordered := append([]Printer(nil), printers...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
+	for _, printer := range ordered {
+		id := printingJobID(printer)
+		if id == "" {
+			continue
+		}
+		if _, ok := have[id]; ok {
+			continue
+		}
+		job, jobErr := s.inner.GetPrintJob(ctx, id)
+		if jobErr != nil {
+			if isMissingPrintJob(jobErr) {
+				have[id] = struct{}{}
+				continue
+			}
+			return nil, jobErr
+		}
+		have[id] = struct{}{}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+func printingJobID(printer Printer) string {
+	if printer.PrintingJobID == nil {
+		return ""
+	}
+	return *printer.PrintingJobID
+}
+
+func isMissingPrintJob(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) && api.Status == 404 {
+		return true
+	}
+	return strings.Contains(err.Error(), "404")
 }
 
 // RefreshPrintJobs reads print jobs outside the lock and merges them.
@@ -626,9 +745,17 @@ func (s *Store) noteCollectionTouched(collection string) {
 // mergePrintJobs replaces jobs that were not applied during the fetch.
 // A touched id keeps the stored job and copies partBuild and the thumbnail
 // URIs from the REST job, including when those REST values are nil.
+// Active rows are left in place.
 func (s *Store) mergePrintJobs(jobs []PrintJob, touched map[string]struct{}) {
+	s.jobs = mergeJobMap(s.jobs, jobs, touched)
+}
+
+// mergeJobMap keeps a touched id's stored row, copies partBuild and the
+// thumbnail URIs from REST onto that row, replaces every other returned id,
+// and drops an id that is in neither set.
+func mergeJobMap(stored map[string]PrintJob, jobs []PrintJob, touched map[string]struct{}) map[string]PrintJob {
 	next := make(map[string]PrintJob, len(jobs)+len(touched))
-	for id, job := range s.jobs {
+	for id, job := range stored {
 		if _, ok := touched[id]; ok {
 			next[id] = job
 		}
@@ -638,16 +765,16 @@ func (s *Store) mergePrintJobs(jobs []PrintJob, touched map[string]struct{}) {
 			next[job.ID] = job
 			continue
 		}
-		stored, exists := s.jobs[job.ID]
+		kept, exists := stored[job.ID]
 		if !exists {
 			continue
 		}
-		stored.PartBuild = job.PartBuild
-		stored.BuildThumbnailURI = job.BuildThumbnailURI
-		stored.ThumbnailURI = job.ThumbnailURI
-		next[job.ID] = stored
+		kept.PartBuild = job.PartBuild
+		kept.BuildThumbnailURI = job.BuildThumbnailURI
+		kept.ThumbnailURI = job.ThumbnailURI
+		next[job.ID] = kept
 	}
-	s.jobs = next
+	return next
 }
 
 // ConnectionLost pauses apply and discards an in-flight snapshot.
@@ -700,7 +827,8 @@ func (s *Store) SetRefreshEvery(short, long, status time.Duration) {
 
 // DataStatusText is empty until print jobs, printers, slots, materials, and
 // variants have each succeeded. It is "Data is stale" when a started clock
-// is older than its interval.
+// is older than its interval. The active-job clock is ignored until that
+// collection has succeeded once.
 func (s *Store) DataStatusText() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -716,12 +844,15 @@ func (s *Store) DataStatusText() string {
 		}
 	}
 	now := s.now()
+	activeStale := !s.restAt[activePrintJobsEntity].IsZero() &&
+		clockStale(s.restAt[activePrintJobsEntity], s.mqttAt[activePrintJobsEntity], now, refreshShortInterval)
 	if clockStale(s.restAt[printersEntity], s.mqttAt[printersEntity], now, refreshShortInterval) ||
 		clockStale(s.restAt[printerSlotsEntity], s.mqttAt[printerSlotsEntity], now, refreshShortInterval) ||
 		clockStale(s.restAt[partAssignmentsEntity], s.mqttAt[partAssignmentsEntity], now, refreshShortInterval) ||
 		clockStale(s.restAt[materialsEntity], s.mqttAt[materialsEntity], now, refreshLongInterval) ||
 		clockStale(s.restAt[materialVariantsEntity], s.mqttAt[materialVariantsEntity], now, refreshLongInterval) ||
-		timeStale(s.partBuildAt, now, refreshShortInterval) {
+		timeStale(s.partBuildAt, now, refreshShortInterval) ||
+		activeStale {
 		return dataStaleText
 	}
 	return ""
@@ -752,10 +883,11 @@ func timeStale(at, now time.Time, limit time.Duration) bool {
 	return now.Sub(at) > limit
 }
 
-// Run refreshes printers, slots, print jobs, and part assignments on the short
-// interval, and materials and variants on the long interval. It checks
-// DataStatusText on the status interval and calls OnChange when that text
-// changes. It returns when ctx is canceled. Refreshes start after one interval.
+// Run refreshes printers, slots, print jobs, active print jobs, and part
+// assignments on the short interval, and materials and variants on the long
+// interval. It checks DataStatusText on the status interval and calls OnChange
+// when that text changes. It returns when ctx is canceled. Refreshes start
+// after one interval.
 func (s *Store) Run(ctx context.Context) {
 	s.mu.Lock()
 	short, long, status := s.shortEvery, s.longEvery, s.statusEvery
@@ -795,6 +927,7 @@ func (s *Store) refreshShort(ctx context.Context) {
 	s.RefreshPrinters(ctx)
 	s.RefreshPrinterSlots(ctx)
 	s.RefreshPrintJobs(ctx)
+	s.RefreshActivePrintJobs(ctx)
 	s.RefreshPartAssignments(ctx)
 }
 
@@ -926,8 +1059,11 @@ func (s *Store) ApplyPaused() bool {
 func (s *Store) storedPartIDs() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	jobs := make([]PrintJob, 0, len(s.jobs))
+	jobs := make([]PrintJob, 0, len(s.jobs)+len(s.activeJobs))
 	for _, job := range s.jobs {
+		jobs = append(jobs, job)
+	}
+	for _, job := range s.activeJobs {
 		jobs = append(jobs, job)
 	}
 	return partIDsFromJobs(jobs)
@@ -1201,10 +1337,12 @@ func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (b
 			keepAbsentPrintJobFields(&job, fieldNews(fields), &prev)
 			if !activePrintJobStatus(job.Status) {
 				delete(s.activeJobs, id)
+				s.noteActive(id)
 				return true, nil
 			}
 			s.activeJobs[id] = copyPrintJob(job)
 			s.activeKnown = true
+			s.noteActive(id)
 			return true, nil
 		}
 		pending, ok := s.jobs[id]
@@ -1213,6 +1351,7 @@ func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (b
 		}
 		s.activeJobs[id] = copyPrintJob(pending)
 		s.activeKnown = true
+		s.noteActive(id)
 		return true, nil
 	}
 	if !inActive {
@@ -1224,6 +1363,7 @@ func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (b
 	}
 	keepAbsentPrintJobFields(&job, fieldNews(fields), &prev)
 	s.activeJobs[id] = copyPrintJob(job)
+	s.noteActive(id)
 	return true, nil
 }
 
@@ -1231,11 +1371,16 @@ func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (b
 // The caller has already stored job in the pending map. The caller holds s.mu.
 func (s *Store) applyActiveFromEntity(id string, job PrintJob, keys map[string]json.RawMessage) {
 	if _, ok := keys["status"]; !ok {
-		s.updateActiveIfMember(id, job, keys)
+		if s.updateActiveIfMember(id, job, keys) {
+			s.noteActive(id)
+		}
 		return
 	}
 	if !activePrintJobStatus(job.Status) {
-		delete(s.activeJobs, id)
+		if _, ok := s.activeJobs[id]; ok {
+			delete(s.activeJobs, id)
+			s.noteActive(id)
+		}
 		return
 	}
 	if prev, ok := s.activeJobs[id]; ok {
@@ -1243,18 +1388,20 @@ func (s *Store) applyActiveFromEntity(id string, job PrintJob, keys map[string]j
 	}
 	s.activeJobs[id] = copyPrintJob(job)
 	s.activeKnown = true
+	s.noteActive(id)
 }
 
 // updateActiveIfMember writes job onto an id that is already active.
 // Status stays as stored when the payload omits it. The caller holds s.mu.
-func (s *Store) updateActiveIfMember(id string, job PrintJob, keys map[string]json.RawMessage) {
+func (s *Store) updateActiveIfMember(id string, job PrintJob, keys map[string]json.RawMessage) bool {
 	prev, ok := s.activeJobs[id]
 	if !ok {
-		return
+		return false
 	}
 	keepAbsentPrintJobFields(&job, keys, &prev)
 	job.Status = prev.Status
 	s.activeJobs[id] = copyPrintJob(job)
+	return true
 }
 
 func activePrintJobStatus(status string) bool {
@@ -1278,8 +1425,17 @@ func (s *Store) deletePrintJobs(msg entityMessage) bool {
 	pending := deleteIDs(s.jobs, msg, func(id string) {
 		s.noteTouched(printJobsEntity, id)
 	})
-	active := deleteIDs(s.activeJobs, msg, nil)
+	active := deleteIDs(s.activeJobs, msg, func(id string) {
+		s.noteActive(id)
+	})
 	return pending || active
+}
+
+// noteActive records an active id applied while its refresh window is open
+// and moves the active-job mqtt clock. The caller holds s.mu.
+func (s *Store) noteActive(id string) {
+	s.noteTouched(activePrintJobsEntity, id)
+	s.touch(activePrintJobsEntity)
 }
 
 func (s *Store) replacePrinters(rows map[string]Printer) {
