@@ -34,13 +34,15 @@ type Hub struct {
 	// printersSucceeded is set when a printers view is committed that is not a
 	// load failure. Opening a printers socket refreshes until that happens.
 	printersSucceeded bool
-	// seq is the next read's start order. applied is the newest start order
-	// whose view was committed. dataStatus is the text last queued for the
-	// existing clients. Opening a socket does not move it. All three are
-	// guarded by mu.
-	seq        uint64
-	applied    uint64
-	dataStatus string
+	// seq is the next read's start order. queueApplied and printersApplied are
+	// the newest start orders whose queue view and printers view were committed.
+	// A queue-only commit does not advance printersApplied. dataStatus is the
+	// text last queued for the existing clients. Opening a socket does not move
+	// it. All of these are guarded by mu.
+	seq             uint64
+	queueApplied    uint64
+	printersApplied uint64
+	dataStatus      string
 }
 
 type liveConn struct {
@@ -101,6 +103,7 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 // for writers it starts. Both reads, including group matching, run without Hub.mu. A printers
 // failure does not replace the queue view, and a queue failure does not replace the printers view.
 // A read that started earlier does not replace a view committed by a read that started later.
+// A queue-only commit does not discard an older printers result or advance the printers sequence.
 // A socket that is already writing keeps the new diff behind bytes already in flight.
 // A canceled read leaves that view in place. When both reads are canceled, Refresh broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
@@ -130,26 +133,29 @@ func (h *Hub) Refresh(ctx context.Context) {
 	}
 
 	h.mu.Lock()
-	if seq < h.applied {
+	commitQueue := queueOK && seq >= h.queueApplied
+	commitPrinters := printersOK && seq >= h.printersApplied
+	if !commitQueue && !commitPrinters {
 		h.mu.Unlock()
 		return
 	}
 	var queueMsgs, printerMsgs []LiveMessage
-	if queueOK {
+	if commitQueue {
 		queueMsgs = Diff(h.view, next)
 		if !loadFailed(next) {
 			h.succeeded = true
 		}
 		h.view = next
+		h.queueApplied = seq
 	}
-	if printersOK {
+	if commitPrinters {
 		printerMsgs = printersDiff(h.printers, nextPrinters)
 		if !printersLoadFailed(nextPrinters) {
 			h.printersSucceeded = true
 		}
 		h.printers = nextPrinters
+		h.printersApplied = seq
 	}
-	h.applied = seq
 	text := h.server.dataStatusText()
 	var status []LiveMessage
 	if text != h.dataStatus {
@@ -228,20 +234,7 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &liveConn{conn: conn, page: page}
-	h.mu.Lock()
-	h.clients[client] = struct{}{}
-	text := h.server.dataStatusText()
-	snap := snapshotMessage(h.view)
-	if page == "printers" {
-		snap = LiveMessage{Type: "snapshot", HTML: h.printers.HTML}
-	}
-	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
-		snap,
-		{Type: "data-status", Text: text},
-	})
-	timeout := h.writeTimeout
-	pingEvery := h.pingEvery
-	h.mu.Unlock()
+	starters, timeout, pingEvery := h.openClient(client)
 	if dead := h.writeClients(ctx, starters, timeout); len(dead) > 0 {
 		h.drop(dead)
 		return
@@ -249,6 +242,30 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 
 	go h.ping(ctx, client, pingEvery)
 	h.readLoop(ctx, client)
+}
+
+// openClient registers client and queues its opening snapshot.
+// A nil printers view is an empty snapshot. The lock is released on panic.
+func (h *Hub) openClient(client *liveConn) ([]*liveConn, time.Duration, time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.clients[client] = struct{}{}
+	text := h.server.dataStatusText()
+	var snap LiveMessage
+	if client.page == "printers" {
+		html := ""
+		if h.printers != nil {
+			html = h.printers.HTML
+		}
+		snap = LiveMessage{Type: "snapshot", HTML: html}
+	} else {
+		snap = snapshotMessage(h.view)
+	}
+	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
+		snap,
+		{Type: "data-status", Text: text},
+	})
+	return starters, h.writeTimeout, h.pingEvery
 }
 
 func (h *Hub) clientSlice() []*liveConn {

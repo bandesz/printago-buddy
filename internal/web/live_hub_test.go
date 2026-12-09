@@ -406,6 +406,301 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 	})
 }
 
+// partialRefreshClient blocks one active-job read inside BuildPrintersView and,
+// after armPrinters, the second GetPrinters of a later refresh. The queue view's
+// GetPrinters is the first of those two, so the wait falls in BuildPrintersView.
+type partialRefreshClient struct {
+	*viewClient
+	gateMu sync.Mutex
+
+	activeArmed   bool
+	activeHeld    bool
+	activeEntered chan struct{}
+	release       chan struct{}
+
+	printersArmed   bool
+	printersN       int
+	printersEntered chan struct{}
+}
+
+func (c *partialRefreshClient) armActive() {
+	c.gateMu.Lock()
+	c.activeArmed = true
+	c.gateMu.Unlock()
+}
+
+func (c *partialRefreshClient) armPrinters() {
+	c.gateMu.Lock()
+	c.printersArmed = true
+	c.gateMu.Unlock()
+}
+
+func (c *partialRefreshClient) disarmPrinters() {
+	c.gateMu.Lock()
+	c.printersArmed = false
+	c.gateMu.Unlock()
+}
+
+func (c *partialRefreshClient) GetActivePrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	c.gateMu.Lock()
+	block := c.activeArmed && !c.activeHeld
+	if block {
+		c.activeHeld = true
+	}
+	c.gateMu.Unlock()
+	if block {
+		close(c.activeEntered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.release:
+		}
+	}
+	return c.viewClient.GetActivePrintJobs(ctx)
+}
+
+func (c *partialRefreshClient) GetPrinters(ctx context.Context) ([]printago.Printer, error) {
+	c.gateMu.Lock()
+	block := false
+	if c.printersArmed {
+		c.printersN++
+		block = c.printersN == 2
+	}
+	c.gateMu.Unlock()
+	if block {
+		close(c.printersEntered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.viewClient.GetPrinters(ctx)
+}
+
+func newPartialRefreshClient(printers []printago.Printer, jobs []printago.PrintJob) *partialRefreshClient {
+	return &partialRefreshClient{
+		viewClient:      &viewClient{printers: printers, jobs: jobs},
+		activeEntered:   make(chan struct{}),
+		release:         make(chan struct{}),
+		printersEntered: make(chan struct{}),
+	}
+}
+
+func releasePartial(c *partialRefreshClient) func() {
+	var once sync.Once
+	return func() { once.Do(func() { close(c.release) }) }
+}
+
+func TestPrintersLivePartialRefresh(t *testing.T) {
+	t.Run("queue-only cancel keeps older printers", func(t *testing.T) {
+		gate := newPartialRefreshClient(
+			[]printago.Printer{livePrinter("alpha", "Alpha", false)},
+			[]printago.PrintJob{liveJob("job-old", "Old job")},
+		)
+		release := releasePartial(gate)
+		t.Cleanup(release)
+		srv := newSwitchServer(t, gate, &stubScheduler{})
+		hub := NewHub(srv)
+		runCtx, runCancel := context.WithCancel(context.Background())
+		t.Cleanup(runCancel)
+		go hub.Start(runCtx)
+		ts := newLiveHTTP(t, srv)
+
+		gate.armActive()
+		olderDone := make(chan struct{})
+		go func() {
+			hub.Refresh(context.Background())
+			close(olderDone)
+		}()
+		select {
+		case <-gate.activeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not reach BuildPrintersView")
+		}
+
+		gate.mu.Lock()
+		gate.jobs = []printago.PrintJob{liveJob("job-new", "New job")}
+		gate.mu.Unlock()
+
+		gate.armPrinters()
+		newerCtx, newerCancel := context.WithCancel(context.Background())
+		defer newerCancel()
+		newerDone := make(chan struct{})
+		go func() {
+			hub.Refresh(newerCtx)
+			close(newerDone)
+		}()
+		select {
+		case <-gate.printersEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("newer refresh did not reach BuildPrintersView")
+		}
+		newerCancel()
+		select {
+		case <-newerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("newer refresh did not finish after cancel")
+		}
+
+		hub.mu.Lock()
+		if hub.printers != nil {
+			hub.mu.Unlock()
+			t.Fatal("queue-only refresh stored a printers view")
+		}
+		queueHTML := ""
+		if hub.view != nil {
+			queueHTML = hub.view.SnapshotHTML
+		}
+		// Opening would refresh while no printers view has succeeded and would
+		// commit one before the snapshot. Keep this nil view so the dial reads it.
+		hub.printersSucceeded = true
+		hub.mu.Unlock()
+		gate.disarmPrinters()
+		if !strings.Contains(queueHTML, `id="job-job-new"`) {
+			t.Fatalf("queue view = %s, want the newer refresh's job", queueHTML)
+		}
+
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		t.Cleanup(dialCancel)
+		conn, resp, err := websocket.Dial(dialCtx, ts.URL+"/live?page=printers", nil)
+		if err != nil {
+			body := ""
+			if resp != nil && resp.Body != nil {
+				b, _ := io.ReadAll(resp.Body)
+				body = string(b)
+				resp.Body.Close()
+			}
+			t.Fatalf("dial: %v body %s", err, body)
+		}
+		t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+		frames := collectLive(t, conn)
+		opening := awaitLive(t, frames)
+		if opening.Type != "snapshot" || opening.HTML != "" {
+			t.Fatalf("opening snapshot = %+v, want an empty snapshot", opening)
+		}
+		if !hub.mu.TryLock() {
+			t.Fatal("Hub.mu stayed locked after opening printers")
+		}
+		hub.mu.Unlock()
+
+		release()
+		select {
+		case <-olderDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not finish")
+		}
+		got := awaitFrames(t, frames)
+		if len(got) != 1 || got[0].Type != "snapshot" || !strings.Contains(got[0].HTML, `id="printer-alpha"`) {
+			t.Fatalf("frames = %#v, want the older printers snapshot", got)
+		}
+		hub.mu.Lock()
+		printersHTML := ""
+		if hub.printers != nil {
+			printersHTML = hub.printers.HTML
+		}
+		queueHTML = ""
+		if hub.view != nil {
+			queueHTML = hub.view.SnapshotHTML
+		}
+		hub.mu.Unlock()
+		if !strings.Contains(printersHTML, `id="printer-alpha"`) {
+			t.Fatalf("stored printers view = %s, want the older refresh", printersHTML)
+		}
+		if !strings.Contains(queueHTML, `id="job-job-new"`) || strings.Contains(queueHTML, `id="job-job-old"`) {
+			t.Fatalf("queue view = %s, want the newer job kept", queueHTML)
+		}
+	})
+
+	t.Run("newer printers view wins", func(t *testing.T) {
+		gate := newPartialRefreshClient(
+			[]printago.Printer{livePrinter("alpha", "Alpha", false)},
+			nil,
+		)
+		release := releasePartial(gate)
+		t.Cleanup(release)
+		srv := newSwitchServer(t, gate, &stubScheduler{})
+		hub := NewHub(srv)
+		runCtx, runCancel := context.WithCancel(context.Background())
+		t.Cleanup(runCancel)
+		go hub.Start(runCtx)
+		ts := newLiveHTTP(t, srv)
+
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		t.Cleanup(dialCancel)
+		conn, resp, err := websocket.Dial(dialCtx, ts.URL+"/live?page=printers", nil)
+		if err != nil {
+			body := ""
+			if resp != nil && resp.Body != nil {
+				b, _ := io.ReadAll(resp.Body)
+				body = string(b)
+				resp.Body.Close()
+			}
+			t.Fatalf("dial: %v body %s", err, body)
+		}
+		t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
+		frames := collectLive(t, conn)
+		awaitLive(t, frames)
+
+		gate.mu.Lock()
+		gate.printers = []printago.Printer{livePrinter("alpha", "Older", false)}
+		gate.mu.Unlock()
+		gate.armActive()
+
+		olderDone := make(chan struct{})
+		go func() {
+			hub.Refresh(context.Background())
+			close(olderDone)
+		}()
+		select {
+		case <-gate.activeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not reach BuildPrintersView")
+		}
+
+		gate.mu.Lock()
+		gate.printers = []printago.Printer{livePrinter("alpha", "Newer", false)}
+		gate.mu.Unlock()
+		newerDone := make(chan struct{})
+		go func() {
+			hub.Refresh(context.Background())
+			close(newerDone)
+		}()
+		select {
+		case <-newerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("newer refresh did not finish")
+		}
+		got := awaitFrames(t, frames)
+		var sawNewer, sawOlder bool
+		for _, msg := range got {
+			if strings.Contains(msg.HTML, "Newer") {
+				sawNewer = true
+			}
+			if strings.Contains(msg.HTML, "Older") {
+				sawOlder = true
+			}
+		}
+		if !sawNewer || sawOlder {
+			t.Fatalf("frames = %#v, want the newer printers result", got)
+		}
+
+		release()
+		select {
+		case <-olderDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("older refresh did not finish")
+		}
+		expectQuiet(t, frames)
+		hub.mu.Lock()
+		html := ""
+		if hub.printers != nil {
+			html = hub.printers.HTML
+		}
+		hub.mu.Unlock()
+		if !strings.Contains(html, "Newer") || strings.Contains(html, "Older") {
+			t.Fatalf("stored printers view = %s, want the newer name", html)
+		}
+	})
+}
+
 func postPrinterReadyOK(t *testing.T, fx *liveFixture) {
 	t.Helper()
 	form := url.Values{"id": {readyToggleID}, "ready": {"on"}}
