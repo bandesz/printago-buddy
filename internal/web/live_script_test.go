@@ -26,6 +26,20 @@ const liveQueryErrorHTML = `<form id="half-life" action="/half-life" method="POS
 	`<tr id="job-aaa"><td>old</td></tr>` +
 	`</tbody></table></div>`
 
+const liveQueueBodyHTML = `<body data-live-page="queue" data-live-root="queue-live">` + liveQueueHTML + `</body>`
+
+const livePrintersHTML = `<body data-live-page="printers" data-live-root="printers-live">` +
+	`<span id="live-status">Connecting…</span>` +
+	`<span id="data-status"></span>` +
+	`<div id="printers-live"><div id="printers">` +
+	`<article id="printer-aaa" data-status="unmatched"><div class="printer-name">Alpha</div>` +
+	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on">` +
+	`<input id="ready-aaa" type="checkbox" onchange="this.form.submit()"></form></article>` +
+	`<article id="printer-bbb" data-status="running"><div class="printer-name">Beta</div>` +
+	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="bbb"><input type="hidden" name="ready" value="on">` +
+	`<input id="ready-bbb" type="checkbox" disabled="disabled"></form></article>` +
+	`</div></div></body>`
+
 func TestLiveScript(t *testing.T) {
 	t.Run("socket url", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
@@ -34,6 +48,19 @@ func TestLiveScript(t *testing.T) {
 
 		secure := newLiveVM(t, "https:", "buddy.example", liveQueueHTML)
 		jsEqual(t, secure, "socketURL(0)", "wss://buddy.example/live?page=queue")
+	})
+
+	t.Run("queue body attributes", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueBodyHTML)
+		jsEqual(t, vm, "socketURL(0)", "ws://buddy.local:8889/live?page=queue")
+		jsRun(t, vm, `document.getElementById('half-life-input').value = 'draft'`)
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
+		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
+		jsEqual(t, vm, "halfLifeValue()", "draft")
+		jsEqual(t, vm, "queueText()", "No pending print jobs.")
+		jsEqual(t, vm, "hasJob('aaa')", "no")
+		jsEqual(t, vm, "hasJob('ccc')", "no")
 	})
 
 	t.Run("page includes script", func(t *testing.T) {
@@ -391,6 +418,171 @@ func TestLiveScriptReconnect(t *testing.T) {
 	jsEqual(t, again, "queueText()", "No pending print jobs.")
 }
 
+func TestPrintersLiveScript(t *testing.T) {
+	t.Run("socket url", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local:8889", livePrintersHTML)
+		jsEqual(t, vm, "socketCount()", "1")
+		jsEqual(t, vm, "socketURL(0)", "ws://buddy.local:8889/live?page=printers")
+
+		secure := newLiveVM(t, "https:", "buddy.example", livePrintersHTML)
+		jsEqual(t, secure, "socketURL(0)", "wss://buddy.example/live?page=printers")
+	})
+
+	t.Run("snapshot", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsEqual(t, vm, "statusText()", "Connecting…")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+		jsRun(t, vm, `document.getElementById('data-status').textContent = 'Data is stale'`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><p id="printers-empty">No printers.</p></div>')`)
+		jsEqual(t, vm, "liveStatus()", "Live")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsEqual(t, vm, "hasPrinter('aaa')", "no")
+		jsEqual(t, vm, "hasPrinter('bbb')", "no")
+		jsEqual(t, vm, "printersText()", "No printers.")
+		jsEqual(t, vm, "dataStatusText()", "Data is stale")
+		jsEqual(t, vm, "document.getElementById('queue-live') ? 'yes' : 'no'", "no")
+	})
+
+	t.Run("upsert", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<article id="printer-ccc">C</article>'})`)
+		jsEqual(t, vm, "printerMarks()", "printer-ccc,printer-aaa,printer-bbb")
+		jsRun(t, vm, `liveApplyUpsert({id: 'ddd', section: '', before: '', html: '<article id="printer-ddd">D</article>'})`)
+		jsEqual(t, vm, "printerMarks()", "printer-ccc,printer-aaa,printer-bbb,printer-ddd")
+		jsRun(t, vm, `liveApplyUpsert({id: 'aaa', section: 'normal', before: '', html: '<article id="printer-aaa">Moved</article>'})`)
+		jsEqual(t, vm, "printerMarks()", "printer-ccc,printer-bbb,printer-ddd,printer-aaa")
+		jsEqual(t, vm, "document.getElementById('printer-aaa').textContent", "Moved")
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'upsert', id: 'eee', section: '', before: 'bbb', html: '<article id="printer-eee">E</article>'})})`)
+		jsEqual(t, vm, "printerMarks()", "printer-ccc,printer-eee,printer-bbb,printer-ddd,printer-aaa")
+		jsEqual(t, vm, "socketCount()", "1")
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsRun(t, vm, `liveApplyRemove('aaa')`)
+		jsEqual(t, vm, "hasPrinter('aaa')", "no")
+		jsEqual(t, vm, "printerMarks()", "printer-bbb")
+		jsRun(t, vm, `liveApplyRemove('missing')`)
+		jsEqual(t, vm, "printerMarks()", "printer-bbb")
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'remove', id: 'bbb'})})`)
+		jsEqual(t, vm, "hasPrinter('bbb')", "no")
+		jsEqual(t, vm, "printerMarks()", "")
+	})
+
+	t.Run("ready submit", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsRun(t, vm, `var running = {action: '/printers/ready', elements: [{name: 'id', value: 'bbb', type: 'hidden'}, {name: 'ready', value: 'on', type: 'hidden'}, {name: 'ready', value: 'on', type: 'checkbox', disabled: true}]};`)
+		jsEqual(t, vm, "submitForm(running)", "prevented")
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchBody()", "id=bbb&ready=on")
+
+		jsRun(t, vm, `document.getElementById('ready-aaa').checked = true`)
+		jsEqual(t, vm, "readyChecked('aaa')", "yes")
+		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsEqual(t, vm, "fetchCount()", "2")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchMethod()", "POST")
+		jsEqual(t, vm, "fetchType()", "application/x-www-form-urlencoded")
+		jsEqual(t, vm, "fetchURL()", "/printers/ready")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&ready=on")
+		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsEqual(t, vm, "fetchCount()", "2")
+		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error').textContent", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "readyChecked('aaa')", "yes")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+
+		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `resolveFetch(422, 'invalid printer id')`)
+		jsEqual(t, vm, "errorText()", "invalid printer id")
+		jsEqual(t, vm, "readyChecked('aaa')", "yes")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+
+		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `resolveFetch(422, 'invalid ready value')`)
+		jsEqual(t, vm, "errorText()", "invalid ready value")
+		jsEqual(t, vm, "readyChecked('aaa')", "yes")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+
+		jsEqual(t, vm, "submitForm(document.getElementById('printer-aaa').querySelector('form'))", "prevented")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "readyChecked('aaa')", "yes")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+		jsEqual(t, vm, "document.getElementById('queue-live') ? 'yes' : 'no'", "no")
+	})
+
+	t.Run("sticky error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsRun(t, vm, `liveSetActionError('Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: '', before: 'aaa', html: '<article id="printer-ccc">C</article>'})`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "printerMarks()", "printer-ccc,printer-aaa,printer-bbb")
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div id="printers"><article id="printer-aaa">Alpha</article></div></div>')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "hasPrinter('bbb')", "no")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div class="error">poll failed</div><div id="printers"><article id="printer-aaa">Alpha</article></div></div>')`)
+		jsEqual(t, vm, "errorText()", "poll failed")
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div id="printers"><article id="printer-aaa">Alpha</article></div></div>')`)
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa")
+	})
+
+	t.Run("data-status", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersHTML)
+		jsEqual(t, vm, "dataStatusText()", "")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="printers-live"><div id="printers"><article id="printer-aaa">Alpha</article><article id="printer-bbb">Beta</article></div></div>'})})`)
+		jsEqual(t, vm, "statusText()", "Live")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: 'Data is stale'})})`)
+		jsEqual(t, vm, "dataStatusText()", "Data is stale")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: ''})})`)
+		jsEqual(t, vm, "dataStatusText()", "")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+	})
+
+	t.Run("reconnect", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local:8889", livePrintersHTML)
+		jsRun(t, vm, "sockets[0].onopen()")
+		jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="printers-live"><div id="printers"><article id="printer-aaa">Alpha</article><article id="printer-bbb">Beta</article></div></div>'})})`)
+		jsEqual(t, vm, "statusText()", "Live")
+		jsRun(t, vm, `liveSetActionError('Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsRun(t, vm, "sockets[0].onclose()")
+		jsEqual(t, vm, "statusText()", "Reconnecting…")
+		jsEqual(t, vm, "liveStatus()", "Reconnecting…")
+		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "pendingDelay()", "1000")
+		jsEqual(t, vm, "fireNextTimer()", "1000")
+		jsEqual(t, vm, "socketCount()", "2")
+		jsEqual(t, vm, "socketURL(1)", "ws://buddy.local:8889/live?page=printers")
+		jsRun(t, vm, "sockets[1].onopen()")
+		jsRun(t, vm, `sockets[1].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="printers-live"><div id="printers"><article id="printer-ccc">C</article></div></div>'})})`)
+		jsEqual(t, vm, "statusText()", "Live")
+		jsEqual(t, vm, "printerMarks()", "printer-ccc")
+		jsEqual(t, vm, "hasPrinter('aaa')", "no")
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsRun(t, vm, `sockets[1].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="printers-live"><div class="error">poll failed</div><div id="printers"><article id="printer-ddd">D</article></div></div>'})})`)
+		jsEqual(t, vm, "errorText()", "poll failed")
+		jsEqual(t, vm, "printerMarks()", "printer-ddd")
+		jsEqual(t, vm, "statusText()", "Live")
+		jsRun(t, vm, `sockets[1].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="printers-live"><div id="printers"><article id="printer-ccc">C</article></div></div>'})})`)
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "printerMarks()", "printer-ccc")
+	})
+}
+
 func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
 	t.Helper()
 	vm := goja.New()
@@ -557,6 +749,11 @@ El.prototype.remove = function() {
   this.parent = null;
 };
 
+El.prototype.getAttribute = function(name) {
+  if (!this.attrs || !Object.prototype.hasOwnProperty.call(this.attrs, name)) return null;
+  return this.attrs[name];
+};
+
 El.prototype.prepend = function(node) {
   if (typeof node === 'string') {
     var text = new El('#text');
@@ -700,14 +897,33 @@ function parseHTML(html) {
 
 function setDocumentHTML(html) {
   root.children = [];
+  root.attrs = {};
+  root.id = '';
+  root.className = '';
   var nodes = parseHTML(html);
+  var elements = [];
   for (var i = 0; i < nodes.length; i++) {
-    nodes[i].parent = root;
-    root.children.push(nodes[i]);
+    if (nodes[i].tag !== '#text') elements.push(nodes[i]);
+  }
+  if (elements.length === 1 && elements[0].tag === 'body') {
+    var body = elements[0];
+    root.attrs = body.attrs || {};
+    root.id = body.id;
+    root.className = body.className;
+    for (var c = 0; c < body.children.length; c++) {
+      body.children[c].parent = root;
+      root.children.push(body.children[c]);
+    }
+    return;
+  }
+  for (var j = 0; j < nodes.length; j++) {
+    nodes[j].parent = root;
+    root.children.push(nodes[j]);
   }
 }
 
 var document = {
+  body: root,
   getElementById: function(id) { return root.getElementById(id); },
   querySelector: function(sel) { return findMatch(root, sel); },
   onsubmit: null,
@@ -799,8 +1015,18 @@ function tbodyMarks() {
   return marks.join(',');
 }
 
+function pageRoot() {
+  var id = 'queue-live';
+  var body = document.body;
+  if (body && body.getAttribute) {
+    var attr = body.getAttribute('data-live-root');
+    if (attr) id = attr;
+  }
+  return document.getElementById(id);
+}
+
 function errorText() {
-  var live = document.getElementById('queue-live');
+  var live = pageRoot();
   if (!live) return '';
   var el = live.querySelector('.error');
   if (!el) return '';
@@ -812,4 +1038,28 @@ function statusText() { return document.getElementById('live-status').textConten
 function dataStatusText() { return document.getElementById('data-status').textContent; }
 function queueText() { return document.getElementById('queue-live').textContent; }
 function hasJob(id) { return document.getElementById('job-' + id) ? 'yes' : 'no'; }
+
+function printerMarks() {
+  var grid = document.getElementById('printers');
+  if (!grid) return '';
+  var marks = [];
+  for (var i = 0; i < grid.children.length; i++) {
+    var el = grid.children[i];
+    if (el.tag === '#text') continue;
+    if (el.id) marks.push(el.id);
+  }
+  return marks.join(',');
+}
+
+function hasPrinter(id) { return document.getElementById('printer-' + id) ? 'yes' : 'no'; }
+
+function readyChecked(id) {
+  var el = document.getElementById('ready-' + id);
+  return el && el.checked ? 'yes' : 'no';
+}
+
+function printersText() {
+  var live = document.getElementById('printers-live');
+  return live ? live.textContent : '';
+}
 `

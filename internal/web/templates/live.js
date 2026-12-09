@@ -21,6 +21,24 @@ function setLiveStatus(text) {
     document.getElementById("live-status").textContent = text;
 }
 
+function liveBodyAttr(name) {
+    var value = document.body.getAttribute(name);
+    return value || "";
+}
+
+function livePage() {
+    return liveBodyAttr("data-live-page") || "queue";
+}
+
+function liveRootID() {
+    return liveBodyAttr("data-live-root") || "queue-live";
+}
+
+function liveItemID(id) {
+    if (livePage() === "printers") return "printer-" + id;
+    return "job-" + id;
+}
+
 function escapeHTML(text) {
     return String(text)
         .replace(/&/g, "&amp;")
@@ -35,7 +53,7 @@ function actionErrorHTML(text) {
 }
 
 function liveSetActionError(text) {
-    var live = document.getElementById("queue-live");
+    var live = document.getElementById(liveRootID());
     var existing = live.querySelector(".error");
     if (!text) {
         if (liveActionError && existing) existing.remove();
@@ -53,11 +71,12 @@ function liveSetActionError(text) {
 }
 
 function liveApplySnapshot(html) {
-    var current = document.getElementById("queue-live");
+    var rootID = liveRootID();
+    var current = document.getElementById(rootID);
     var sticky = liveActionError;
     current.insertAdjacentHTML("beforebegin", html);
     current.remove();
-    var live = document.getElementById("queue-live");
+    var live = document.getElementById(rootID);
     if (live.querySelector(".error")) {
         liveActionError = "";
     } else if (sticky) {
@@ -67,14 +86,18 @@ function liveApplySnapshot(html) {
 }
 
 function liveApplyUpsert(msg) {
-    var existing = document.getElementById("job-" + msg.id);
+    var existing = document.getElementById(liveItemID(msg.id));
     if (existing) existing.remove();
     var anchor = null;
     if (msg.before) {
-        anchor = document.getElementById("job-" + msg.before);
+        anchor = document.getElementById(liveItemID(msg.before));
     }
     if (anchor) {
         anchor.insertAdjacentHTML("beforebegin", msg.html);
+        return;
+    }
+    if (livePage() === "printers") {
+        document.getElementById("printers").insertAdjacentHTML("beforeend", msg.html);
         return;
     }
     var live = document.getElementById("queue-live");
@@ -89,7 +112,7 @@ function liveApplyUpsert(msg) {
 }
 
 function liveApplyRemove(id) {
-    var row = document.getElementById("job-" + id);
+    var row = document.getElementById(liveItemID(id));
     if (row) row.remove();
 }
 
@@ -152,6 +175,9 @@ document.onsubmit = function (ev) {
 
 function liveSocketURL() {
     var scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    if (livePage() === "printers") {
+        return scheme + location.host + "/live?page=printers";
+    }
     return scheme + location.host + "/live?page=queue";
 }
 
