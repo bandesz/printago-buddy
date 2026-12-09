@@ -1,0 +1,254 @@
+package web_test
+
+import (
+	"testing"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/web"
+)
+
+func jobStatus(status string) *printago.PrintJob {
+	return &printago.PrintJob{ID: "job-1", Status: status}
+}
+
+func jobError(message string) *printago.PrintJob {
+	job := jobStatus("failed")
+	if message != "" {
+		job.ErrorMessage = ptr(message)
+	}
+	return job
+}
+
+func telemetryEvent(severity, message string) *printago.TelemetryEvent {
+	return &printago.TelemetryEvent{Severity: severity, Message: message}
+}
+
+func TestClassify(t *testing.T) {
+	printing := jobStatus("printing")
+	paused := jobStatus("paused")
+	sending := jobStatus("sending-to-printer")
+	failed := jobStatus("failed")
+	next := &printago.PrintJob{ID: "job-next"}
+	clog := telemetryEvent("error", "nozzle clog")
+	info := telemetryEvent("info", "heating")
+
+	tests := []struct {
+		name    string
+		online  bool
+		current *printago.PrintJob
+		event   *printago.TelemetryEvent
+		next    *printago.PrintJob
+		want    string
+	}{
+		{
+			name:    "offline wins over a current job and an error event",
+			current: printing,
+			event:   clog,
+			next:    next,
+			want:    "offline",
+		},
+		{
+			name:    "failed job",
+			online:  true,
+			current: failed,
+			want:    "error",
+		},
+		{
+			name:    "error event while paused",
+			online:  true,
+			current: paused,
+			event:   clog,
+			want:    "error",
+		},
+		{
+			name:    "error event with an empty message while paused",
+			online:  true,
+			current: paused,
+			event:   telemetryEvent("error", ""),
+			want:    "error",
+		},
+		{
+			name:   "error event without a current job",
+			online: true,
+			event:  clog,
+			next:   next,
+			want:   "error",
+		},
+		{
+			name:    "printing with an error event",
+			online:  true,
+			current: printing,
+			event:   clog,
+			want:    "error",
+		},
+		{
+			name:    "non-error event while paused",
+			online:  true,
+			current: paused,
+			event:   info,
+			want:    "running",
+		},
+		{
+			name:    "paused without an event",
+			online:  true,
+			current: paused,
+			want:    "running",
+		},
+		{
+			name:    "printing",
+			online:  true,
+			current: printing,
+			want:    "running",
+		},
+		{
+			name:    "sending-to-printer",
+			online:  true,
+			current: sending,
+			want:    "running",
+		},
+		{
+			name:    "printing ahead of a next job",
+			online:  true,
+			current: printing,
+			next:    next,
+			want:    "running",
+		},
+		{
+			name:   "next job and no current job",
+			online: true,
+			next:   next,
+			want:   "ready",
+		},
+		{
+			name:   "no current job and no next job",
+			online: true,
+			want:   "unmatched",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := web.Classify(tt.online, tt.current, tt.event, tt.next)
+			if got != tt.want {
+				t.Errorf("Classify() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFormatPercent(t *testing.T) {
+	tests := []struct {
+		percent float64
+		want    string
+	}{
+		{percent: 42.5, want: "43%"},
+		{percent: 42.4, want: "42%"},
+		{percent: -1, want: "0%"},
+		{percent: 140, want: "100%"},
+		{percent: 0, want: "0%"},
+		{percent: 100, want: "100%"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			got := web.FormatPercent(tt.percent)
+			if got != tt.want {
+				t.Errorf("FormatPercent(%v) = %q, want %q", tt.percent, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFormatTimeLeft(t *testing.T) {
+	tests := []struct {
+		seconds float64
+		want    string
+	}{
+		{seconds: 4332, want: "1h 12m"},
+		{seconds: 3600, want: "1h 0m"},
+		{seconds: 3661, want: "1h 1m"},
+		{seconds: 3599, want: "59m"},
+		{seconds: 90, want: "1m"},
+		{seconds: 119, want: "1m"},
+		{seconds: 60, want: "1m"},
+		{seconds: 59, want: "<1m"},
+		{seconds: 1, want: "<1m"},
+		{seconds: 0.9, want: "0m"},
+		{seconds: 0, want: "0m"},
+		{seconds: -5, want: "0m"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			got := web.FormatTimeLeft(tt.seconds)
+			if got != tt.want {
+				t.Errorf("FormatTimeLeft(%v) = %q, want %q", tt.seconds, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestErrorOverlay(t *testing.T) {
+	withMessage := jobError("filament runout")
+	emptyMessage := &printago.PrintJob{ErrorMessage: ptr("")}
+
+	tests := []struct {
+		name  string
+		job   *printago.PrintJob
+		event *printago.TelemetryEvent
+		want  string
+	}{
+		{
+			name:  "error event message",
+			job:   withMessage,
+			event: telemetryEvent("error", "nozzle clog"),
+			want:  "nozzle clog",
+		},
+		{
+			name:  "empty error event message uses the job error",
+			job:   withMessage,
+			event: telemetryEvent("error", ""),
+			want:  "filament runout",
+		},
+		{
+			name:  "non-error event uses the job error",
+			job:   withMessage,
+			event: telemetryEvent("info", "heating"),
+			want:  "filament runout",
+		},
+		{
+			name: "nil event uses the job error",
+			job:  withMessage,
+			want: "filament runout",
+		},
+		{
+			name:  "error event message without a job",
+			event: telemetryEvent("error", "nozzle clog"),
+			want:  "nozzle clog",
+		},
+		{
+			name:  "non-error event and empty job message",
+			job:   emptyMessage,
+			event: telemetryEvent("warning", "slow"),
+			want:  "Error",
+		},
+		{
+			name: "nil event and nil error message",
+			job:  &printago.PrintJob{},
+			want: "Error",
+		},
+		{
+			name: "nil job and nil event",
+			want: "Error",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := web.ErrorOverlay(tt.job, tt.event)
+			if got != tt.want {
+				t.Errorf("ErrorOverlay() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
