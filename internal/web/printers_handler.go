@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
 type printersPageData struct {
@@ -25,7 +26,8 @@ type printersLiveData struct {
 	Printers []printerCard
 }
 
-// printerCard is one floor block. An empty Status renders the name only.
+// printerCard is one floor block. running, ready, unmatched, and offline
+// render their blocks. Any other status renders the name only.
 type printerCard struct {
 	ID           string
 	Name         string
@@ -75,7 +77,8 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		slog.Error("web: failed to fetch material variants", "error", err)
 		return s.printersBanner("Failed to load material variants: " + err.Error())
 	}
-	if _, err = s.client.GetPrintJobs(ctx); err != nil {
+	pending, err := s.client.GetPrintJobs(ctx)
+	if err != nil {
 		slog.Error("web: failed to fetch print jobs", "error", err)
 		return s.printersBanner("Failed to load print jobs: " + err.Error())
 	}
@@ -101,11 +104,25 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		variantsByID[variant.ID] = variant
 	}
 
+	plan := s.currentPlan()
+	var nextPlan *smartqueue.Plan
+	var banner string
+	if plan != nil && plan.Enabled {
+		nextPlan = plan
+		banner = plan.Err
+	}
+	nextByPrinter := NextJobs(printers, pending, active, nextPlan, nil)
+
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
-		cards = append(cards, s.printerCard(ctx, printer, active, variantsByID, materialsByID))
+		var next *printago.PrintJob
+		if job, ok := nextByPrinter[printer.ID]; ok {
+			next = &job
+		}
+		cards = append(cards, s.printerCard(ctx, printer, active, next, variantsByID, materialsByID))
 	}
 	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
+		Banner:   banner,
 		Printers: cards,
 	})}
 }
@@ -120,20 +137,12 @@ func (s *Server) printerCard(
 	ctx context.Context,
 	printer printago.Printer,
 	active []printago.PrintJob,
+	next *printago.PrintJob,
 	variantsByID map[string]printago.MaterialVariant,
 	materialsByID map[string]printago.Material,
 ) printerCard {
-	card := printerCard{ID: printer.ID, Name: printer.Name}
+	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady}
 	current := CurrentJob(printer, active)
-	var assignments []printago.PartMaterialAssignment
-	if printer.IsOnline && current != nil && current.PartID != nil {
-		rows, err := s.client.GetPartMaterialAssignments(ctx, *current.PartID)
-		if err != nil {
-			slog.Warn("web: failed to fetch part material assignments", "job", current.ID, "error", err)
-		} else {
-			assignments = rows
-		}
-	}
 	var sample printago.PrintTelemetry
 	if current != nil {
 		got, err := s.client.GetPrintJobTelemetry(ctx, current.ID)
@@ -141,20 +150,40 @@ func (s *Server) printerCard(
 			sample = got
 		}
 	}
-	if Classify(printer.IsOnline, current, sample.Event, nil) != "running" {
-		return card
-	}
-	card.Status = "running"
-	card.ReadyChecked = printer.ConfirmedReady
-	card.Thumbnail = current.PreviewURI()
-	card.Materials = JobFilaments(*current, assignments, variantsByID, materialsByID)
-	if sample.Percent != nil {
-		card.Progress = FormatPercent(*sample.Percent)
-		if sample.TimeRemaining != nil {
-			card.TimeLeft = FormatTimeLeft(*sample.TimeRemaining)
+	card.Status = Classify(printer.IsOnline, current, sample.Event, next)
+	switch card.Status {
+	case "running":
+		card.Thumbnail = current.PreviewURI()
+		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
+		if sample.Percent != nil {
+			card.Progress = FormatPercent(*sample.Percent)
+			if sample.TimeRemaining != nil {
+				card.TimeLeft = FormatTimeLeft(*sample.TimeRemaining)
+			}
 		}
+	case "ready":
+		card.Thumbnail = next.PreviewURI()
+		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)
 	}
 	return card
+}
+
+func (s *Server) jobMaterials(
+	ctx context.Context,
+	job *printago.PrintJob,
+	variantsByID map[string]printago.MaterialVariant,
+	materialsByID map[string]printago.Material,
+) []JobMaterial {
+	var assignments []printago.PartMaterialAssignment
+	if job.PartID != nil {
+		rows, err := s.client.GetPartMaterialAssignments(ctx, *job.PartID)
+		if err != nil {
+			slog.Warn("web: failed to fetch part material assignments", "job", job.ID, "error", err)
+		} else {
+			assignments = rows
+		}
+	}
+	return JobFilaments(*job, assignments, variantsByID, materialsByID)
 }
 
 func (s *Server) renderPrintersTemplate(name string, data any) string {

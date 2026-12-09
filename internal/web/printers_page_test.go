@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
 func TestPrintersPageOrdersByName(t *testing.T) {
@@ -187,6 +188,113 @@ func TestPrintersPageRunningJob(t *testing.T) {
 	})
 }
 
+func TestPrintersPageSmartQueueAssignment(t *testing.T) {
+	const (
+		yesID   = "p-yes"
+		noID    = "p-no"
+		yesURI  = "https://cdn.example/yes-build.png"
+		noURI   = "https://cdn.example/no-build.png"
+		yesPart = "https://cdn.example/yes-part.png"
+		noPart  = "https://cdn.example/no-part.png"
+	)
+	api := newAssignedClient(
+		readyPrinter(yesID, "Ready Yes", true),
+		readyPrinter(noID, "Ready No", false),
+	)
+	api.jobs = []printago.PrintJob{
+		pendingPreviewJob("job-yes", yesURI, yesPart),
+		pendingPreviewJob("job-no", noURI, noPart),
+	}
+	plan := assignedPlan(
+		row("job-yes", yesID),
+		row("job-no", noID),
+	)
+
+	page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+	if strings.Contains(page, `class="error"`) {
+		t.Fatalf("empty plan error rendered a banner:\n%s", page)
+	}
+	yes := assertStatusBlock(t, page, yesID, "ready", "#16a34a")
+	no := assertStatusBlock(t, page, noID, "ready", "#16a34a")
+	assertJobThumbnail(t, yes, yesURI, yesPart)
+	assertJobThumbnail(t, no, noURI, noPart)
+	assertFilamentChip(t, yes)
+	assertFilamentChip(t, no)
+	assertReadyToggle(t, yes, yesID, true)
+	assertReadyToggle(t, no, noID, false)
+	assertNoGroupMatching(t, api)
+
+	t.Run("plan error", func(t *testing.T) {
+		client := newAssignedClient(readyPrinter(yesID, "Ready Yes", true))
+		client.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", yesURI, yesPart)}
+		broken := assignedPlan(row("job-yes", yesID))
+		broken.Err = "plan broke"
+		page := renderPrinters(t, newPrintersPlanServer(t, client, broken))
+		assertBannerTexts(t, page, "plan broke")
+		live := outerElementByID(t, page, "printers-live")
+		if !strings.Contains(live, "plan broke") {
+			t.Fatalf("plan error is outside #printers-live:\n%s", page)
+		}
+		article := assertStatusBlock(t, page, yesID, "ready", "#16a34a")
+		assertJobThumbnail(t, article, yesURI, yesPart)
+		assertFilamentChip(t, article)
+		assertNoGroupMatching(t, client)
+	})
+}
+
+func TestPrintersPageUnmatched(t *testing.T) {
+	const (
+		printerID = "p-idle"
+		uri       = "https://cdn.example/unassigned.png"
+	)
+	api := newAssignedClient(readyPrinter(printerID, "Idle", true))
+	api.jobs = []printago.PrintJob{pendingPreviewJob("job-other", uri, "")}
+	plan := assignedPlan(row("job-other", "p-other"))
+
+	page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+	article := assertStatusBlock(t, page, printerID, "unmatched", "#ea580c")
+	assertPrinterName(t, page, "printer-"+printerID, "Idle")
+	assertReadyToggle(t, article, printerID, true)
+	assertNoJobPreview(t, article)
+	if strings.Contains(article, uri) {
+		t.Fatalf("unmatched block showed the unassigned job:\n%s", article)
+	}
+	assertNoGroupMatching(t, api)
+}
+
+func TestPrintersPageOffline(t *testing.T) {
+	const (
+		printerID = "p-off"
+		activeURI = "https://cdn.example/printing.png"
+		nextURI   = "https://cdn.example/offline-next.png"
+	)
+	jobID := "job-printing"
+	api := newAssignedClient(printago.Printer{
+		ID:             printerID,
+		Name:           "Down",
+		IsOnline:       false,
+		ConfirmedReady: true,
+		PrintingJobID:  &jobID,
+	})
+	api.activeJobs = []printago.PrintJob{{
+		ID:                jobID,
+		Status:            "printing",
+		BuildThumbnailURI: uriPtr(activeURI),
+	}}
+	api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", nextURI, "")}
+	plan := assignedPlan(row("job-pending", printerID))
+
+	page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+	article := assertStatusBlock(t, page, printerID, "offline", "#94a3b8")
+	assertPrinterName(t, page, "printer-"+printerID, "Down")
+	assertReadyToggle(t, article, printerID, true)
+	assertNoJobPreview(t, article)
+	if strings.Contains(article, activeURI) || strings.Contains(article, nextURI) {
+		t.Fatalf("offline block showed a job thumbnail:\n%s", article)
+	}
+	assertNoGroupMatching(t, api)
+}
+
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {
 	srv := newViewServer(t, &viewClient{}, nil)
 	page := renderQueue(t, srv)
@@ -283,7 +391,7 @@ func assertPrinterOrder(t *testing.T, pageHTML string, ids ...string) {
 func assertPrinterName(t *testing.T, pageHTML, id, name string) {
 	t.Helper()
 	article := articleByID(t, pageHTML, id)
-	if !strings.Contains(article, `class="printer"`) || !strings.Contains(article, `class="printer-name"`) {
+	if !printerArticleClass(article) || !strings.Contains(article, `class="printer-name"`) {
 		t.Fatalf("%s = %s, want article.printer with .printer-name", id, article)
 	}
 	if !strings.Contains(article, ">"+html.EscapeString(name)+"<") {
@@ -366,9 +474,69 @@ func articleByID(t *testing.T, pageHTML, id string) string {
 
 func newPrintersServer(t *testing.T, api *viewClient) *Server {
 	t.Helper()
-	srv := newViewServer(t, api, nil)
+	return newPrintersPlanServer(t, api, nil)
+}
+
+func newPrintersPlanServer(t *testing.T, api *viewClient, plan *smartqueue.Plan) *Server {
+	t.Helper()
+	srv := newViewServer(t, api, plan)
 	srv.SetDataStatus(func() string { return "" })
 	return srv
+}
+
+func readyPrinter(id, name string, confirmed bool) printago.Printer {
+	return printago.Printer{ID: id, Name: name, IsOnline: true, ConfirmedReady: confirmed}
+}
+
+func pendingPreviewJob(id, buildURI, partURI string) printago.PrintJob {
+	partID := "part-next"
+	return printago.PrintJob{
+		ID:                id,
+		Status:            "pending",
+		QueueOrder:        1,
+		PartID:            &partID,
+		BuildThumbnailURI: uriPtr(buildURI),
+		ThumbnailURI:      uriPtr(partURI),
+	}
+}
+
+type planAssignment struct {
+	jobID     string
+	printerID string
+}
+
+func row(jobID, printerID string) planAssignment {
+	return planAssignment{jobID: jobID, printerID: printerID}
+}
+
+func assignedPlan(rows ...planAssignment) *smartqueue.Plan {
+	plan := &smartqueue.Plan{
+		Enabled: true,
+		Rows:    make(map[string]smartqueue.Row, len(rows)),
+	}
+	for _, assignment := range rows {
+		plan.Rows[assignment.jobID] = smartqueue.Row{
+			PrinterID: assignment.printerID,
+			Status:    smartqueue.StatusAssigned,
+		}
+	}
+	return plan
+}
+
+func newAssignedClient(printers ...printago.Printer) *viewClient {
+	color := "#CC0000FF"
+	return &viewClient{
+		printers: printers,
+		materials: []printago.Material{{
+			ID: "mat-pla", Name: "PLA Basic", Brand: "Bambu", Type: "PLA",
+		}},
+		variants: []printago.MaterialVariant{{
+			ID: "var-crimson", MaterialID: "mat-pla", Name: "Crimson", Color: &color,
+		}},
+		partAssignments: []printago.PartMaterialAssignment{{
+			ID: "a-next", PartID: "part-next", MaterialID: "mat-pla", VariantID: "var-crimson", Index: 0,
+		}},
+	}
 }
 
 func runningJob(status, buildURI, partURI string) printago.PrintJob {
@@ -516,6 +684,94 @@ func assertCachedTelemetry(t *testing.T, api *viewClient) {
 	}
 	if !cached {
 		t.Fatalf("calls = %v, want the cached get-telemetry read", calls)
+	}
+}
+
+func printerArticleClass(article string) bool {
+	return strings.Contains(article, `class="printer"`) || strings.Contains(article, `class="printer `)
+}
+
+func assertStatusBlock(t *testing.T, pageHTML, id, status, color string) string {
+	t.Helper()
+	article := articleByID(t, pageHTML, "printer-"+id)
+	wantClass := `class="printer status-` + status + `"`
+	wantData := `data-status="` + status + `"`
+	if !strings.Contains(article, wantClass) || !strings.Contains(article, wantData) {
+		t.Fatalf("#printer-%s = %s, want %s and %s", id, article, wantClass, wantData)
+	}
+	assertStatusBackground(t, pageHTML, "status-"+status, color)
+	return article
+}
+
+func assertStatusBackground(t *testing.T, pageHTML, className, color string) {
+	t.Helper()
+	i := strings.Index(pageHTML, className)
+	if i < 0 {
+		t.Fatalf("%s missing:\n%s", className, pageHTML)
+	}
+	styleStart := strings.LastIndex(pageHTML[:i], "<style>")
+	styleEnd := strings.Index(pageHTML[i:], "</style>")
+	if styleStart < 0 || styleEnd < 0 {
+		t.Fatalf("%s is outside a stylesheet:\n%s", className, pageHTML)
+	}
+	block := pageHTML[styleStart : i+styleEnd]
+	if !strings.Contains(block, color) || strings.Contains(block, "nav a.active") {
+		t.Fatalf("%s stylesheet = %s, want background %s", className, block, color)
+	}
+}
+
+func assertJobThumbnail(t *testing.T, article, buildURI, partURI string) {
+	t.Helper()
+	if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
+		t.Fatalf("thumbnail src = %s, want %s", article, buildURI)
+	}
+	if partURI != "" && strings.Contains(article, partURI) {
+		t.Fatalf("thumbnail used thumbnailUri while buildThumbnailUri is set:\n%s", article)
+	}
+}
+
+func assertReadyToggle(t *testing.T, article, id string, checked bool) {
+	t.Helper()
+	tag := readyInput(t, article, id)
+	if !strings.Contains(tag, `type="checkbox"`) || strings.Contains(tag, "disabled") {
+		t.Fatalf("#ready-%s = %s, want an enabled checkbox", id, tag)
+	}
+	if strings.Contains(tag, "checked") != checked {
+		t.Fatalf("#ready-%s checked = %v, want %v: %s", id, strings.Contains(tag, "checked"), checked, tag)
+	}
+}
+
+func readyInput(t *testing.T, article, id string) string {
+	t.Helper()
+	marker := `id="ready-` + id + `"`
+	i := strings.Index(article, marker)
+	if i < 0 {
+		t.Fatalf("#ready-%s missing:\n%s", id, article)
+	}
+	start := strings.LastIndex(article[:i], "<input")
+	if start < 0 {
+		t.Fatalf("#ready-%s is not an input:\n%s", id, article)
+	}
+	end := strings.Index(article[start:], ">")
+	if end < 0 {
+		t.Fatalf("#ready-%s tag is not closed:\n%s", id, article)
+	}
+	return article[start : start+end+1]
+}
+
+func assertNoJobPreview(t *testing.T, article string) {
+	t.Helper()
+	if strings.Contains(article, "job-thumbnail") || strings.Contains(article, "<img") || strings.Contains(article, `class="material-list"`) {
+		t.Fatalf("block showed a thumbnail or filament list:\n%s", article)
+	}
+}
+
+func assertNoGroupMatching(t *testing.T, api *viewClient) {
+	t.Helper()
+	for _, call := range api.callList() {
+		if call == "group-matching" || call == "troubleshoot" {
+			t.Fatalf("calls = %v, want no group matching", api.callList())
+		}
 	}
 }
 

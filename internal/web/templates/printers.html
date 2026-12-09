@@ -24,7 +24,13 @@
     article.printer { width: 240px; height: 320px; position: relative; }
     .printer-name { color: #fff; }
     .status-running { background: #2563eb; }
-    .status-running .printer-name { font-weight: 700; padding: 12px 36px 8px 12px; }
+    .status-ready { background: #16a34a; }
+    .status-unmatched { background: #ea580c; }
+    .status-offline { background: #94a3b8; }
+    .status-running .printer-name,
+    .status-ready .printer-name,
+    .status-unmatched .printer-name,
+    .status-offline .printer-name { font-weight: 700; padding: 12px 36px 8px 12px; }
     article.printer input[type="checkbox"] { position: absolute; top: 12px; right: 12px; }
     article.printer input[type="checkbox"]:disabled { opacity: 0.45; }
     .job-thumbnail, .job-thumbnail-placeholder {
@@ -90,6 +96,18 @@
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
+</article>
+{{else if eq .Status "ready"}}
+<article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
+<div class="printer-name">{{.Name}}</div>
+<input id="ready-{{.ID}}" type="checkbox"{{if .ReadyChecked}} checked{{end}}>
+{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{if .Materials}}{{template "materials" .Materials}}{{end}}
+</article>
+{{else if or (eq .Status "unmatched") (eq .Status "offline")}}
+<article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
+<div class="printer-name">{{.Name}}</div>
+<input id="ready-{{.ID}}" type="checkbox"{{if .ReadyChecked}} checked{{end}}>
 </article>
 {{else}}
 <article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>
