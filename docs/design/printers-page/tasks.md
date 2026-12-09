@@ -26,7 +26,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Confirm-ready write, print-job fields, HTML
 
 ### Task 1.2: Confirm printer ready and hold the value
-**Status:** in progress
+**Status:** done — `4f2a576`
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: Flow 8 hold
@@ -42,7 +42,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: The `/printers/ready` route
 
 ### Task 1.3: Decode assigned printer, error message, and printing start
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/types.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: N/A
