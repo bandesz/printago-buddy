@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"path"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -434,10 +433,13 @@ func (s *Store) Connected(ctx context.Context) {
 	activeJobs, activeErr := s.readActivePrintJobs(ctx, activePrinters)
 
 	var partIDs []string
-	if jobsErr != nil {
+	switch {
+	case jobsErr != nil:
 		partIDs = s.storedPartIDs()
-	} else {
-		partIDs = partIDsFromJobs(jobs)
+	case activeErr != nil:
+		partIDs = unionPartIDs(partIDsFromJobs(jobs), s.storedActivePartIDs())
+	default:
+		partIDs = unionPartIDs(partIDsFromJobs(jobs), partIDsFromJobs(activeJobs))
 	}
 	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
 
@@ -589,10 +591,10 @@ func printingJobID(printer Printer) string {
 
 func isMissingPrintJob(err error) bool {
 	var api *APIError
-	if errors.As(err, &api) && api.Status == 404 {
-		return true
+	if !errors.As(err, &api) {
+		return false
 	}
-	return strings.Contains(err.Error(), "404")
+	return api.Status == 404
 }
 
 // RefreshPrintJobs reads print jobs outside the lock and merges them.
@@ -1069,6 +1071,16 @@ func (s *Store) storedPartIDs() []string {
 	return partIDsFromJobs(jobs)
 }
 
+func (s *Store) storedActivePartIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobs := make([]PrintJob, 0, len(s.activeJobs))
+	for _, job := range s.activeJobs {
+		jobs = append(jobs, job)
+	}
+	return partIDsFromJobs(jobs)
+}
+
 func partIDsFromJobs(jobs []PrintJob) []string {
 	seen := make(map[string]struct{})
 	ids := make([]string, 0)
@@ -1082,6 +1094,21 @@ func partIDsFromJobs(jobs []PrintJob) []string {
 		}
 		seen[id] = struct{}{}
 		ids = append(ids, id)
+	}
+	return ids
+}
+
+func unionPartIDs(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	for _, group := range groups {
+		for _, id := range group {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
 	}
 	return ids
 }

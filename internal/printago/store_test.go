@@ -3826,16 +3826,13 @@ func TestStoreRefreshActivePrintJobsUsesStoredPrinterWhenReadFails(t *testing.T)
 
 func TestStoreRefreshActivePrintJobsNotFound(t *testing.T) {
 	missingAPI := "missing-api"
-	missingText := "missing-text"
 	client := &snapshotClient{
 		printers: []printago.Printer{
 			{ID: "p-api", PrintingJobID: &missingAPI},
-			{ID: "p-text", PrintingJobID: &missingText},
 		},
 		activeJobs: []printago.PrintJob{{ID: "job-live", PartName: "live", Status: "printing", QueueOrder: 1}},
 		printJobErr: map[string]error{
-			missingAPI:  &printago.APIError{Status: 404},
-			missingText: errors.New("print job status 404"),
+			missingAPI: &printago.APIError{Status: 404},
 		},
 	}
 	now := time.Date(2026, 12, 9, 15, 5, 0, 0, time.UTC)
@@ -3856,8 +3853,63 @@ func TestStoreRefreshActivePrintJobsNotFound(t *testing.T) {
 		t.Errorf("RESTAt(active_print_jobs) = %s, want %s", got, now)
 	}
 	printCalls := printJobCalls(client)
-	if len(printCalls) != 2 || !containsAll(printCalls, missingAPI, missingText) {
-		t.Fatalf("GetPrintJob calls = %v, want both missing ids", printCalls)
+	if len(printCalls) != 1 || printCalls[0] != missingAPI {
+		t.Fatalf("GetPrintJob calls = %v, want %s", printCalls, missingAPI)
+	}
+}
+
+func TestStoreRefreshActivePrintJobsNon404Containing404KeepsPrevious(t *testing.T) {
+	ctx := context.Background()
+	printingID := "job-live"
+	missingID := "job-404"
+	loadedAt := time.Date(2026, 12, 9, 15, 7, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "api 500",
+			err:  fmt.Errorf("GET /v1/print-jobs/%s?include=partBuild: %w", missingID, &printago.APIError{Status: 500}),
+		},
+		{
+			name: "transport",
+			err:  errors.New(`Get "https://api.printago.io/v1/print-jobs/job-404?include=partBuild": dial tcp: connection refused`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &snapshotClient{
+				printers: []printago.Printer{{ID: "p-live", PrintingJobID: &printingID}},
+				activeJobs: []printago.PrintJob{{
+					ID: printingID, PartName: "live", Status: "printing", QueueOrder: 1,
+				}},
+			}
+			store := printago.NewStore(client)
+			store.SetNow(func() time.Time { return loadedAt })
+			store.RefreshPrinters(ctx)
+			store.RefreshActivePrintJobs(ctx)
+
+			later := loadedAt.Add(time.Minute)
+			store.SetNow(func() time.Time { return later })
+			client.mu.Lock()
+			client.printers = []printago.Printer{{ID: "p-live", PrintingJobID: &missingID}}
+			client.activeJobs = []printago.PrintJob{{ID: "job-new", PartName: "nope", Status: "printing", QueueOrder: 1}}
+			client.printJobErr = map[string]error{missingID: tc.err}
+			client.mu.Unlock()
+			store.RefreshPrinters(ctx)
+			store.RefreshActivePrintJobs(ctx)
+
+			got, err := store.GetActivePrintJobs(ctx)
+			if err != nil {
+				t.Fatalf("GetActivePrintJobs: %v, want the previous jobs", err)
+			}
+			if ids := printJobIDs(got); !reflect.DeepEqual(ids, []string{printingID}) {
+				t.Fatalf("ids = %v, want the previous active job", ids)
+			}
+			if got := store.RESTAt("active_print_jobs"); !got.Equal(loadedAt) {
+				t.Errorf("RESTAt(active_print_jobs) = %s, want previous %s", got, loadedAt)
+			}
+		})
 	}
 }
 
@@ -4162,6 +4214,112 @@ func TestStoreRefreshActivePrintJobsPartIDs(t *testing.T) {
 	}
 }
 
+func TestStoreRefreshActivePrintJobsConnectUnionsActivePartIDs(t *testing.T) {
+	partPending := "part-pending"
+	partActive := "part-active"
+	partShared := "part-shared"
+	ctx := context.Background()
+	client := &snapshotClient{
+		jobs: []printago.PrintJob{
+			{ID: "pending", PartID: &partPending, Status: "pending"},
+			{ID: "shared-pending", PartID: &partShared, Status: "pending"},
+		},
+		activeJobs: []printago.PrintJob{
+			{ID: "active-only", PartID: &partActive, Status: "printing", QueueOrder: 1},
+			{ID: "active-shared", PartID: &partShared, Status: "paused", QueueOrder: 2},
+		},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			partPending: {{ID: "a-pending", PartID: partPending, MaterialID: "m1"}},
+			partActive:  {{ID: "a-active", PartID: partActive, MaterialID: "m1"}},
+			partShared:  {{ID: "a-shared", PartID: partShared, MaterialID: "m1"}},
+		},
+	}
+	store := printago.NewStore(client)
+
+	store.Connected(ctx)
+
+	if got := partAssignmentCalls(client); got[partPending] != 1 || got[partActive] != 1 || got[partShared] != 1 || len(got) != 3 {
+		t.Fatalf("part assignment calls = %+v, want part-pending, part-active, and part-shared once", client.snapshotCalls())
+	}
+	if store.PartMaterialAssignments()["a-active"].PartID != partActive {
+		t.Fatalf("assignments = %+v, want the active-only assignment", store.PartMaterialAssignments())
+	}
+
+	client.mu.Lock()
+	client.calls = nil
+	client.assignments = map[string][]printago.PartMaterialAssignment{
+		partPending: {{ID: "a-pending-2", PartID: partPending, MaterialID: "m2"}},
+		partActive:  {{ID: "a-active-2", PartID: partActive, MaterialID: "m2"}},
+		partShared:  {{ID: "a-shared-2", PartID: partShared, MaterialID: "m2"}},
+	}
+	client.mu.Unlock()
+
+	store.Connected(ctx)
+
+	if got := partAssignmentCalls(client); got[partActive] != 1 {
+		t.Fatalf("second connect part calls = %+v, want part-active once", client.snapshotCalls())
+	}
+	if got := store.PartMaterialAssignments()["a-active-2"]; got.PartID != partActive || got.MaterialID != "m2" {
+		t.Fatalf("a-active-2 = %+v, want the active-only assignment after the second connect", got)
+	}
+	if _, ok := store.PartMaterialAssignments()["a-active"]; ok {
+		t.Fatal("second connect kept the first active-only assignment")
+	}
+}
+
+func TestStoreRefreshActivePrintJobsConnectUsesStoredActivePartIDs(t *testing.T) {
+	partPending := "part-pending"
+	partActive := "part-active"
+	ctx := context.Background()
+	client := &snapshotClient{
+		jobs:       []printago.PrintJob{{ID: "pending", PartID: &partPending, Status: "pending"}},
+		activeJobs: []printago.PrintJob{{ID: "active-only", PartID: &partActive, Status: "printing", QueueOrder: 1}},
+		assignments: map[string][]printago.PartMaterialAssignment{
+			partPending: {{ID: "a-pending", PartID: partPending, MaterialID: "m-old"}},
+			partActive:  {{ID: "a-active", PartID: partActive, MaterialID: "m-old"}},
+		},
+	}
+	store := printago.NewStore(client)
+	store.RefreshActivePrintJobs(ctx)
+	store.RefreshPrintJobs(ctx)
+	store.RefreshPartAssignments(ctx)
+	if store.PartMaterialAssignments()["a-active"].MaterialID != "m-old" {
+		t.Fatalf("assignments = %+v, want the stored active assignment", store.PartMaterialAssignments())
+	}
+
+	client.mu.Lock()
+	client.calls = nil
+	client.activeErr = errors.New("active down")
+	client.assignments = map[string][]printago.PartMaterialAssignment{
+		partPending: {{ID: "a-pending-2", PartID: partPending, MaterialID: "m2"}},
+		partActive:  {{ID: "a-active-2", PartID: partActive, MaterialID: "m2"}},
+	}
+	client.mu.Unlock()
+
+	store.Connected(ctx)
+
+	if got := partAssignmentCalls(client); got[partPending] != 1 || got[partActive] != 1 || len(got) != 2 {
+		t.Fatalf("part assignment calls = %+v, want part-pending and the stored part-active once", client.snapshotCalls())
+	}
+	if got := store.PartMaterialAssignments()["a-active-2"]; got.PartID != partActive || got.MaterialID != "m2" {
+		t.Fatalf("a-active-2 = %+v, want the stored active part's assignment", got)
+	}
+	active := activeByID(t, store)
+	if active["active-only"].PartID == nil || *active["active-only"].PartID != partActive {
+		t.Fatalf("active jobs = %+v, want the stored active job kept", active)
+	}
+}
+
+func partAssignmentCalls(client *snapshotClient) map[string]int {
+	got := map[string]int{}
+	for _, call := range client.snapshotCalls() {
+		if call.method == "GetPartMaterialAssignments" {
+			got[call.partID]++
+		}
+	}
+	return got
+}
+
 func TestStoreRefreshActivePrintJobsStaleReadDoesNotWrite(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -4234,19 +4392,6 @@ func printJobCalls(client *snapshotClient) []string {
 		}
 	}
 	return ids
-}
-
-func containsAll(got []string, want ...string) bool {
-	seen := map[string]int{}
-	for _, id := range got {
-		seen[id]++
-	}
-	for _, id := range want {
-		if seen[id] == 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func callOrderHas(calls []snapshotCall, first, second string) bool {
