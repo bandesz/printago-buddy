@@ -337,7 +337,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.9: Script for the printers root
-**Status:** in progress
+**Status:** done — `c3b5809` (+ review fixes: `1fdba42`)
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 8 steps 1 and 6, Flow 12
@@ -356,7 +356,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.10: Stale line on the printers page
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_page_test.go`, `internal/web/live_hub_test.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 11
