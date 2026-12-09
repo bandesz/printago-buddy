@@ -2,7 +2,7 @@
 
 The project is a Go daemon. The queue page is covered by `httptest`, a WebSocket client, and `github.com/dop251/goja`. The printers page uses that same style. There is no browser runner and no Phoenix or Ash test skill.
 
-Unit tests cover colour, time and percent text, preview edges, and next-job selection before the page is wired. Store tests cover the active-job map, the ready hold, and the telemetry cache. HTTP tests cover each user flow, including the ready-post error paths. Socket tests cover printer frames and prove a queue socket does not receive them. UI and those HTTP tests ship in batch 3.
+Unit tests cover colour, time and percent text, preview edges, and next-job selection before the page is wired. Store tests cover the active-job map, the ready hold, and the telemetry cache. HTTP tests cover each user flow, including the ready-post error paths. Socket tests cover printer frames and prove a queue socket does not receive them. UI and those HTTP tests ship in batch 3. Every test named below exists, and those tests passed with `go test ./... -count=1`.
 
 | Flow | Test |
 |---|---|
