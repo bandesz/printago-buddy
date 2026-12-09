@@ -7,7 +7,7 @@ Domain skills: none. UI tests are `httptest`, a WebSocket client, and goja, as o
 Adding a `ClientInterface` method updates every implementation in that same task: `Store`, `*Client`, `snapshotClient` in `internal/printago/store_test.go`, `recordingClient` in `internal/web/queue_page_test.go`, `viewClient` in `internal/web/live_view_test.go`, `enableAPI` in `internal/smartqueue/scheduler_test.go`, `passClient` in `internal/smartqueue/scheduler_pass_test.go`, and `mockClient` in `internal/jobs/filament_tagger_test.go`.
 
 ## Batch 1: Store reads
-**Status:** in progress
+**Status:** done
 **Scope:** Fields and caches the page reads. Excludes: colour, next job, HTML.
 
 ### Task 1.1: Decode printer online, confirmed-ready, and current job id
@@ -105,7 +105,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Telemetry, HTML
 
 ### Task 1.7: Cache the latest telemetry sample
-**Status:** in progress
+**Status:** done — `0163bd8`
 - Files: Modify `internal/printago/types.go`, `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, `internal/printago/store_test.go`, `internal/web/queue_page_test.go`, `internal/web/live_view_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -125,11 +125,11 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Colour, overlay copy, the printers page
 
 ## Batch 2: Block decision
-**Status:** pending
+**Status:** in progress
 **Scope:** Pure functions. Excludes: HTTP routes and templates.
 
 ### Task 2.1: Classify a printer and format progress
-**Status:** pending
+**Status:** in progress
 - Files: Create `internal/web/printers_status.go`, `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
