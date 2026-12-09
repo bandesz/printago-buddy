@@ -9,7 +9,7 @@ The page reads [mqtt-store](../mqtt-store/) and pushes block fragments on the li
 This design supersedes the live-updates and mqtt-store rule that `GET /live?page=printers` is `400`. Queue frames, queue posts, and `#data-status` on `/queue` stay as those designs specify them.
 
 ## Implementation status
-**Status:** in progress — Batch 2 of 3 — task 2.1 done
+**Status:** in progress — Batch 2 of 3 — task 2.2 done
 
 ## Read this first
 

@@ -148,7 +148,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Selecting the next job, HTML
 
 ### Task 2.2: Preview edges ignore build-plate tags
-**Status:** in progress
+**Status:** done — `35e6796`
 - Files: Modify `internal/smartqueue/edges.go`, `internal/smartqueue/edges_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -165,7 +165,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Out of scope: Calling group matching, the printers page
 
 ### Task 2.3: Choose the current job and the next job
-**Status:** pending
+**Status:** in progress
 - Files: Create `internal/web/printers_next.go`, `internal/web/printers_next_test.go`
 - TDD: yes
 - UI flow: N/A
