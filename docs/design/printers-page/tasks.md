@@ -356,7 +356,7 @@ Adding a `ClientInterface` method updates every implementation in that same task
 - Domain skills: none
 
 ### Task 3.10: Stale line on the printers page
-**Status:** in progress
+**Status:** done — `5cdfeef`
 - Files: Modify `internal/web/printers_page_test.go`, `internal/web/live_hub_test.go`, `AGENTS.md`
 - TDD: no (UI flow test)
 - UI flow: Flow 11
