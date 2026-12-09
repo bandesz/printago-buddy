@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -575,6 +576,175 @@ func TestPrintersPageMatchKeySkipsSecondCall(t *testing.T) {
 		assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
 		assertTroubleshootCalls(t, api, "job-early", "job-early")
 	})
+}
+
+func TestPreviewGroupsCanceledCallerRetries(t *testing.T) {
+	const earlyURI = "https://cdn.example/canceled-retry.png"
+	api, result := previewMatchFixture(earlyURI)
+	srv := newDisabledPlanServer(t, api)
+	gate := &gatedMatch{
+		viewClient: api,
+		started:    []chan struct{}{make(chan struct{})},
+		release:    []chan struct{}{make(chan struct{})},
+		result:     result,
+	}
+	srv.client = gate
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan printersView, 1)
+	go func() {
+		done <- srv.BuildPrintersView(ctx)
+	}()
+	<-gate.started[0]
+	cancel()
+	close(gate.release[0])
+	first := <-done
+	if !strings.Contains(first.HTML, "Failed to match print jobs: context canceled") {
+		t.Fatalf("canceled view = %s, want the match failure", first.HTML)
+	}
+
+	srv.client = api
+	second := srv.BuildPrintersView(context.Background())
+	if strings.Contains(second.HTML, "Failed to match print jobs:") {
+		t.Fatalf("canceled match stayed cached:\n%s", second.HTML)
+	}
+	if !strings.Contains(second.HTML, `data-status="ready"`) || !strings.Contains(second.HTML, earlyURI) {
+		t.Fatalf("retry view = %s, want the pending job ready", second.HTML)
+	}
+	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
+}
+
+func TestPreviewGroupsDeadlineExceededStaysCached(t *testing.T) {
+	const cause = "context deadline exceeded"
+	api, _ := previewMatchFixture("https://cdn.example/deadline.png")
+	api.groupErr = context.DeadlineExceeded
+	srv := newDisabledPlanServer(t, api)
+
+	first := srv.BuildPrintersView(context.Background())
+	second := srv.BuildPrintersView(context.Background())
+	want := "Failed to match print jobs: " + cause
+	if !strings.Contains(first.HTML, want) || !strings.Contains(second.HTML, want) {
+		t.Fatalf("deadline views =\n%s\n%s\nwant %s", first.HTML, second.HTML, want)
+	}
+	if !strings.Contains(second.HTML, `data-status="unmatched"`) {
+		t.Fatalf("cached deadline left the printer ready:\n%s", second.HTML)
+	}
+	limit, ok := api.groupDeadline()
+	if !ok || limit <= 0 || limit > 10*time.Second {
+		t.Fatalf("group matching deadline = %s (set %v), want the 10s child timeout", limit, ok)
+	}
+	assertGroupCalls(t, api, []string{"job-early"})
+	assertTroubleshootCalls(t, api)
+}
+
+func TestPreviewGroupsOverlapFailureKeepsGroups(t *testing.T) {
+	const earlyURI = "https://cdn.example/overlap-keep.png"
+	api, result := previewMatchFixture(earlyURI)
+	gate := newOverlapMatch(api, result, nil, errors.New("later failure"))
+	srv := newDisabledPlanServer(t, api)
+	srv.client = gate
+
+	overlapMatchViews(t, srv, gate)
+	third := srv.BuildPrintersView(context.Background())
+	if strings.Contains(third.HTML, "Failed to match print jobs:") || strings.Contains(third.HTML, "later failure") {
+		t.Fatalf("overlapping failure replaced the stored groups:\n%s", third.HTML)
+	}
+	if !strings.Contains(third.HTML, `data-status="ready"`) || !strings.Contains(third.HTML, earlyURI) {
+		t.Fatalf("stored groups view = %s, want the pending job ready", third.HTML)
+	}
+	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
+}
+
+func TestPreviewGroupsOverlapSuccessReplacesError(t *testing.T) {
+	const earlyURI = "https://cdn.example/overlap-replace.png"
+	api, result := previewMatchFixture(earlyURI)
+	gate := newOverlapMatch(api, result, errors.New("match down"), nil)
+	srv := newDisabledPlanServer(t, api)
+	srv.client = gate
+
+	first, _ := overlapMatchViews(t, srv, gate)
+	if !strings.Contains(first.HTML, "Failed to match print jobs: match down") {
+		t.Fatalf("first overlap view = %s, want the stored error", first.HTML)
+	}
+	third := srv.BuildPrintersView(context.Background())
+	if strings.Contains(third.HTML, "Failed to match print jobs:") {
+		t.Fatalf("later success left the stored error:\n%s", third.HTML)
+	}
+	if !strings.Contains(third.HTML, `data-status="ready"`) || !strings.Contains(third.HTML, earlyURI) {
+		t.Fatalf("replaced view = %s, want the pending job ready", third.HTML)
+	}
+	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
+}
+
+func previewMatchFixture(buildURI string) (*viewClient, printago.GroupMatchingResult) {
+	api := newAssignedClient(readyPrinter("p-1", "One", true))
+	api.jobs = []printago.PrintJob{previewJob("job-early", buildURI, 1)}
+	result := printago.GroupMatchingResult{Groups: []printago.MatchGroup{
+		matchedGroup("job-early", "p-1"),
+	}}
+	api.groupResult = result
+	return api, result
+}
+
+// gatedMatch blocks inside GroupMatching so a test can cancel the caller or overlap two views.
+type gatedMatch struct {
+	*viewClient
+	mu      sync.Mutex
+	n       int
+	started []chan struct{}
+	release []chan struct{}
+	errs    []error
+	result  printago.GroupMatchingResult
+}
+
+func newOverlapMatch(api *viewClient, result printago.GroupMatchingResult, errs ...error) *gatedMatch {
+	gate := &gatedMatch{
+		viewClient: api,
+		started:    make([]chan struct{}, len(errs)),
+		release:    make([]chan struct{}, len(errs)),
+		errs:       errs,
+		result:     result,
+	}
+	for i := range errs {
+		gate.started[i] = make(chan struct{})
+		gate.release[i] = make(chan struct{})
+	}
+	return gate
+}
+
+func (g *gatedMatch) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	_, _ = g.viewClient.GroupMatching(ctx, ids)
+	g.mu.Lock()
+	n := g.n
+	g.n++
+	g.mu.Unlock()
+	if n >= len(g.release) {
+		return printago.GroupMatchingResult{}, errors.New("unexpected group matching call")
+	}
+	close(g.started[n])
+	<-g.release[n]
+	if n < len(g.errs) && g.errs[n] != nil {
+		return printago.GroupMatchingResult{}, g.errs[n]
+	}
+	if ctx.Err() != nil {
+		return printago.GroupMatchingResult{}, ctx.Err()
+	}
+	return g.result, nil
+}
+
+func overlapMatchViews(t *testing.T, srv *Server, gate *gatedMatch) (printersView, printersView) {
+	t.Helper()
+	done0 := make(chan printersView, 1)
+	done1 := make(chan printersView, 1)
+	go func() { done0 <- srv.BuildPrintersView(context.Background()) }()
+	<-gate.started[0]
+	go func() { done1 <- srv.BuildPrintersView(context.Background()) }()
+	<-gate.started[1]
+	close(gate.release[0])
+	first := <-done0
+	close(gate.release[1])
+	second := <-done1
+	return first, second
 }
 
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {

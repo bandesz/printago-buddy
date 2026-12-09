@@ -234,6 +234,12 @@ func (s *Server) previewGroups(ctx context.Context, printers []printago.Printer,
 		return groups, err
 	}
 	groups, err := s.fetchPreviewGroups(ctx, ids)
+	if ctx.Err() != nil {
+		if err != nil {
+			slog.Error("web: failed to match print jobs", "error", err)
+		}
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		slog.Error("web: failed to match print jobs", "error", err)
 		groups = nil
@@ -254,6 +260,9 @@ func (s *Server) cachedPreview(key string) ([]smartqueue.PlanGroup, bool, error)
 func (s *Server) storePreview(key string, groups []smartqueue.PlanGroup, err error) {
 	s.matchMu.Lock()
 	defer s.matchMu.Unlock()
+	if err != nil && s.matchSet && s.matchKey == key && s.matchErr == nil {
+		return
+	}
 	s.matchKey = key
 	s.matchSet = true
 	s.matchErr = err
