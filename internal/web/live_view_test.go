@@ -581,6 +581,7 @@ type viewClient struct {
 	// telemetryREST counts an HTTP telemetry fetch. GetPrintJobTelemetry is the cache read and leaves this at 0.
 	telemetryREST int
 	jobsErr       error
+	activeJobsErr error
 	printersErr   error
 	slotsErr      error
 	materialsErr  error
@@ -721,6 +722,10 @@ func (c *viewClient) GetPrintJobsByStatus(context.Context, string) ([]printago.P
 }
 
 func (c *viewClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
+	c.record("get-active-jobs")
+	if c.activeJobsErr != nil {
+		return c.activeJobs, c.activeJobsErr
+	}
 	return c.activeJobs, nil
 }
 

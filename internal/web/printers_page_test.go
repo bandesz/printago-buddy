@@ -78,6 +78,342 @@ func TestPrintersPagePrinterLoadError(t *testing.T) {
 	}
 }
 
+func TestPrintersPageJobLoadError(t *testing.T) {
+	const (
+		activeURI  = "https://cdn.example/active-should-hide.png"
+		pendingURI = "https://cdn.example/pending-should-hide.png"
+	)
+	client := func() *viewClient {
+		offJob := "job-off"
+		runJob := "job-run"
+		empty := ""
+		partID := "part-next"
+		api := newAssignedClient(
+			printago.Printer{ID: "p-off", Name: "Down", IsOnline: false, PrintingJobID: &offJob},
+			printago.Printer{ID: "p-idle", Name: "Idle", IsOnline: true, PrintingJobID: &empty, ConfirmedReady: true},
+			printago.Printer{ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob, ConfirmedReady: true},
+		)
+		api.activeJobs = []printago.PrintJob{{
+			ID:                runJob,
+			Status:            "printing",
+			PartID:            &partID,
+			BuildThumbnailURI: uriPtr(activeURI),
+		}}
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", pendingURI, "")}
+		return api
+	}
+	pendingCalls := []string{"get-printers", "get-slots", "get-materials", "get-variants", "get-jobs"}
+	activeCalls := append(append([]string{}, pendingCalls...), "get-active-jobs")
+
+	t.Run("pending", func(t *testing.T) {
+		api := client()
+		api.jobsErr = errors.New("disk full")
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertDegradedJobPage(t, page)
+		if strings.Contains(page, activeURI) || strings.Contains(page, pendingURI) {
+			t.Fatalf("pending-job error used a job thumbnail:\n%s", page)
+		}
+		assertViewCalls(t, api, pendingCalls...)
+	})
+
+	t.Run("active", func(t *testing.T) {
+		api := client()
+		api.activeJobsErr = errors.New("disk full")
+		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
+			matchedGroup("job-pending", "p-idle"),
+		}}
+		page := renderPrinters(t, newDisabledPlanServer(t, api))
+		assertDegradedJobPage(t, page)
+		if strings.Contains(page, activeURI) || strings.Contains(page, pendingURI) {
+			t.Fatalf("active-job error used a job thumbnail:\n%s", page)
+		}
+		assertViewCalls(t, api, activeCalls...)
+	})
+
+	for _, tc := range []struct {
+		name string
+		set  func(*viewClient)
+	}{
+		{name: "previous pending", set: func(api *viewClient) { api.jobsErr = errors.New("disk full") }},
+		{name: "previous active", set: func(api *viewClient) { api.activeJobsErr = errors.New("disk full") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := client()
+			srv := newPrintersServer(t, api)
+			first := renderPrinters(t, srv)
+			running := articleByID(t, first, "printer-p-run")
+			idle := articleByID(t, first, "printer-p-idle")
+			offline := articleByID(t, first, "printer-p-off")
+			if !strings.Contains(running, activeURI) || strings.Contains(idle, pendingURI) {
+				t.Fatalf("first view = running %s idle %s, want the active thumbnail only", running, idle)
+			}
+			for i := range api.printers {
+				if api.printers[i].ID == "p-run" {
+					api.printers[i].Name = "Renamed"
+				}
+			}
+			tc.set(api)
+			second := renderPrinters(t, srv)
+			assertBannerTexts(t, second, "Failed to load print jobs: disk full")
+			if articleByID(t, second, "printer-p-run") != running ||
+				articleByID(t, second, "printer-p-idle") != idle ||
+				articleByID(t, second, "printer-p-off") != offline {
+				t.Fatalf("getter error replaced the previous articles:\n%s", second)
+			}
+			if strings.Contains(second, "Renamed") {
+				t.Fatalf("getter error rebuilt printers:\n%s", second)
+			}
+		})
+	}
+
+	t.Run("empty previous", func(t *testing.T) {
+		api := &viewClient{}
+		srv := newPrintersServer(t, api)
+		page := renderPrinters(t, srv)
+		if strings.Contains(page, "<article") {
+			t.Fatalf("empty view rendered an article:\n%s", page)
+		}
+		runJob := "job-run"
+		api.printers = []printago.Printer{{
+			ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob,
+		}}
+		api.jobsErr = errors.New("disk full")
+		page = renderPrinters(t, srv)
+		assertBannerTexts(t, page, "Failed to load print jobs: disk full")
+		if strings.Contains(page, "<article") || strings.Contains(page, "Runner") {
+			t.Fatalf("empty view invented articles:\n%s", page)
+		}
+	})
+}
+
+func TestPrintersPageCatalogLoadError(t *testing.T) {
+	cases := []struct {
+		name   string
+		banner string
+		calls  []string
+		set    func(*viewClient)
+	}{
+		{
+			name:   "slots",
+			banner: "Failed to load printer slots: disk full",
+			calls:  []string{"get-printers", "get-slots"},
+			set:    func(api *viewClient) { api.slotsErr = errors.New("disk full") },
+		},
+		{
+			name:   "materials",
+			banner: "Failed to load materials: disk full",
+			calls:  []string{"get-printers", "get-slots", "get-materials"},
+			set:    func(api *viewClient) { api.materialsErr = errors.New("disk full") },
+		},
+		{
+			name:   "variants",
+			banner: "Failed to load material variants: disk full",
+			calls:  []string{"get-printers", "get-slots", "get-materials", "get-variants"},
+			set:    func(api *viewClient) { api.variantsErr = errors.New("disk full") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newAssignedClient(readyPrinter("p-a", "Alpha", true))
+			tc.set(api)
+			page := renderPrinters(t, newPrintersServer(t, api))
+			assertCatalogBanner(t, page, tc.banner)
+			assertViewCalls(t, api, tc.calls...)
+		})
+
+		t.Run(tc.name+" keeps previous", func(t *testing.T) {
+			api := newAssignedClient(readyPrinter("p-a", "Alpha", true))
+			srv := newPrintersServer(t, api)
+			first := renderPrinters(t, srv)
+			article := articleByID(t, first, "printer-p-a")
+			if strings.Contains(first, `class="error"`) {
+				t.Fatalf("first view had a banner:\n%s", first)
+			}
+			api.printers[0].Name = "Beta"
+			before := len(api.callList())
+			tc.set(api)
+			second := renderPrinters(t, srv)
+			assertBannerTexts(t, second, tc.banner)
+			if articleByID(t, second, "printer-p-a") != article {
+				t.Fatalf("getter error replaced the previous article:\n%s", second)
+			}
+			if strings.Contains(second, "Beta") {
+				t.Fatalf("getter error rebuilt the printer:\n%s", second)
+			}
+			if got := api.callList()[before:]; !slices.Equal(got, tc.calls) {
+				t.Fatalf("calls = %v, want %v", got, tc.calls)
+			}
+		})
+	}
+
+	t.Run("printer error drops previous", func(t *testing.T) {
+		const keptURI = "https://cdn.example/kept.png"
+		api := newRunningClient(runningJob("printing", keptURI, ""), nil)
+		srv := newPrintersServer(t, api)
+		page := renderPrinters(t, srv)
+		if !strings.Contains(page, keptURI) {
+			t.Fatalf("first view dropped the thumbnail:\n%s", page)
+		}
+		api.printersErr = errors.New("disk full")
+		page = renderPrinters(t, srv)
+		assertCatalogBanner(t, page, "Failed to load printers: disk full")
+		if strings.Contains(page, keptURI) {
+			t.Fatalf("printer error kept the previous view:\n%s", page)
+		}
+		api.printersErr = nil
+		api.slotsErr = errors.New("disk full")
+		page = renderPrinters(t, srv)
+		assertCatalogBanner(t, page, "Failed to load printer slots: disk full")
+		if strings.Contains(page, "<article") || strings.Contains(page, keptURI) {
+			t.Fatalf("printer error left articles for the next getter error:\n%s", page)
+		}
+	})
+
+	t.Run("empty view invents nothing", func(t *testing.T) {
+		api := &viewClient{}
+		srv := newPrintersServer(t, api)
+		page := renderPrinters(t, srv)
+		if strings.Contains(page, "<article") {
+			t.Fatalf("empty view rendered an article:\n%s", page)
+		}
+		api.printers = []printago.Printer{{ID: "p-a", Name: "Alpha", IsOnline: true}}
+		api.slotsErr = errors.New("disk full")
+		page = renderPrinters(t, srv)
+		assertCatalogBanner(t, page, "Failed to load printer slots: disk full")
+		if strings.Contains(page, "<article") || strings.Contains(page, "Alpha") {
+			t.Fatalf("empty view invented articles:\n%s", page)
+		}
+	})
+}
+
+func TestPrintersPageMatchError(t *testing.T) {
+	const (
+		buildURI   = "https://cdn.example/running.png"
+		pendingURI = "https://cdn.example/pending-match.png"
+		runID      = "p-run"
+		idleID     = "p-idle"
+	)
+	client := func() *viewClient {
+		jobID := "job-run"
+		partID := "part-next"
+		api := newAssignedClient(
+			readyPrinter(idleID, "Idle", true),
+			printago.Printer{ID: runID, Name: "Runner", IsOnline: true, PrintingJobID: &jobID},
+		)
+		api.activeJobs = []printago.PrintJob{{
+			ID:                jobID,
+			Status:            "printing",
+			PartID:            &partID,
+			BuildThumbnailURI: uriPtr(buildURI),
+		}}
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", pendingURI, "")}
+		return api
+	}
+	assertMatchBlocks := func(t *testing.T, page, banner string) {
+		t.Helper()
+		assertBannerTexts(t, page, banner)
+		live := outerElementByID(t, page, "printers-live")
+		if !strings.Contains(live, banner) {
+			t.Fatalf("banner is outside #printers-live:\n%s", page)
+		}
+		running := assertRunningBlock(t, page, runID)
+		assertJobThumbnail(t, running, buildURI, "")
+		assertFilamentChip(t, running)
+		idle := assertStatusBlock(t, page, idleID, "unmatched", "#ea580c")
+		assertNoJobPreview(t, idle)
+		if strings.Contains(page, pendingURI) {
+			t.Fatalf("match error showed the pending job:\n%s", page)
+		}
+	}
+
+	t.Run("group matching", func(t *testing.T) {
+		api := client()
+		api.groupErr = errors.New("matcher down")
+		srv := newDisabledPlanServer(t, api)
+		page := renderPrinters(t, srv)
+		assertMatchBlocks(t, page, "Failed to match print jobs: matcher down")
+		assertGroupCalls(t, api, []string{"job-pending"})
+		again := renderPrinters(t, srv)
+		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
+			t.Fatalf("second view changed the banner or blocks:\n%s", again)
+		}
+		assertGroupCalls(t, api, []string{"job-pending"})
+	})
+
+	t.Run("troubleshoot", func(t *testing.T) {
+		api := client()
+		api.groupResult = tagsMatchGroup("job-pending", idleID)
+		api.troubleErr = errors.New("trouble down")
+		srv := newDisabledPlanServer(t, api)
+		page := renderPrinters(t, srv)
+		assertMatchBlocks(t, page, "Failed to match print jobs: trouble down")
+		assertGroupCalls(t, api, []string{"job-pending"})
+		assertTroubleshootCalls(t, api, "job-pending")
+		again := renderPrinters(t, srv)
+		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
+			t.Fatalf("second view changed the banner or blocks:\n%s", again)
+		}
+		assertGroupCalls(t, api, []string{"job-pending"})
+		assertTroubleshootCalls(t, api, "job-pending")
+	})
+
+	t.Run("truncated page", func(t *testing.T) {
+		api := client()
+		api.groupScript = []printago.GroupMatchingResult{
+			{Truncated: true},
+			{
+				Truncated: true,
+				Groups: []printago.MatchGroup{
+					matchedGroup("job-pending", idleID),
+				},
+			},
+		}
+		srv := newDisabledPlanServer(t, api)
+		page := renderPrinters(t, srv)
+		assertMatchBlocks(t, page, "Failed to match print jobs: group matching truncated")
+		assertGroupCalls(t, api, []string{"job-pending"}, []string{"job-pending"})
+		again := renderPrinters(t, srv)
+		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
+			t.Fatalf("second view changed the banner or blocks:\n%s", again)
+		}
+		assertGroupCalls(t, api, []string{"job-pending"}, []string{"job-pending"})
+	})
+}
+
+func assertDegradedJobPage(t *testing.T, page string) {
+	t.Helper()
+	assertBannerTexts(t, page, "Failed to load print jobs: disk full")
+	live := outerElementByID(t, page, "printers-live")
+	if !strings.Contains(live, "Failed to load print jobs: disk full") {
+		t.Fatalf("banner is outside #printers-live:\n%s", page)
+	}
+	if strings.Count(page, "<article") != 3 {
+		t.Fatalf("article count = %d, want one per printer:\n%s", strings.Count(page, "<article"), page)
+	}
+	assertPrinterOrder(t, page, "printer-p-off", "printer-p-idle", "printer-p-run")
+	offline := assertStatusBlock(t, page, "p-off", "offline", "#94a3b8")
+	assertNoJobPreview(t, offline)
+	idle := assertStatusBlock(t, page, "p-idle", "unmatched", "#ea580c")
+	assertNoJobPreview(t, idle)
+	running := assertRunningBlock(t, page, "p-run")
+	if strings.Contains(running, "job-thumbnail") || strings.Contains(running, "<img") || strings.Contains(running, `class="material-list"`) {
+		t.Fatalf("running block showed a thumbnail or filaments:\n%s", running)
+	}
+	assertNoProgress(t, running)
+}
+
+func assertCatalogBanner(t *testing.T, page, banner string) {
+	t.Helper()
+	assertBannerTexts(t, page, banner)
+	live := outerElementByID(t, page, "printers-live")
+	if !strings.Contains(live, banner) {
+		t.Fatalf("banner is outside #printers-live:\n%s", page)
+	}
+	if strings.Contains(page, "<article") || strings.Contains(page, `class="printer"`) {
+		t.Fatalf("load error rendered article.printer:\n%s", page)
+	}
+}
+
 func TestPrintersPageRunningJob(t *testing.T) {
 	const (
 		printerID = "p-run"

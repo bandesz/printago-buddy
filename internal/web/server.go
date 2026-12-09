@@ -42,6 +42,9 @@ type Server struct {
 	matchGroups  []smartqueue.PlanGroup
 	matchErr     error
 	matchSet     bool
+	articlesMu   sync.Mutex
+	lastArticles []printerCard
+	articlesSet  bool
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any

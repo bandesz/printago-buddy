@@ -32,15 +32,16 @@ type printersLiveData struct {
 // printerCard is one floor block. running, ready, error, unmatched, and offline
 // render their blocks. Any other status renders the name only.
 type printerCard struct {
-	ID           string
-	Name         string
-	Status       string
-	ReadyChecked bool
-	Thumbnail    string
-	Materials    []JobMaterial
-	Progress     string
-	TimeLeft     string
-	Overlay      string
+	ID              string
+	Name            string
+	Status          string
+	ReadyChecked    bool
+	ShowPlaceholder bool
+	Thumbnail       string
+	Materials       []JobMaterial
+	Progress        string
+	TimeLeft        string
+	Overlay         string
 }
 
 type printersView struct {
@@ -145,40 +146,36 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	printers, err := s.client.GetPrinters(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch printers", "error", err)
+		s.forgetArticles()
 		return s.printersBanner("Failed to load printers: " + err.Error())
 	}
 	slots, err := s.client.GetPrinterSlots(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch printer slots", "error", err)
-		return s.printersBanner("Failed to load printer slots: " + err.Error())
+		return s.printersKeptOrBanner("Failed to load printer slots: " + err.Error())
 	}
 	materials, err := s.client.GetMaterials(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch materials", "error", err)
-		return s.printersBanner("Failed to load materials: " + err.Error())
+		return s.printersKeptOrBanner("Failed to load materials: " + err.Error())
 	}
 	variants, err := s.client.GetMaterialVariants(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch material variants", "error", err)
-		return s.printersBanner("Failed to load material variants: " + err.Error())
+		return s.printersKeptOrBanner("Failed to load material variants: " + err.Error())
 	}
 	pending, err := s.client.GetPrintJobs(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch print jobs", "error", err)
-		return s.printersBanner("Failed to load print jobs: " + err.Error())
+		return s.printersJobFailure(printers, err)
 	}
 	active, err := s.client.GetActivePrintJobs(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch active print jobs", "error", err)
-		return s.printersBanner("Failed to load print jobs: " + err.Error())
+		return s.printersJobFailure(printers, err)
 	}
 
-	slices.SortFunc(printers, func(a, b printago.Printer) int {
-		if name := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); name != 0 {
-			return name
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
+	sortPrinters(printers)
 
 	materialsByID := make(map[string]printago.Material, len(materials))
 	for _, material := range materials {
@@ -216,16 +213,89 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		}
 		cards = append(cards, s.printerCard(ctx, printer, active, next, variantsByID, materialsByID))
 	}
+	s.storeArticles(cards)
+	return s.renderPrinterCards(banner, cards)
+}
+
+func (s *Server) printersBanner(banner string) printersView {
+	return s.renderPrinterCards(banner, nil)
+}
+
+func (s *Server) renderPrinterCards(banner string, cards []printerCard) printersView {
 	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
 		Banner:   banner,
 		Printers: cards,
 	})}
 }
 
-func (s *Server) printersBanner(banner string) printersView {
-	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
-		Banner: banner,
-	})}
+func (s *Server) printersKeptOrBanner(banner string) printersView {
+	if cards, ok := s.storedArticles(); ok {
+		return s.renderPrinterCards(banner, cards)
+	}
+	return s.printersBanner(banner)
+}
+
+func (s *Server) printersJobFailure(printers []printago.Printer, cause error) printersView {
+	banner := "Failed to load print jobs: " + cause.Error()
+	if cards, ok := s.storedArticles(); ok {
+		return s.renderPrinterCards(banner, cards)
+	}
+	cards := degradedPrinterCards(printers)
+	s.storeArticles(cards)
+	return s.renderPrinterCards(banner, cards)
+}
+
+func (s *Server) storeArticles(cards []printerCard) {
+	s.articlesMu.Lock()
+	defer s.articlesMu.Unlock()
+	s.articlesSet = true
+	s.lastArticles = append([]printerCard(nil), cards...)
+}
+
+func (s *Server) storedArticles() ([]printerCard, bool) {
+	s.articlesMu.Lock()
+	defer s.articlesMu.Unlock()
+	if !s.articlesSet {
+		return nil, false
+	}
+	return append([]printerCard(nil), s.lastArticles...), true
+}
+
+func (s *Server) forgetArticles() {
+	s.articlesMu.Lock()
+	defer s.articlesMu.Unlock()
+	s.articlesSet = false
+	s.lastArticles = nil
+}
+
+func sortPrinters(printers []printago.Printer) {
+	slices.SortFunc(printers, func(a, b printago.Printer) int {
+		if name := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); name != 0 {
+			return name
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+}
+
+func degradedPrinterCards(printers []printago.Printer) []printerCard {
+	ordered := append([]printago.Printer(nil), printers...)
+	sortPrinters(ordered)
+	cards := make([]printerCard, 0, len(ordered))
+	for _, printer := range ordered {
+		status := "unmatched"
+		if !printer.IsOnline {
+			status = "offline"
+		} else if printingJobID(printer) != "" {
+			status = "running"
+		}
+		cards = append(cards, printerCard{
+			ID:           printer.ID,
+			Name:         printer.Name,
+			Status:       status,
+			ReadyChecked: printer.ConfirmedReady,
+		})
+	}
+	return cards
 }
 
 func (s *Server) printerCard(
@@ -248,6 +318,7 @@ func (s *Server) printerCard(
 	card.Status = Classify(printer.IsOnline, current, sample.Event, next)
 	switch card.Status {
 	case "running":
+		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		if sample.Percent != nil {
