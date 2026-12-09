@@ -4,9 +4,12 @@ import "encoding/json"
 
 // Printer represents a printer entity from the Printago API.
 type Printer struct {
-	ID   string   `json:"id"`
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Tags           []string `json:"tags"`
+	IsOnline       bool     `json:"isOnline"`
+	ConfirmedReady bool     `json:"confirmedReady"`
+	PrintingJobID  *string  `json:"printingJobId"`
 }
 
 // PrinterSlot represents a filament slot on a printer (AMS slot or external spool).

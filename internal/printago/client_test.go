@@ -94,6 +94,58 @@ func TestGetPrinters_apiError(t *testing.T) {
 	}
 }
 
+func TestGetPrinters_decodesReadyFields(t *testing.T) {
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/printers" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("content-type", "application/json")
+		if _, err := w.Write([]byte(`[
+			{"id":"p1","name":"Printer A","tags":["filament_pla"],"isOnline":true,"confirmedReady":true,"printingJobId":"job-9"},
+			{"id":"p2","name":"Printer B","tags":["keep"],"isOnline":true,"confirmedReady":false,"printingJobId":null},
+			{"id":"p3","name":"Printer C"}
+		]`)); err != nil {
+			t.Fatal(err)
+		}
+	}))
+
+	got, err := client.GetPrinters(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrinters: %v", err)
+	}
+	byID := make(map[string]printago.Printer, len(got))
+	for _, printer := range got {
+		byID[printer.ID] = printer
+	}
+	if len(byID) != 3 {
+		t.Fatalf("GetPrinters = %+v, want three printers", got)
+	}
+
+	ready := byID["p1"]
+	if ready.Name != "Printer A" || len(ready.Tags) != 1 || ready.Tags[0] != "filament_pla" {
+		t.Errorf("p1 identity = %+v, want name Printer A and tag filament_pla", ready)
+	}
+	if !ready.IsOnline || !ready.ConfirmedReady || ready.PrintingJobID == nil || *ready.PrintingJobID != "job-9" {
+		t.Errorf("p1 ready fields = online %v confirmed %v job %v, want true, true, job-9", ready.IsOnline, ready.ConfirmedReady, ready.PrintingJobID)
+	}
+
+	nullJob := byID["p2"]
+	if nullJob.Name != "Printer B" || len(nullJob.Tags) != 1 || nullJob.Tags[0] != "keep" {
+		t.Errorf("p2 identity = %+v, want name Printer B and tag keep", nullJob)
+	}
+	if !nullJob.IsOnline || nullJob.ConfirmedReady || nullJob.PrintingJobID != nil {
+		t.Errorf("p2 ready fields = online %v confirmed %v job %v, want true, false, nil", nullJob.IsOnline, nullJob.ConfirmedReady, nullJob.PrintingJobID)
+	}
+
+	omitted := byID["p3"]
+	if omitted.Name != "Printer C" || omitted.Tags != nil {
+		t.Errorf("p3 identity = %+v, want name Printer C and nil tags", omitted)
+	}
+	if omitted.IsOnline || omitted.ConfirmedReady || omitted.PrintingJobID != nil {
+		t.Errorf("p3 ready fields = online %v confirmed %v job %v, want false, false, nil", omitted.IsOnline, omitted.ConfirmedReady, omitted.PrintingJobID)
+	}
+}
+
 // ---- GetPrinterSlots ----
 
 func TestGetPrinterSlots_success(t *testing.T) {

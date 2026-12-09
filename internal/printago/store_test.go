@@ -281,6 +281,54 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 	})
 }
 
+func TestStoreApplyPrinterReadyFields(t *testing.T) {
+	store := printago.NewStore(&snapshotClient{})
+	store.RefreshPrinters(context.Background())
+
+	applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "tags": ["filament_pla"], "isOnline": true, "confirmedReady": true, "printingJobId": "job-9"}, "p2": {"id": "p2", "name": "B2", "tags": ["keep"]}`, ""))
+
+	ready := printerByID(t, store, "p1")
+	if ready.Name != "A1" || len(ready.Tags) != 1 || ready.Tags[0] != "filament_pla" {
+		t.Errorf("p1 identity = %+v, want name A1 and tag filament_pla", ready)
+	}
+	if !ready.IsOnline || !ready.ConfirmedReady || ready.PrintingJobID == nil || *ready.PrintingJobID != "job-9" {
+		t.Fatalf("p1 ready fields = online %v confirmed %v job %v, want true, true, job-9", ready.IsOnline, ready.ConfirmedReady, ready.PrintingJobID)
+	}
+
+	omitted := printerByID(t, store, "p2")
+	if omitted.Name != "B2" || len(omitted.Tags) != 1 || omitted.Tags[0] != "keep" {
+		t.Errorf("p2 identity = %+v, want name B2 and tag keep", omitted)
+	}
+	if omitted.IsOnline || omitted.ConfirmedReady || omitted.PrintingJobID != nil {
+		t.Errorf("p2 ready fields = online %v confirmed %v job %v, want false, false, nil", omitted.IsOnline, omitted.ConfirmedReady, omitted.PrintingJobID)
+	}
+
+	applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "A1", "tags": ["filament_pla"]}`, ""))
+
+	replaced := printerByID(t, store, "p1")
+	if replaced.ID != "p1" || replaced.Name != "A1" || len(replaced.Tags) != 1 || replaced.Tags[0] != "filament_pla" {
+		t.Errorf("replaced identity = %+v, want the id, name, and tag from the payload", replaced)
+	}
+	if replaced.IsOnline || replaced.ConfirmedReady || replaced.PrintingJobID != nil {
+		t.Errorf("replaced ready fields = online %v confirmed %v job %v, want false, false, nil", replaced.IsOnline, replaced.ConfirmedReady, replaced.PrintingJobID)
+	}
+}
+
+func printerByID(t *testing.T, store *printago.Store, id string) printago.Printer {
+	t.Helper()
+	printers, err := store.GetPrinters(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrinters: %v", err)
+	}
+	for _, printer := range printers {
+		if printer.ID == id {
+			return printer
+		}
+	}
+	t.Fatalf("GetPrinters did not return %s", id)
+	return printago.Printer{}
+}
+
 func TestStoreApplyOtherChangesMergeKeepsOtherFields(t *testing.T) {
 	store := printago.NewStore(nil)
 	applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "tags": ["filament_pla"]}`, ""))
