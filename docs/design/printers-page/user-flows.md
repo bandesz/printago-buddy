@@ -7,7 +7,7 @@ Block markup, on every flow that renders a printer:
 - `#printer-{id}` is an `article` with class `printer status-{status}` and `data-status` of `offline`, `error`, `running`, `ready`, or `unmatched`.
 - `.printer-name` is the printer name.
 - `#ready-{id}` is a checkbox. It is checked when `confirmedReady` is true. It is disabled only when `data-status` is `running`.
-- The article is 240×320 pixels. Its background is `#94a3b8` offline, `#2563eb` running, `#16a34a` ready, `#ea580c` unmatched, `#dc2626` error.
+- The article is 240×320 pixels, white, with a light border. A 6px bar across the top is `#94a3b8` offline, `#2563eb` running, `#16a34a` ready, `#ea580c` unmatched, `#dc2626` error. The name is dark.
 
 `#live-status` and `#data-status` sit outside `#printers-live`. `#printers-live` contains `.error` when a banner is showing, then either `#printers-empty` or `#printers`.
 
@@ -32,7 +32,7 @@ Block markup, on every flow that renders a printer:
 1. Open `/printers` → `#printer-{id}` has `data-status="running"`.
 2. The block shows `img.job-thumbnail` whose `src` is the job's `PreviewURI`. When that URI is empty, the block shows `.job-thumbnail-placeholder` and no `img`.
 3. The block shows that job's filament chips with the same classes as the queue page (`.material-list`, `.filament-chip`, `.material-name`).
-4. When the cached sample has a percent, `.progress` contains the whole-number percent (`42.5` → `43%`, clamped to `0%`–`100%`) and `.time-left` shows the remaining seconds as `1h 12m` (`4332`), `1h 0m` (`3600`), `1m` (`90`), `<1m` (`1`–`59`), or `0m` (`0` or negative).
+4. When the printer-stat for this printer has `printJobId` equal to the current job and a percent, `.progress` contains that whole-number percent (`8` → `8%`, clamped to `0%`–`100%`) and `.time-left` shows `timeRemaining` minutes as `1h 58m` (`118`), `1h 35m` (`95`), `1m` (`1`), or `0m` (`0`). The bar fill is that same percent. When that stat has no percent, the cached telemetry sample is used instead: `42.5` → `43%`, and its `timeRemaining` is seconds (`4332` → `1h 12m`, `3600` → `1h 0m`, `90` → `1m`, `1`–`59` → `<1m`, `0` or negative → `0m`).
 5. When the sample has a percent and `timeRemaining` is null, `.progress` is present and `.time-left` is absent.
 6. When the cache has no sample, or the sample has no percent, `.progress` and `.time-left` are absent. The thumbnail and filaments stay. There is no telemetry banner.
 7. `#ready-{id}` is disabled.

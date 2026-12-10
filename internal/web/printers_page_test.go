@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
@@ -536,6 +537,45 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		page := renderPrinters(t, newPrintersServer(t, api))
 		assertRunningBlock(t, page, printerID)
 		assertCachedTelemetry(t, api)
+	})
+
+	t.Run("printer stats", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), nil)
+		srv := newPrintersServer(t, api)
+		percent := 8.0
+		minutes := 118.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				printerID: {
+					PrintPercent:     &percent,
+					PrintMinutesLeft: &minutes,
+					PrintJobID:       "job-run",
+				},
+			}
+		})
+		page := renderPrinters(t, srv)
+		article := assertRunningBlock(t, page, printerID)
+		assertClassText(t, article, "progress", "8%")
+		assertClassText(t, article, "time-left", "1h 58m")
+		assertNoTelemetryBanner(t, page)
+	})
+
+	t.Run("printer stats other job", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+		})
+		srv := newPrintersServer(t, api)
+		percent := 8.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				printerID: {PrintPercent: &percent, PrintJobID: "other-job"},
+			}
+		})
+		page := renderPrinters(t, srv)
+		article := assertRunningBlock(t, page, printerID)
+		assertClassText(t, article, "progress", "43%")
+		assertClassText(t, article, "time-left", "1h 12m")
 	})
 
 	t.Run("sending-to-printer", func(t *testing.T) {

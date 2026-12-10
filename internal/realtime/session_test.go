@@ -177,6 +177,59 @@ func TestClassifyMessage(t *testing.T) {
 	})
 }
 
+func TestPrintProgressNotify(t *testing.T) {
+	s := testSession()
+	var calls atomic.Int32
+	s.SetPrintProgressNotify(func() { calls.Add(1) })
+	topic := "stores/store-42/printer-stats/p1"
+	first := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":200},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+	same := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":210},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+	next := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"print":{"percent":9,"timeRemaining":110,"printJobId":"job-run"}}}`)
+	s.ClassifyMessage(topic, first)
+	s.ClassifyMessage(topic, same)
+	waitForCalls(t, &calls, 1)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("notify calls = %d, want 1 after a repeated percent", got)
+	}
+	s.ClassifyMessage(topic, next)
+	waitForCalls(t, &calls, 2)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("notify calls = %d, want 2 after the percent changes", got)
+	}
+}
+
+func waitForCalls(t *testing.T, calls *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if calls.Load() >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPrinterStatPrintProgress(t *testing.T) {
+	s := testSession()
+	payload := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":220},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+	if got := s.ClassifyMessage("stores/store-42/printer-stats/p1", payload); got == realtime.MessageDrop {
+		t.Fatal("printer-stats payload with print progress was dropped")
+	}
+	stat, ok := s.PrinterStats()["p1"]
+	if !ok {
+		t.Fatal("PrinterStats() missing p1")
+	}
+	if stat.PrintPercent == nil || *stat.PrintPercent != 8 {
+		t.Fatalf("PrintPercent = %v, want 8", stat.PrintPercent)
+	}
+	if stat.PrintMinutesLeft == nil || *stat.PrintMinutesLeft != 118 {
+		t.Fatalf("PrintMinutesLeft = %v, want 118", stat.PrintMinutesLeft)
+	}
+	if stat.PrintJobID != "job-run" {
+		t.Fatalf("PrintJobID = %q, want job-run", stat.PrintJobID)
+	}
+}
+
 func TestPrinterStats(t *testing.T) {
 	s := testSession()
 	payload := []byte(`{"printerId":"p1","state":"printing","isOnline":true,"receivedAt":"t1","expiresAt":"t2"}`)

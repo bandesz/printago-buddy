@@ -44,6 +44,20 @@
         nav a:hover { background: #334155; color: #e2e8f0; }
         nav a.active { background: #2563eb; color: #fff; }
         main { flex: 1; padding: 28px 32px; overflow: auto; }
+        #live-status {
+            display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+            font-size: 12px; font-weight: 700; line-height: 1;
+            padding: 5px 10px; border-radius: 999px;
+            background: #e2e8f0; color: #475569;
+        }
+        #live-status::before {
+            content: ""; width: 7px; height: 7px; border-radius: 50%;
+            background: currentColor;
+        }
+        #live-status.is-live { background: #dcfce7; color: #166534; }
+        #live-status.is-reconnecting { background: #ffedd5; color: #9a3412; }
+        #data-status { font-size: 13px; font-weight: 600; color: #b45309; }
+        #data-status:empty { display: none; }
     </style>
 </head>
 <body data-live-page="{{.Page}}" data-live-root="{{.Page}}-live">

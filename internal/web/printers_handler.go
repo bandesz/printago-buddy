@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
@@ -375,12 +376,7 @@ func (s *Server) printerCard(
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
-		if sample.Percent != nil {
-			card.Progress = FormatPercent(*sample.Percent)
-			if sample.TimeRemaining != nil {
-				card.TimeLeft = FormatTimeLeft(*sample.TimeRemaining)
-			}
-		}
+		card.Progress, card.TimeLeft = runningProgress(sample, s.printStat(printer.ID, current.ID))
 	case "error":
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
@@ -390,6 +386,38 @@ func (s *Server) printerCard(
 		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)
 	}
 	return card
+}
+
+// printStat returns the live printer-stats sample when it belongs to this job.
+func (s *Server) printStat(printerID, jobID string) realtime.PrinterStat {
+	if s.printerStats == nil || jobID == "" {
+		return realtime.PrinterStat{}
+	}
+	stat := s.printerStats()[printerID]
+	if stat.PrintJobID != jobID {
+		return realtime.PrinterStat{}
+	}
+	return stat
+}
+
+// runningProgress prefers the live printer-stat percent. timeRemaining on that
+// stat is minutes. The telemetry sample's time remaining is seconds.
+func runningProgress(sample printago.PrintTelemetry, stat realtime.PrinterStat) (string, string) {
+	if stat.PrintPercent != nil {
+		left := ""
+		if stat.PrintMinutesLeft != nil {
+			left = FormatTimeLeft(*stat.PrintMinutesLeft * 60)
+		}
+		return FormatPercent(*stat.PrintPercent), left
+	}
+	if sample.Percent == nil {
+		return "", ""
+	}
+	left := ""
+	if sample.TimeRemaining != nil {
+		left = FormatTimeLeft(*sample.TimeRemaining)
+	}
+	return FormatPercent(*sample.Percent), left
 }
 
 func (s *Server) jobMaterials(

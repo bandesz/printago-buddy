@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
@@ -38,6 +39,7 @@ type Server struct {
 	printersTmpl *template.Template
 	hub          *Hub
 	dataStatus   func() string
+	printerStats func() map[string]realtime.PrinterStat
 	matchMu      sync.Mutex
 	matchKey     string
 	matchGroups  []smartqueue.PlanGroup
@@ -98,6 +100,12 @@ func parsePageTemplate(base *template.Template, file, label, liveJS string) (*te
 		return nil, fmt.Errorf("parse live script: %w", err)
 	}
 	return page, nil
+}
+
+// SetPrinterStats stores the function the printers page reads for live print
+// progress. A nil function leaves progress on the telemetry cache.
+func (s *Server) SetPrinterStats(fn func() map[string]realtime.PrinterStat) {
+	s.printerStats = fn
 }
 
 // SetDataStatus stores the function the queue and printers pages read for #data-status.

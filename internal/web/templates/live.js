@@ -18,7 +18,11 @@ function liveScheduleDelay(attempt) {
 
 function setLiveStatus(text) {
     liveState = text;
-    document.getElementById("live-status").textContent = text;
+    var el = document.getElementById("live-status");
+    el.textContent = text;
+    if (text === "Live") el.className = "is-live";
+    else if (text === "Reconnecting…") el.className = "is-reconnecting";
+    else el.className = "";
 }
 
 function liveBodyAttr(name) {

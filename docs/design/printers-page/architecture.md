@@ -10,7 +10,7 @@
 
 `#live-status` and `#data-status` sit outside `#printers-live`, in that order, the same way they sit outside `#queue-live`.
 
-`#printers` is `display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px`. Each `article.printer` is 240×320, `position: relative`, with the status background from `user-flows.md`. The name is white. The thumbnail inset is `#f8fafc`. `#ready-{id}` sits in the top-right of the article. A disabled checkbox uses `opacity: 0.45`. `.error-overlay` is absolutely positioned across the top of the thumbnail, one line, ellipsis, background `rgba(220,38,38,0.92)`, white text. `.progress` is an 8px bar. `.time-left` is directly under it.
+`#printers` is `display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px`. Each `article.printer` is 240×320, `position: relative`, white, with the status bar from `user-flows.md`. The name is dark. The thumbnail inset is `#f8fafc`. `#ready-{id}` sits in the top-right of the article. A disabled checkbox uses `opacity: 0.45`. `.error-overlay` is absolutely positioned across the top of the thumbnail, one line, ellipsis, background `rgba(220,38,38,0.92)`, white text. `.progress` is an 8px bar. `.time-left` is directly under it.
 
 The page does not render `#last-refresh` and its script does not call `location.reload()`.
 
@@ -122,7 +122,7 @@ When it is unset, the current job is the active job whose `assignedPrinterId` is
 
 The shown job is the current job for `running` and `error`, the next job for `ready`, and none otherwise. Filament chips come from `JobFilaments` on the shown job. The image `src` is `PreviewURI()`.
 
-`FormatPercent` rounds with `math.Round` and clamps to 0–100. `FormatTimeLeft` uses the rules in Flow 2. `.progress` is rendered only for `running` when the cached sample has a non-null percent.
+`FormatPercent` rounds with `math.Round` and clamps to 0–100. `FormatTimeLeft` uses the rules in Flow 2 and takes seconds. `.progress` is rendered only for `running`. The live printer-stat wins when its `printJobId` is the current job and its percent is non-null; its `timeRemaining` is minutes and is converted to seconds. Otherwise the cached telemetry sample is used, and its `timeRemaining` is already seconds. A null percent from both sources hides `.progress` and `.time-left`.
 
 `ErrorOverlay` uses the latest event message when that event's severity is `error` and the message is non-empty, then the job's `errorMessage`, then `Error`.
 

@@ -16,32 +16,42 @@
 
 {{define "content"}}
 <style>
-    h1 { font-size: 22px; font-weight: 700; margin-bottom: 20px; }
+    h1 { font-size: 22px; font-weight: 700; }
+    .page-head {
+        display: flex; align-items: center; gap: 16px; margin-bottom: 20px;
+    }
+    .page-status {
+        margin-left: auto; display: flex; align-items: center; gap: 10px;
+    }
+    .page-status #data-status { order: 1; }
+    .page-status #live-status { order: 2; }
     .error {
         background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
         padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px;
     }
     .empty { color: #64748b; font-size: 14px; }
     #printers { display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px; }
-    article.printer { width: 240px; height: 320px; position: relative; }
-    .printer-name { color: #fff; }
-    .status-running { background: #2563eb; }
-    .status-ready { background: #16a34a; }
-    .status-unmatched { background: #ea580c; }
-    .status-offline { background: #94a3b8; }
-    .status-error { background: #dc2626; }
-    .status-running .printer-name,
-    .status-ready .printer-name,
-    .status-unmatched .printer-name,
-    .status-offline .printer-name,
-    .status-error .printer-name { font-weight: 700; padding: 12px 36px 8px 12px; }
-    article.printer input[type="checkbox"] { position: absolute; top: 12px; right: 12px; }
+    article.printer {
+        width: 240px; height: 320px; position: relative;
+        background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
+        overflow: hidden; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    article.printer::before {
+        content: ""; display: block; height: 6px; background: #94a3b8;
+    }
+    article.printer.status-running::before { background: #2563eb; }
+    article.printer.status-ready::before { background: #16a34a; }
+    article.printer.status-unmatched::before { background: #ea580c; }
+    article.printer.status-offline::before { background: #94a3b8; }
+    article.printer.status-error::before { background: #dc2626; }
+    .printer-name { color: #0f172a; font-weight: 700; padding: 12px 36px 8px 12px; }
+    article.printer input[type="checkbox"] { position: absolute; top: 16px; right: 12px; }
     article.printer input[type="checkbox"]:disabled { opacity: 0.45; }
     .job-thumbnail, .job-thumbnail-placeholder {
-        display: block; width: 216px; height: 148px; margin: 0 12px;
-        background: #f8fafc; border-radius: 6px; object-fit: contain;
+        display: block; width: 216px; height: 148px; margin: 4px 12px 0;
+        background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; object-fit: contain;
     }
-    .thumbnail-wrap { position: relative; width: 216px; height: 148px; margin: 0 12px; }
+    .thumbnail-wrap { position: relative; width: 216px; height: 148px; margin: 4px 12px 0; }
     .thumbnail-wrap .job-thumbnail,
     .thumbnail-wrap .job-thumbnail-placeholder { margin: 0; }
     .error-overlay {
@@ -52,8 +62,8 @@
     }
     .material-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 0; }
     .material-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
-    .material-name { color: #f8fafc; }
-    .material-or { color: #bfdbfe; font-size: 12px; }
+    .material-name { color: #334155; }
+    .material-or { color: #64748b; font-size: 12px; }
     .filament-chip {
         position: relative;
         display: inline-block; width: 12px; height: 16px;
@@ -80,18 +90,22 @@
     .filament-chip:hover::after { opacity: 1; }
     .progress {
         display: flex; align-items: center; gap: 8px;
-        margin: 8px 12px 0; color: #fff; font-size: 12px; font-weight: 700;
+        margin: 8px 12px 0; color: #1e293b; font-size: 12px; font-weight: 700;
     }
     .progress::before {
-        content: ""; flex: 1; height: 8px;
-        background: rgba(255,255,255,0.9); border-radius: 999px;
+        content: ""; flex: 1; height: 8px; border-radius: 999px;
+        background: linear-gradient(#2563eb, #2563eb) left / var(--progress, 0%) 100% no-repeat, #e2e8f0;
     }
-    .time-left { color: #fff; font-size: 12px; margin: 4px 12px 0; }
+    .time-left { color: #475569; font-size: 12px; margin: 4px 12px 0; }
 </style>
 
+<div class="page-head">
 <h1>Printers</h1>
+<span class="page-status">
 <span id="live-status">Connecting…</span>
 <span id="data-status">{{.DataStatus}}</span>
+</span>
+</div>
 {{.PrintersLive}}
 {{template "live-script"}}
 {{end}}
@@ -107,7 +121,7 @@
 {{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
-{{if .Progress}}<div class="progress">{{.Progress}}</div>{{end}}
+{{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
 </article>
 {{else if eq .Status "ready"}}

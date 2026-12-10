@@ -108,23 +108,39 @@ type Store interface {
 }
 
 // PrinterStat is the latest printer-stats object for one printer.
+// PrintPercent and PrintMinutesLeft come from data.print. Time remaining is
+// minutes. A missing print section leaves those pointers nil.
 type PrinterStat struct {
-	PrinterID  string
-	State      string
-	IsOnline   bool
-	ReceivedAt string
-	ExpiresAt  string
-	Raw        json.RawMessage
+	PrinterID        string
+	State            string
+	IsOnline         bool
+	ReceivedAt       string
+	ExpiresAt        string
+	PrintJobID       string
+	PrintPercent     *float64
+	PrintMinutesLeft *float64
+	Raw              json.RawMessage
 }
 
 // Session stores printer stats from broker messages.
 type Session struct {
 	cfg SessionConfig
 
-	mu           sync.Mutex
-	stats        map[string]PrinterStat
-	store        Store
-	connectRetry time.Duration
+	mu                sync.Mutex
+	stats             map[string]PrinterStat
+	store             Store
+	connectRetry      time.Duration
+	progressNotify    func()
+	progressScheduled bool
+}
+
+// SetPrintProgressNotify registers a callback for a change in print percent,
+// minutes left, or print job id. Temperature-only updates do not call it.
+// A burst of changes calls it once.
+func (s *Session) SetPrintProgressNotify(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progressNotify = fn
 }
 
 // NewSession starts a session using the store subscriptions in cfg.
@@ -145,12 +161,52 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 		return MessageDrop
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stats == nil {
 		s.stats = make(map[string]PrinterStat)
 	}
+	prev, had := s.stats[stat.PrinterID]
 	s.stats[stat.PrinterID] = stat
+	s.mu.Unlock()
+	if printProgressChanged(had, prev, stat) {
+		s.schedulePrintProgressNotify()
+	}
 	return MessageNone
+}
+
+func printProgressChanged(had bool, prev, next PrinterStat) bool {
+	if !had {
+		return next.PrintPercent != nil || next.PrintMinutesLeft != nil || next.PrintJobID != ""
+	}
+	return !sameFloat(prev.PrintPercent, next.PrintPercent) ||
+		!sameFloat(prev.PrintMinutesLeft, next.PrintMinutesLeft) ||
+		prev.PrintJobID != next.PrintJobID
+}
+
+func sameFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func (s *Session) schedulePrintProgressNotify() {
+	s.mu.Lock()
+	fn := s.progressNotify
+	if fn == nil || s.progressScheduled {
+		s.mu.Unlock()
+		return
+	}
+	s.progressScheduled = true
+	s.mu.Unlock()
+	time.AfterFunc(200*time.Millisecond, func() {
+		s.mu.Lock()
+		s.progressScheduled = false
+		fn := s.progressNotify
+		s.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
 }
 
 // PrinterStats returns a copy of the stored printer stats.
@@ -160,6 +216,8 @@ func (s *Session) PrinterStats() map[string]PrinterStat {
 	out := make(map[string]PrinterStat, len(s.stats))
 	for id, stat := range s.stats {
 		stat.Raw = bytes.Clone(stat.Raw)
+		stat.PrintPercent = copyFloat(stat.PrintPercent)
+		stat.PrintMinutesLeft = copyFloat(stat.PrintMinutesLeft)
 		out[id] = stat
 	}
 	return out
@@ -321,16 +379,34 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 		IsOnline   bool   `json:"isOnline"`
 		ReceivedAt string `json:"receivedAt"`
 		ExpiresAt  string `json:"expiresAt"`
+		Data       struct {
+			Print struct {
+				Percent       *float64 `json:"percent"`
+				TimeRemaining *float64 `json:"timeRemaining"`
+				PrintJobID    string   `json:"printJobId"`
+			} `json:"print"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(payload, &body); err != nil || body.PrinterID == "" {
 		return PrinterStat{}, false
 	}
 	return PrinterStat{
-		PrinterID:  body.PrinterID,
-		State:      body.State,
-		IsOnline:   body.IsOnline,
-		ReceivedAt: body.ReceivedAt,
-		ExpiresAt:  body.ExpiresAt,
-		Raw:        bytes.Clone(payload),
+		PrinterID:        body.PrinterID,
+		State:            body.State,
+		IsOnline:         body.IsOnline,
+		ReceivedAt:       body.ReceivedAt,
+		ExpiresAt:        body.ExpiresAt,
+		PrintJobID:       body.Data.Print.PrintJobID,
+		PrintPercent:     copyFloat(body.Data.Print.Percent),
+		PrintMinutesLeft: copyFloat(body.Data.Print.TimeRemaining),
+		Raw:              bytes.Clone(payload),
 	}, true
+}
+
+func copyFloat(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }

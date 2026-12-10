@@ -25,8 +25,10 @@
     .queue-screen #half-life { order: 3; display: flex; align-items: center; gap: 8px; }
     .queue-screen .queue-status {
         order: 4; margin-left: auto;
-        display: flex; align-items: center; gap: 16px;
+        display: flex; align-items: center; gap: 10px;
     }
+    .queue-screen .queue-status #data-status { order: 1; }
+    .queue-screen .queue-status #live-status { order: 2; }
     .queue-screen #queue-live > :not(#smart-queue-toggle) { order: 5; flex-basis: 100%; }
     .half-life-label { font-size: 13px; color: #64748b; }
     .half-life-input {

@@ -41,7 +41,11 @@ func main() {
 		os.Exit(1)
 	}
 	webSrv.SetDataStatus(client.DataStatusText)
+	webSrv.SetPrinterStats(session.PrinterStats)
 	hub := web.NewHub(webSrv)
+	session.SetPrintProgressNotify(func() {
+		hub.Refresh(schedCtx)
+	})
 	scheduler.SetPlanListener(hub.PlanListener())
 	client.SetOnChange(func() {
 		hub.Refresh(schedCtx)

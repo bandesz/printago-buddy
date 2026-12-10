@@ -34,14 +34,14 @@ The queue page already keeps printers, slots, materials, variants, pending jobs,
 1. **Read the store.** `GET /printers` and the printers live view call the store getters. They do not call REST for printers, slots, materials, variants, pending jobs, active jobs, part assignments, or telemetry. Group matching and confirm-ready stay direct REST, which is how the store already treats matching and other writes.
 2. **The same socket.** `GET /live?page=printers` is accepted. The hub keeps a printers view next to the queue view. `OnChange` and a plan publish rebuild both. A queue socket never receives a printer frame, and a printers socket never receives a queue row frame. Both receive `data-status`.
 3. **Colour order.** Offline, then error, then running, then a next job, then no job. The ready toggle does not change the colour. It is disabled only while the block is running.
-4. **Progress comes from the telemetry cache.** The store refreshes it once a minute for current jobs. The page does not fetch telemetry while rendering. Printer-stats stay in the session and are not drawn.
+4. **Progress comes from printer-stats.** A running block uses `data.print.percent` and `data.print.timeRemaining` when that stat's `printJobId` is the current job. Percent is already 0–100. `timeRemaining` is minutes. The telemetry cache is the fallback when that stat has no percent. The page does not fetch telemetry while rendering.
 5. **Next job.** With smart queue on, the block shows that printer's plan assignment. With smart queue off, it shows the earliest pending job the smart queue would allow on that printer, and the same job can show on every idle printer that can run it. A tag whose name starts with `build_plate_` does not block this preview. The smart queue plan and `Edges` stay unchanged. Group matching runs only when its match key changes.
 6. **The corner toggle is Printago confirmed-ready.** The script posts with `X-Buddy-Inline: 1`, like the queue forms. The store sets `confirmedReady` on success and holds that value until a later printer payload echoes it. `/` still redirects to `/queue`.
 7. **Pending jobs stay pending.** `GetPrintJobs` remains the pending collection. Current jobs live in a separate active collection so a printing job is not returned to the queue, the scheduler, or the filament tagger.
 
 ## Assumptions
 
-- Block size is 240×320 pixels, gap 16 pixels, wrapping left to right. The status colour is the card background (`offline` `#94a3b8`, `running` `#2563eb`, `ready` `#16a34a`, `unmatched` `#ea580c`, `error` `#dc2626`). The thumbnail sits on a `#f8fafc` inset.
+- Block size is 240×320 pixels, gap 16 pixels, wrapping left to right. The card is white. The status colour is a 6px bar across the top (`offline` `#94a3b8`, `running` `#2563eb`, `ready` `#16a34a`, `unmatched` `#ea580c`, `error` `#dc2626`). The name is dark. The thumbnail sits on a `#f8fafc` inset.
 - Names sort A–Z ignoring case, then by printer id.
 - Percent rounds with `math.Round` and clamps to 0–100. `42.5` renders `43%`. `-1` renders `0%`. `140` renders `100%`.
 - Time left drops leftover seconds. `0` and any negative value render `0m`. `1`–`59` render `<1m`. `90` renders `1m`. `3600` renders `1h 0m`. `4332` renders `1h 12m`.
@@ -112,4 +112,4 @@ REST for refresh, confirm-ready, and group matching runs outside the store lock 
 
 ### 5. Dependency boundaries
 
-The page and the hub depend on `ClientInterface`. The process passes `printago.Store`. Tests pass a fake that implements the interface. `*Client` stays behind the store. Session printer-stats are not a dependency of this page.
+The page and the hub depend on `ClientInterface`. The process passes `printago.Store`. Tests pass a fake that implements the interface. `*Client` stays behind the store. The printers page also reads `Session.PrinterStats` for the running percent. A change in percent, minutes left, or print job id refreshes the hub. A temperature-only stat does not.
