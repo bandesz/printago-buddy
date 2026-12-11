@@ -2580,6 +2580,296 @@ func assertPrinterPostRefreshes(t *testing.T, srv *Server, api *viewClient, path
 	}
 }
 
+func TestPrintersCommand(t *testing.T) {
+	for _, command := range []struct {
+		name     string
+		failText string
+	}{
+		{name: "pause", failText: "Failed to pause printer: "},
+		{name: "resume", failText: "Failed to resume printer: "},
+		{name: "stop", failText: "Failed to stop printer: "},
+	} {
+		t.Run(command.name, func(t *testing.T) {
+			testPrinterCommand(t, command.name, command.failText)
+		})
+	}
+
+	t.Run("invalid command", func(t *testing.T) {
+		for _, command := range []string{"light", ""} {
+			name := command
+			if name == "" {
+				name = "empty"
+			}
+			t.Run(name, func(t *testing.T) {
+				testRejectedPrinterPost(t, "/printers/command", url.Values{
+					"id":      {panelJobID},
+					"command": {command},
+				}, "invalid printer command")
+			})
+		}
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		testRejectedPrinterPost(t, "/printers/command", url.Values{
+			"id":      {"nope"},
+			"command": {"pause"},
+		}, "invalid printer id")
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		testPrinterPostTransport(t, "/printers/command")
+	})
+}
+
+func testPrinterCommand(t *testing.T, command, failText string) {
+	t.Helper()
+	form := url.Values{"id": {panelJobID}, "command": {command}}
+
+	t.Run("inline", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		assertIdlePrinter(t, srv)
+		assertPrinterPostRefreshes(t, srv, api, "/printers/command", form, true, func(rec *httptest.ResponseRecorder) {
+			assertNoContent(t, rec)
+		})
+		assertPrinterCommandCall(t, api.commandCallList(), panelJobID, command)
+		assertNoChamberLight(t, api)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("without header", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		assertPrinterPostRefreshes(t, srv, api, "/printers/command", form, false, func(rec *httptest.ResponseRecorder) {
+			assertSeeOther(t, rec, "/printers")
+		})
+		assertPrinterCommandCall(t, api.commandCallList(), panelJobID, command)
+		assertNoChamberLight(t, api)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("printago error", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		api.commandErr = errors.New("disk full")
+		assertIdlePrinter(t, srv)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/command", form, true, obs)
+		assertUnprocessable(t, rec, failText+"disk full")
+		obs.assertQuiet(t)
+		assertPrinterCommandCall(t, api.commandCallList(), panelJobID, command)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("printago error without header", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		api.commandErr = errors.New("disk full")
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/command", form, false, obs)
+		assertSeeOther(t, rec, printersErrorLocation(failText+"disk full"))
+		obs.assertQuiet(t)
+		assertPrinterCommandCall(t, api.commandCallList(), panelJobID, command)
+		assertIdlePrinter(t, srv)
+	})
+}
+
+func TestPrintersChamberLight(t *testing.T) {
+	for _, state := range []struct {
+		name string
+		on   bool
+	}{
+		{name: "on", on: true},
+		{name: "off", on: false},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			testChamberLight(t, state.name, state.on)
+		})
+	}
+
+	t.Run("invalid light", func(t *testing.T) {
+		for _, light := range []string{"work", ""} {
+			name := light
+			if name == "" {
+				name = "empty"
+			}
+			t.Run(name, func(t *testing.T) {
+				testRejectedPrinterPost(t, "/printers/light", url.Values{
+					"id":    {panelJobID},
+					"light": {light},
+					"state": {"on"},
+				}, "invalid light")
+			})
+		}
+	})
+
+	t.Run("invalid light state", func(t *testing.T) {
+		for _, state := range []string{"", "bright"} {
+			name := state
+			if name == "" {
+				name = "empty"
+			}
+			t.Run(name, func(t *testing.T) {
+				testRejectedPrinterPost(t, "/printers/light", url.Values{
+					"id":    {panelJobID},
+					"light": {"chamber"},
+					"state": {state},
+				}, "invalid light state")
+			})
+		}
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		testRejectedPrinterPost(t, "/printers/light", url.Values{
+			"id":    {"nope"},
+			"light": {"chamber"},
+			"state": {"on"},
+		}, "invalid printer id")
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		testPrinterPostTransport(t, "/printers/light")
+	})
+}
+
+func testChamberLight(t *testing.T, state string, on bool) {
+	t.Helper()
+	form := url.Values{
+		"id":    {panelJobID},
+		"light": {"chamber"},
+		"state": {state},
+	}
+
+	t.Run("inline", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		assertIdlePrinter(t, srv)
+		assertPrinterPostRefreshes(t, srv, api, "/printers/light", form, true, func(rec *httptest.ResponseRecorder) {
+			assertNoContent(t, rec)
+		})
+		assertChamberLightCall(t, api.lightCallList(), panelJobID, on)
+		assertNoPrinterCommand(t, api)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("without header", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		assertPrinterPostRefreshes(t, srv, api, "/printers/light", form, false, func(rec *httptest.ResponseRecorder) {
+			assertSeeOther(t, rec, "/printers")
+		})
+		assertChamberLightCall(t, api.lightCallList(), panelJobID, on)
+		assertNoPrinterCommand(t, api)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("printago error", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		api.lightErr = errors.New("disk full")
+		assertIdlePrinter(t, srv)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/light", form, true, obs)
+		assertUnprocessable(t, rec, "Failed to set chamber light: disk full")
+		obs.assertQuiet(t)
+		assertChamberLightCall(t, api.lightCallList(), panelJobID, on)
+		assertIdlePrinter(t, srv)
+	})
+
+	t.Run("printago error without header", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		api.lightErr = errors.New("disk full")
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/light", form, false, obs)
+		assertSeeOther(t, rec, printersErrorLocation("Failed to set chamber light: disk full"))
+		obs.assertQuiet(t)
+		assertChamberLightCall(t, api.lightCallList(), panelJobID, on)
+		assertIdlePrinter(t, srv)
+	})
+}
+
+func testRejectedPrinterPost(t *testing.T, path string, form url.Values, errorText string) {
+	t.Helper()
+	for _, inline := range []bool{true, false} {
+		name := "inline"
+		if !inline {
+			name = "without header"
+		}
+		t.Run(name, func(t *testing.T) {
+			api, srv := newPanelPrinterServer(t)
+			obs := armReadyRefresh(api, srv, false)
+			rec := postPrinterAction(t, srv, path, form, inline, obs)
+			if inline {
+				assertUnprocessable(t, rec, errorText)
+			} else {
+				assertSeeOther(t, rec, printersErrorLocation(errorText))
+			}
+			obs.assertQuiet(t)
+			assertNoPrinterControl(t, api)
+			assertIdlePrinter(t, srv)
+		})
+	}
+}
+
+func testPrinterPostTransport(t *testing.T, path string) {
+	t.Helper()
+	api, srv := newPanelPrinterServer(t)
+	for _, inline := range []bool{false, true} {
+		rec := postRaw(t, srv, http.MethodGet, path, "", "", inline)
+		assertStatusText(t, rec, http.StatusMethodNotAllowed, "method not allowed")
+		rec = postRaw(t, srv, http.MethodPost, path, strings.Repeat("x", 1025), "application/x-www-form-urlencoded", inline)
+		assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+		rec = postRaw(t, srv, http.MethodPost, path, "id=%zz", "application/x-www-form-urlencoded", inline)
+		assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+	}
+	assertNoPrinterControl(t, api)
+	assertIdlePrinter(t, srv)
+}
+
+func newPanelPrinterServer(t *testing.T) (*viewClient, *Server) {
+	t.Helper()
+	api := &viewClient{printers: []printago.Printer{{
+		ID:       panelJobID,
+		Name:     "Idle",
+		IsOnline: true,
+	}}}
+	return api, newPrintersServer(t, api)
+}
+
+func assertIdlePrinter(t *testing.T, srv *Server) {
+	t.Helper()
+	assertPrinterBadge(t, renderPrinters(t, srv), panelJobID, "Idle", "Unmatched", "unmatched")
+}
+
+func assertPrinterCommandCall(t *testing.T, calls []printerCommandCall, id, command string) {
+	t.Helper()
+	if len(calls) != 1 || calls[0].id != id || calls[0].command != command {
+		t.Fatalf("printer command = %+v, want one %s for %s", calls, command, id)
+	}
+	assertAboutTenSecondsDuration(t, calls[0].limit, calls[0].limited)
+}
+
+func assertChamberLightCall(t *testing.T, calls []chamberLightCall, id string, on bool) {
+	t.Helper()
+	if len(calls) != 1 || calls[0].id != id || calls[0].on != on {
+		t.Fatalf("chamber light = %+v, want one call for %s on=%v", calls, id, on)
+	}
+	assertAboutTenSecondsDuration(t, calls[0].limit, calls[0].limited)
+}
+
+func assertNoPrinterCommand(t *testing.T, api *viewClient) {
+	t.Helper()
+	if calls := api.commandCallList(); len(calls) != 0 {
+		t.Fatalf("printer command = %+v, want no call", calls)
+	}
+}
+
+func assertNoChamberLight(t *testing.T, api *viewClient) {
+	t.Helper()
+	if calls := api.lightCallList(); len(calls) != 0 {
+		t.Fatalf("chamber light = %+v, want no call", calls)
+	}
+}
+
+func assertNoPrinterControl(t *testing.T, api *viewClient) {
+	t.Helper()
+	assertNoPrinterCommand(t, api)
+	assertNoChamberLight(t, api)
+}
+
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {
 	srv := newViewServer(t, &viewClient{}, nil)
 	page := renderQueue(t, srv)

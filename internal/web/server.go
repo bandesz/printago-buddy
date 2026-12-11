@@ -144,6 +144,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/printers/jobs/pause", s.handlePausePrintJob)
 	mux.HandleFunc("/printers/jobs/resume", s.handleResumePrintJob)
 	mux.HandleFunc("/printers/jobs/cancel", s.handleCancelPrintFromPanel)
+	mux.HandleFunc("/printers/command", s.handlePrinterCommand)
+	mux.HandleFunc("/printers/light", s.handlePrinterLight)
 	mux.HandleFunc("/smart-queue", s.handleSmartQueue)
 	mux.HandleFunc("/cancel-job", s.handleCancelJob)
 	mux.HandleFunc("/prioritize-job", s.handlePrioritizeJob)

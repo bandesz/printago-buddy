@@ -184,6 +184,102 @@ func (s *Server) postPrinterJob(w http.ResponseWriter, r *http.Request, act func
 	}
 }
 
+func (s *Server) handlePrinterCommand(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.readPrinterPost(w, r)
+	if !ok {
+		return
+	}
+	command := r.FormValue("command")
+	failText, logMsg, ok := printerCommandFailure(command)
+	if !ok {
+		redirectPrinters(w, r, "invalid printer command")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	err := s.client.SendPrinterCommand(ctx, id, command)
+	s.finishPrinterPost(w, r, id, failText, logMsg, err)
+}
+
+func printerCommandFailure(command string) (failText, logMsg string, ok bool) {
+	switch command {
+	case "pause":
+		return "Failed to pause printer: ", "web: failed to pause printer", true
+	case "resume":
+		return "Failed to resume printer: ", "web: failed to resume printer", true
+	case "stop":
+		return "Failed to stop printer: ", "web: failed to stop printer", true
+	default:
+		return "", "", false
+	}
+}
+
+func (s *Server) handlePrinterLight(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.readPrinterPost(w, r)
+	if !ok {
+		return
+	}
+	if r.FormValue("light") != "chamber" {
+		redirectPrinters(w, r, "invalid light")
+		return
+	}
+	var on bool
+	switch r.FormValue("state") {
+	case "on":
+		on = true
+	case "off":
+		on = false
+	default:
+		redirectPrinters(w, r, "invalid light state")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	err := s.client.SetChamberLight(ctx, id, on)
+	s.finishPrinterPost(w, r, id, "Failed to set chamber light: ", "web: failed to set chamber light", err)
+}
+
+// readPrinterPost accepts a POST form of at most 1024 bytes with a printer id.
+// A rejected post is already written. ok is false in that case.
+func (s *Server) readPrinterPost(w http.ResponseWriter, r *http.Request) (id string, ok bool) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return "", false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return "", false
+	}
+	id = r.FormValue("id")
+	if !validJobID.MatchString(id) {
+		redirectPrinters(w, r, "invalid printer id")
+		return "", false
+	}
+	return id, true
+}
+
+func (s *Server) finishPrinterPost(w http.ResponseWriter, r *http.Request, id, failText, logMsg string, err error) {
+	if err != nil {
+		slog.Error(logMsg, "printer", id, "error", err) //nolint:gosec // printer id is validated against ^[a-z0-9]{24}$ above
+		redirectPrinters(w, r, failText+err.Error())
+		return
+	}
+	redirectPrinters(w, r, "")
+	s.refreshPrinters()
+}
+
+func (s *Server) refreshPrinters() {
+	if s.hub == nil {
+		return
+	}
+	go func() { //nolint:gosec // G118: request context is already done; a child stores a false load error and drops open sockets
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s.hub.Refresh(refreshCtx)
+	}()
+}
+
 func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) {
 	if inlinePost(r) {
 		writeInline(w, errorText)

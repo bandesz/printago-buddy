@@ -605,6 +605,10 @@ type viewClient struct {
 	pauseCalls   []jobPostCall
 	resumeCalls  []jobPostCall
 	cancelCalls  []jobPostCall
+	commandErr   error
+	lightErr     error
+	commandCalls []printerCommandCall
+	lightCalls   []chamberLightCall
 	onJobs       func(context.Context)
 	onActive     func(context.Context)
 	onGroup      func(context.Context)
@@ -614,6 +618,22 @@ type viewClient struct {
 // limit is the remaining deadline when the call started.
 type jobPostCall struct {
 	id      string
+	limit   time.Duration
+	limited bool
+}
+
+// printerCommandCall is one SendPrinterCommand invocation.
+type printerCommandCall struct {
+	id      string
+	command string
+	limit   time.Duration
+	limited bool
+}
+
+// chamberLightCall is one SetChamberLight invocation.
+type chamberLightCall struct {
+	id      string
+	on      bool
 	limit   time.Duration
 	limited bool
 }
@@ -816,9 +836,43 @@ func (c *viewClient) ResumePrintJob(ctx context.Context, id string) error {
 	return nil
 }
 
-func (c *viewClient) SendPrinterCommand(context.Context, string, string) error { return nil }
+func (c *viewClient) SendPrinterCommand(ctx context.Context, id, command string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "printer-command")
+	call := printerCommandCall{id: id, command: command}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.limit = time.Until(deadline)
+		call.limited = true
+	}
+	c.commandCalls = append(c.commandCalls, call)
+	return c.commandErr
+}
 
-func (c *viewClient) SetChamberLight(context.Context, string, bool) error { return nil }
+func (c *viewClient) SetChamberLight(ctx context.Context, id string, on bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "chamber-light")
+	call := chamberLightCall{id: id, on: on}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.limit = time.Until(deadline)
+		call.limited = true
+	}
+	c.lightCalls = append(c.lightCalls, call)
+	return c.lightErr
+}
+
+func (c *viewClient) commandCallList() []printerCommandCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]printerCommandCall(nil), c.commandCalls...)
+}
+
+func (c *viewClient) lightCallList() []chamberLightCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]chamberLightCall(nil), c.lightCalls...)
+}
 
 func (c *viewClient) noteJobPost(ctx context.Context, name, id string, dst *[]jobPostCall) {
 	c.calls = append(c.calls, name)
