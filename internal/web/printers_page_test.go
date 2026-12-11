@@ -886,6 +886,7 @@ func TestPrintersPageErrorOverlay(t *testing.T) {
 		assertJobThumbnail(t, article, buildURI, partURI)
 		assertFilamentChip(t, article)
 		assertClassText(t, article, "error-overlay", "filament runout")
+		assertOverlayTitleEqualsText(t, article)
 		assertOverlayOnThumbnail(t, article)
 		assertNoProgress(t, article)
 		assertReadyToggle(t, article, printerID, true)
@@ -906,6 +907,7 @@ func TestPrintersPageErrorOverlay(t *testing.T) {
 		assertJobThumbnail(t, article, buildURI, partURI)
 		assertFilamentChip(t, article)
 		assertClassText(t, article, "error-overlay", "Error")
+		assertOverlayTitleEqualsText(t, article)
 		assertOverlayOnThumbnail(t, article)
 		assertNoProgress(t, article)
 		assertReadyToggle(t, article, printerID, false)
@@ -924,6 +926,7 @@ func TestPrintersPageErrorOverlay(t *testing.T) {
 		page := renderPrinters(t, newPrintersServer(t, api))
 		article := assertStatusBlock(t, page, printerID, "error", "#dc2626")
 		assertClassText(t, article, "error-overlay", "nozzle clog")
+		assertOverlayTitleEqualsText(t, article)
 		if strings.Contains(article, "filament runout") {
 			t.Fatalf("overlay used the job errorMessage:\n%s", article)
 		}
@@ -2159,6 +2162,26 @@ func assertOverlayOnThumbnail(t *testing.T, article string) {
 	}
 }
 
+func assertOverlayTitleEqualsText(t *testing.T, article string) {
+	t.Helper()
+	text, ok := classText(article, "error-overlay")
+	if !ok {
+		t.Fatalf(".error-overlay missing:\n%s", article)
+	}
+	needle := `class="error-overlay"`
+	i := strings.Index(article, needle)
+	openStart := strings.LastIndex(article[:i], "<")
+	relEnd := strings.Index(article[i:], ">")
+	if openStart < 0 || relEnd < 0 {
+		t.Fatalf(".error-overlay tag is not closed:\n%s", article)
+	}
+	tag := article[openStart : i+relEnd]
+	title := `title="` + text + `"`
+	if !strings.Contains(tag, title) {
+		t.Fatalf(".error-overlay title = %s, want %s", tag, title)
+	}
+}
+
 func assertErrorOverlayStyle(t *testing.T, pageHTML string) {
 	t.Helper()
 	const marker = ".error-overlay {"
@@ -2173,18 +2196,21 @@ func assertErrorOverlayStyle(t *testing.T, pageHTML string) {
 	rule := pageHTML[i : i+end+1]
 	for _, want := range []string{
 		"position: absolute",
-		"top: 0",
+		"bottom: 0",
 		"left: 0",
 		"right: 0",
-		"white-space: nowrap",
+		"-webkit-line-clamp: 2",
+		"-webkit-box-orient: vertical",
 		"overflow: hidden",
-		"text-overflow: ellipsis",
 		"rgba(220,38,38,0.92)",
 		"color: #fff",
 	} {
 		if !strings.Contains(rule, want) {
 			t.Fatalf(".error-overlay rule = %s, want %s", rule, want)
 		}
+	}
+	if strings.Contains(rule, "top:") || strings.Contains(rule, "nowrap") {
+		t.Fatalf(".error-overlay rule = %s, want a bottom two-line clamp", rule)
 	}
 }
 

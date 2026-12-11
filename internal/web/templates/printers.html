@@ -59,8 +59,9 @@
     .thumbnail-wrap .job-thumbnail,
     .thumbnail-wrap .job-thumbnail-placeholder { margin: 0; }
     .error-overlay {
-        position: absolute; top: 0; left: 0; right: 0;
-        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        position: absolute; bottom: 0; left: 0; right: 0;
+        display: -webkit-box; -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
         background: rgba(220,38,38,0.92); color: #fff;
         font-size: 12px; font-weight: 700; padding: 4px 8px;
     }
@@ -141,7 +142,7 @@
 {{template "ready-toggle" .}}
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
-<div class="error-overlay">{{.Overlay}}</div>
+<div class="error-overlay" title="{{.Overlay}}">{{.Overlay}}</div>
 </div>
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 </article>
