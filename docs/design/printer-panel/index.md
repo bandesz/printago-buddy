@@ -1,5 +1,8 @@
 # Printer panel
 
+## Implementation status
+**Status:** in progress — Batch 1 of 4
+
 Status badges, a bottom error line, and a click panel on the printers page. The panel shows the job, temperatures, chamber light, and pause, resume, and stop.
 
 `user-flows.md` is the behaviour contract. If another file in this directory disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.

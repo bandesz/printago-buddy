@@ -6,5 +6,5 @@
 | [smart-queue-reconcile](smart-queue-reconcile/) | complete | all 4 batches; review fix `7d5d429` |
 | [live-updates](live-updates/) | complete | all 3 batches |
 | [printers-page](printers-page/) | complete | all 3 batches; review fix `e73eb85` |
-| [printer-panel](printer-panel/) | design | badge, error line, panel, job controls, printer commands, chamber light |
+| [printer-panel](printer-panel/) | in progress | Batch 1 of 4 — task 1.1 in progress |
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |

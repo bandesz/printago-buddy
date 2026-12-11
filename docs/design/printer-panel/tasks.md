@@ -16,9 +16,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 | Job status hold | `TestStorePausePrintJobHold` |
 
 ## Batch 1: Badge and error line
+**Status:** in progress
 **Scope:** Badge text on every card. Error overlay moves to the bottom of the thumbnail. Excludes: the panel, posts, temperatures.
 
 ### Task 1.1: Badge words
+**Status:** in progress
 - Files: Modify `internal/web/printers_status.go`, Test `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -27,6 +29,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: template, overlay CSS
 
 ### Task 1.2: Badge on the card
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 1
@@ -35,6 +38,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: overlay position, panel
 
 ### Task 1.3: Error overlay on the bottom
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 2
@@ -43,9 +47,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel error text
 
 ## Batch 2: Printer panel
+**Status:** pending
 **Scope:** Dialog, fragment, temperatures, open and close, 5 second stat notify. Excludes: pause, resume, stop, and the light post.
 
 ### Task 2.1: Parse heaters and chamber light
+**Status:** pending
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -54,6 +60,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: display text, notify interval
 
 ### Task 2.2: Heater text
+**Status:** pending
 - Files: Modify `internal/web/printers_status.go`, Test `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -62,6 +69,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: HTML
 
 ### Task 2.3: Panel fragment
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 3 steps 2–7
@@ -70,6 +78,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: click behaviour, posts
 
 ### Task 2.4: Open, close, and refresh the panel
+**Status:** pending
 - Files: Modify `internal/web/templates/live.js`, Test `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 3 steps 1 and 8–10
@@ -78,6 +87,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: form posts
 
 ### Task 2.5: Stat notify at most every 5 seconds
+**Status:** pending
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -86,9 +96,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: HTML
 
 ## Batch 3: Job pause, resume, and cancel
+**Status:** pending
 **Scope:** Job posts and the buttons that show when a current job exists. Excludes: printer commands and the chamber light.
 
 ### Task 3.1: Pause and resume client methods
+**Status:** pending
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and every `CancelPrintJob` fake (`internal/web/live_view_test.go`, `internal/web/queue_page_test.go`, `internal/printago/store_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`)
 - TDD: yes
 - UI flow: N/A
@@ -97,6 +109,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: status hold, HTTP routes
 
 ### Task 3.2: Job status hold
+**Status:** pending
 - Files: Modify `internal/printago/store.go`, Test `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4 step 3, Flow 5 step 3
@@ -105,6 +118,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel HTML
 
 ### Task 3.3: Job post routes
+**Status:** pending
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6 error paths for the HTTP result
@@ -113,6 +127,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: button markup, printer commands
 
 ### Task 3.4: Job buttons and panel errors
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6
@@ -121,9 +136,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: `/printers/command`, chamber light
 
 ## Batch 4: Direct printer controls
+**Status:** pending
 **Scope:** Printer pause, resume, and stop when there is no current job. Chamber light toggle and hold. Excludes: work light, job actions.
 
 ### Task 4.1: Printer command client methods
+**Status:** pending
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and the fakes listed in Task 3.1
 - TDD: yes
 - UI flow: N/A
@@ -132,6 +149,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: light hold, routes
 
 ### Task 4.2: Printer command and light routes
+**Status:** pending
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 7 and Flow 8 HTTP results
@@ -140,6 +158,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: toggle hold, button markup
 
 ### Task 4.3: Chamber light hold
+**Status:** pending
 - Files: Modify `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: yes
 - UI flow: Flow 8 steps 3–4
@@ -148,6 +167,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: checkbox revert in the script
 
 ### Task 4.4: Printer buttons and the chamber toggle
+**Status:** pending
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 7, Flow 8
