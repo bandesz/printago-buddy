@@ -140,7 +140,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 **Scope:** Printer pause, resume, and stop when there is no current job. Chamber light toggle and hold. Excludes: work light, job actions.
 
 ### Task 4.1: Printer command client methods
-**Status:** in progress
+**Status:** done — `5736ba2`
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and the fakes listed in Task 3.1
 - TDD: yes
 - UI flow: N/A
@@ -149,7 +149,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: light hold, routes
 
 ### Task 4.2: Printer command and light routes
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 7 and Flow 8 HTTP results
