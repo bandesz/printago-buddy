@@ -16,6 +16,20 @@
 
 {{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span></div>{{end}}
 
+{{define "panel-fragment"}}<template id="panel-{{.ID}}">
+<div id="printer-panel-title">{{.Name}}</div>
+<span class="status-badge">{{.Badge}}</span>
+{{if .Temps}}<div id="panel-temps">{{range .Temps}}<div class="panel-temp">{{.}}</div>{{end}}</div>{{end}}
+{{if .JobName}}
+<div id="panel-job-name">{{.JobName}}</div>
+{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{if .Materials}}{{template "materials" .Materials}}{{end}}
+{{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
+{{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
+{{if .Overlay}}<div id="panel-job-error">{{.Overlay}}</div>{{end}}
+{{end}}
+</template>{{end}}
+
 {{define "content"}}
 <style>
     h1 { font-size: 22px; font-weight: 700; }
@@ -112,6 +126,14 @@
 </span>
 </div>
 {{.PrintersLive}}
+<div id="printer-panel" hidden>
+<div id="printer-panel-backdrop"></div>
+<div role="dialog">
+<button type="button" id="printer-panel-close">Close</button>
+<div id="printer-panel-error"></div>
+<div id="printer-panel-body"></div>
+</div>
+</div>
 {{template "live-script"}}
 {{end}}
 
@@ -128,14 +150,14 @@
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
-</article>
+{{template "panel-fragment" .}}</article>
 {{else if eq .Status "ready"}}
 <article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
 {{template "printer-head" .}}
 {{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
-</article>
+{{template "panel-fragment" .}}</article>
 {{else if eq .Status "error"}}
 <article class="printer status-error" id="printer-{{.ID}}" data-status="error">
 {{template "printer-head" .}}
@@ -145,14 +167,14 @@
 <div class="error-overlay" title="{{.Overlay}}">{{.Overlay}}</div>
 </div>
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
-</article>
+{{template "panel-fragment" .}}</article>
 {{else if or (eq .Status "unmatched") (eq .Status "offline")}}
 <article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
 {{template "printer-head" .}}
 {{template "ready-toggle" .}}
-</article>
+{{template "panel-fragment" .}}</article>
 {{else}}
-<article class="printer" id="printer-{{.ID}}">{{template "printer-head" .}}</article>
+<article class="printer" id="printer-{{.ID}}">{{template "printer-head" .}}{{template "panel-fragment" .}}</article>
 {{end}}
 {{end}}
 </div>

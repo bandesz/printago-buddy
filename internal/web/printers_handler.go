@@ -44,6 +44,8 @@ type printerCard struct {
 	TimeLeft        string
 	Overlay         string
 	Badge           string
+	JobName         string
+	Temps           []string
 }
 
 // readyConfirmKey marks the refresh started by a successful ready post.
@@ -277,6 +279,9 @@ func (s *Server) printersJobFailure(ctx context.Context, printers []printago.Pri
 	cards, kept := s.storedArticles()
 	if !kept {
 		cards = degradedPrinterCards(printers)
+		for i := range cards {
+			cards[i].Temps = s.heaterLines(cards[i].ID)
+		}
 	}
 	view := s.renderPrinterCards(banner, cards)
 	if !s.keepSnapshot(ctx, observed, false) {
@@ -364,6 +369,7 @@ func (s *Server) printerCard(
 	materialsByID map[string]printago.Material,
 ) printerCard {
 	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady}
+	card.Temps = s.heaterLines(printer.ID)
 	current := CurrentJob(printer, active)
 	var sample printago.PrintTelemetry
 	if current != nil {
@@ -380,19 +386,42 @@ func (s *Server) printerCard(
 	card.Badge = BadgeText(card.Status, jobStatus)
 	switch card.Status {
 	case "running":
+		card.JobName = panelJobName(current)
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		card.Progress, card.TimeLeft = runningProgress(sample, s.printStat(printer.ID, current.ID))
 	case "error":
+		card.JobName = panelJobName(current)
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		card.Overlay = ErrorOverlay(current, sample.Event)
 	case "ready":
+		card.JobName = panelJobName(next)
 		card.Thumbnail = next.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)
 	}
 	return card
+}
+
+// panelJobName is the part name, else the label, else Print job.
+func panelJobName(job *printago.PrintJob) string {
+	if job.PartName != "" {
+		return job.PartName
+	}
+	if job.Label != "" {
+		return job.Label
+	}
+	return "Print job"
+}
+
+// heaterLines reads heaters for this printer even when the stat's print job
+// id is a different job. printStat drops that stat.
+func (s *Server) heaterLines(printerID string) []string {
+	if s.printerStats == nil {
+		return nil
+	}
+	return FormatHeaters(s.printerStats()[printerID].Heaters)
 }
 
 // printStat returns the live printer-stats sample when it belongs to this job.

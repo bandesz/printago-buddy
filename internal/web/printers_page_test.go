@@ -780,6 +780,463 @@ func TestPrintersPageBadge(t *testing.T) {
 	})
 }
 
+func TestPrintersPagePanel(t *testing.T) {
+	const (
+		buildURI = "https://cdn.example/panel-build.png"
+		partURI  = "https://cdn.example/panel-part.png"
+	)
+
+	t.Run("shell", func(t *testing.T) {
+		page := renderPrinters(t, newPrintersServer(t, &viewClient{}))
+		assertPanelShell(t, page)
+	})
+
+	t.Run("printing", func(t *testing.T) {
+		job := runningJob("printing", buildURI, partURI)
+		job.PartName = "Widget"
+		job.Label = "Plate 1"
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+		})
+		srv := newPrintersServer(t, api)
+		current := 210.4
+		target := 220.5
+		second := 180.0
+		bed := 60.4
+		chamberTarget := 25.0
+		percent := 8.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p-run": {
+					PrintJobID:   "other-job",
+					PrintPercent: &percent,
+					Heaters: []realtime.Heater{
+						{Kind: "nozzle", Index: 0, Current: &current, Target: &target},
+						{Kind: "nozzle", Index: 1, Current: &second},
+						{Kind: "bed", Index: 0, Current: &bed},
+						{Kind: "chamber", Index: 0, Target: &chamberTarget},
+						{Kind: "nozzle", Index: 2},
+					},
+				},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPanelShell(t, page)
+		frag := panelFragment(t, page, "p-run")
+		assertPanelHeading(t, frag, "Runner", "Printing")
+		assertPanelTemps(t, frag,
+			"Nozzle 210° / 221°",
+			"Nozzle 2 180°",
+			"Bed 60°",
+			"Chamber \u2014 / 25°",
+		)
+		if strings.Contains(frag, "Nozzle 3") {
+			t.Fatalf("heater with neither value rendered:\n%s", frag)
+		}
+		assertPanelJob(t, frag, "Widget", buildURI, true)
+		if strings.Contains(frag, partURI) {
+			t.Fatalf("thumbnail used thumbnailUri:\n%s", frag)
+		}
+		assertClassText(t, frag, "progress", "43%")
+		assertClassText(t, frag, "time-left", "1h 12m")
+		if strings.Contains(frag, "8%") {
+			t.Fatalf("stat for another print job supplied progress:\n%s", frag)
+		}
+		if strings.Contains(frag, `id="panel-job-error"`) {
+			t.Fatalf("printing fragment has #panel-job-error:\n%s", frag)
+		}
+	})
+
+	t.Run("job name", func(t *testing.T) {
+		t.Run("label", func(t *testing.T) {
+			job := runningJob("printing", buildURI, "")
+			job.Label = "Plate 1"
+			api := newRunningClient(job, &printago.PrintTelemetry{Percent: float64Ptr(1), TimeRemaining: float64Ptr(30)})
+			frag := panelFragment(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+			assertPanelHeading(t, frag, "Runner", "Printing")
+			assertPanelJob(t, frag, "Plate 1", buildURI, true)
+			assertClassText(t, frag, "progress", "1%")
+			got, ok := classText(frag, "time-left")
+			if !ok || html.UnescapeString(strings.TrimSpace(got)) != "<1m" {
+				t.Fatalf(".time-left = %q, want <1m\n%s", got, frag)
+			}
+			assertNoPanelTemps(t, frag)
+		})
+
+		t.Run("print job", func(t *testing.T) {
+			api := newRunningClient(runningJob("paused", "", ""), nil)
+			frag := panelFragment(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+			assertPanelHeading(t, frag, "Runner", "Paused")
+			assertPanelJob(t, frag, "Print job", "", true)
+			assertNoPanelProgress(t, frag)
+			assertNoPanelTemps(t, frag)
+		})
+	})
+
+	t.Run("sending", func(t *testing.T) {
+		job := runningJob("sending-to-printer", buildURI, partURI)
+		job.PartName = "Widget"
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(0),
+			TimeRemaining: float64Ptr(90),
+		})
+		frag := panelFragment(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+		assertPanelHeading(t, frag, "Runner", "Sending")
+		assertPanelJob(t, frag, "Widget", buildURI, true)
+		if strings.Contains(frag, partURI) {
+			t.Fatalf("thumbnail used thumbnailUri:\n%s", frag)
+		}
+		assertClassText(t, frag, "progress", "0%")
+		assertClassText(t, frag, "time-left", "1m")
+		assertNoPanelTemps(t, frag)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		job := runningJob("paused", "", "")
+		job.PartName = "Bracket"
+		job.Label = "not shown"
+		stored := "filament runout"
+		job.ErrorMessage = &stored
+		const full = "nozzle clog on the left extruder and then the right"
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
+			TimeRemaining: float64Ptr(4332),
+			Event:         &printago.TelemetryEvent{Severity: "error", Message: full},
+		})
+		srv := newPrintersServer(t, api)
+		current := 210.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p-run": {Heaters: []realtime.Heater{{Kind: "nozzle", Index: 0, Current: &current}}},
+			}
+		})
+		frag := panelFragment(t, renderPrinters(t, srv), "p-run")
+		assertPanelHeading(t, frag, "Runner", "Error")
+		assertPanelJob(t, frag, "Bracket", "", true)
+		if strings.Contains(frag, "not shown") || strings.Contains(frag, stored) {
+			t.Fatalf("error fragment used the label or errorMessage:\n%s", frag)
+		}
+		want := `<div id="panel-job-error">` + full + `</div>`
+		if !strings.Contains(frag, want) {
+			t.Fatalf("#panel-job-error = want %q\n%s", full, frag)
+		}
+		assertNoPanelProgress(t, frag)
+		assertPanelTemps(t, frag, "Nozzle 210°")
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		const id = "p-yes"
+		api := newAssignedClient(readyPrinter(id, "Ready Yes", true))
+		job := pendingPreviewJob("job-yes", buildURI, partURI)
+		job.Label = "Queue label"
+		api.jobs = []printago.PrintJob{job}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
+		frag := panelFragment(t, page, id)
+		assertPanelHeading(t, frag, "Ready Yes", "Ready")
+		assertPanelJob(t, frag, "Queue label", buildURI, true)
+		if strings.Contains(frag, partURI) {
+			t.Fatalf("thumbnail used thumbnailUri:\n%s", frag)
+		}
+		assertNoPanelProgress(t, frag)
+		assertNoPanelTemps(t, frag)
+		if strings.Contains(frag, `id="panel-job-error"`) {
+			t.Fatalf("ready fragment has #panel-job-error:\n%s", frag)
+		}
+	})
+
+	t.Run("unmatched", func(t *testing.T) {
+		const (
+			id  = "p-idle"
+			uri = "https://cdn.example/unassigned.png"
+		)
+		api := newAssignedClient(readyPrinter(id, "Idle", true))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-other", uri, "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-other", "p-other"))))
+		frag := panelFragment(t, page, id)
+		assertPanelHeading(t, frag, "Idle", "Unmatched")
+		assertNoPanelJob(t, frag)
+		assertNoPanelTemps(t, frag)
+		if strings.Contains(frag, uri) {
+			t.Fatalf("unmatched fragment showed the other job:\n%s", frag)
+		}
+	})
+
+	t.Run("offline", func(t *testing.T) {
+		const (
+			id        = "p-off"
+			activeURI = "https://cdn.example/printing.png"
+			nextURI   = "https://cdn.example/offline-next.png"
+		)
+		jobID := "job-printing"
+		api := newAssignedClient(printago.Printer{
+			ID:            id,
+			Name:          "Down",
+			IsOnline:      false,
+			PrintingJobID: &jobID,
+		})
+		api.activeJobs = []printago.PrintJob{{
+			ID:                jobID,
+			Status:            "printing",
+			PartName:          "Secret",
+			BuildThumbnailURI: uriPtr(activeURI),
+		}}
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", nextURI, "")}
+		srv := newPrintersPlanServer(t, api, assignedPlan(row("job-pending", id)))
+		bed := 40.2
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {PrintJobID: "other-job", Heaters: []realtime.Heater{
+					{Kind: "nozzle", Index: 0},
+					{Kind: "bed", Index: 0, Current: &bed},
+				}},
+			}
+		})
+		frag := panelFragment(t, renderPrinters(t, srv), id)
+		assertPanelHeading(t, frag, "Down", "Offline")
+		assertNoPanelJob(t, frag)
+		assertPanelTemps(t, frag, "Bed 40°")
+		if strings.Contains(frag, activeURI) || strings.Contains(frag, nextURI) || strings.Contains(frag, "Secret") || strings.Contains(frag, "Nozzle") {
+			t.Fatalf("offline fragment showed a job or an empty heater:\n%s", frag)
+		}
+	})
+
+	t.Run("degraded", func(t *testing.T) {
+		runJob := "job-run"
+		api := newAssignedClient(
+			printago.Printer{ID: "p-off", Name: "Down", IsOnline: false},
+			printago.Printer{ID: "p-idle", Name: "Idle", IsOnline: true},
+			printago.Printer{ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob},
+		)
+		api.jobsErr = errors.New("disk full")
+		srv := newPrintersServer(t, api)
+		nozzle := 200.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p-run": {Heaters: []realtime.Heater{{Kind: "nozzle", Index: 0, Current: &nozzle}}},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPanelShell(t, page)
+		run := panelFragment(t, page, "p-run")
+		assertPanelHeading(t, run, "Runner", "Running")
+		assertNoPanelJob(t, run)
+		assertPanelTemps(t, run, "Nozzle 200°")
+		off := panelFragment(t, page, "p-off")
+		assertPanelHeading(t, off, "Down", "Offline")
+		assertNoPanelJob(t, off)
+		assertNoPanelTemps(t, off)
+		idle := panelFragment(t, page, "p-idle")
+		assertPanelHeading(t, idle, "Idle", "Unmatched")
+		assertNoPanelJob(t, idle)
+		assertNoPanelTemps(t, idle)
+	})
+}
+
+func assertPanelShell(t *testing.T, page string) {
+	t.Helper()
+	live := outerElementByID(t, page, "printers-live")
+	if exactIDIndex(live, "printer-panel") >= 0 {
+		t.Fatalf("#printer-panel is inside #printers-live:\n%s", live)
+	}
+	panel := outerDivByExactID(t, page, "printer-panel")
+	tag := openTagAtID(t, panel, "printer-panel")
+	if !strings.Contains(tag, "hidden") {
+		t.Fatalf("#printer-panel = %s, want the hidden attribute", tag)
+	}
+	dialog := strings.Index(panel, `role="dialog"`)
+	backdrop := exactIDIndex(panel, "printer-panel-backdrop")
+	closeBtn := exactIDIndex(panel, "printer-panel-close")
+	errBox := exactIDIndex(panel, "printer-panel-error")
+	body := exactIDIndex(panel, "printer-panel-body")
+	if dialog < 0 || backdrop < 0 || closeBtn < 0 || errBox < 0 || body < 0 ||
+		backdrop >= dialog || dialog >= closeBtn || closeBtn >= errBox || errBox >= body {
+		t.Fatalf("#printer-panel = want backdrop, dialog, close, error, body:\n%s", panel)
+	}
+	if !strings.Contains(panel, `<button type="button" id="printer-panel-close">Close</button>`) {
+		t.Fatalf("close button missing:\n%s", panel)
+	}
+	if !strings.Contains(panel, `<div id="printer-panel-error"></div>`) || !strings.Contains(panel, `<div id="printer-panel-body"></div>`) {
+		t.Fatalf("#printer-panel-error or #printer-panel-body is not empty:\n%s", panel)
+	}
+}
+
+func panelFragment(t *testing.T, page, id string) string {
+	t.Helper()
+	assertNoPanelControls(t, page)
+	marker := `<template id="panel-` + id + `">`
+	article := articleByID(t, page, "printer-"+id)
+	if !strings.Contains(article, marker) {
+		t.Fatalf("%s is not inside #printer-%s:\n%s", marker, id, article)
+	}
+	rest := article[strings.Index(article, marker)+len(marker):]
+	end := strings.Index(rest, "</template>")
+	if end < 0 {
+		t.Fatalf("template panel-%s is not closed:\n%s", id, article)
+	}
+	return rest[:end]
+}
+
+func assertPanelHeading(t *testing.T, frag, name, word string) {
+	t.Helper()
+	title := `<div id="printer-panel-title">` + html.EscapeString(name) + `</div>`
+	badge := `<span class="status-badge">` + html.EscapeString(word) + `</span>`
+	if !strings.Contains(frag, title) || !strings.Contains(frag, badge) {
+		t.Fatalf("panel heading = want %s %s\n%s", title, badge, frag)
+	}
+}
+
+func assertPanelJob(t *testing.T, frag, name, src string, filaments bool) {
+	t.Helper()
+	want := `<div id="panel-job-name">` + html.EscapeString(name) + `</div>`
+	if !strings.Contains(frag, want) {
+		t.Fatalf("#panel-job-name missing %s:\n%s", want, frag)
+	}
+	if src != "" {
+		if !strings.Contains(frag, `<img class="job-thumbnail" src="`+src+`"`) {
+			t.Fatalf("thumbnail missing %s:\n%s", src, frag)
+		}
+	} else if !strings.Contains(frag, `class="job-thumbnail-placeholder"`) || strings.Contains(frag, "<img") {
+		t.Fatalf("empty preview = want the card placeholder:\n%s", frag)
+	}
+	if filaments {
+		assertFilamentChip(t, frag)
+	}
+}
+
+func assertPanelTemps(t *testing.T, frag string, lines ...string) {
+	t.Helper()
+	if !strings.Contains(frag, `id="panel-temps"`) {
+		t.Fatalf("#panel-temps missing:\n%s", frag)
+	}
+	rest := frag
+	for i, line := range lines {
+		needle := `<div class="panel-temp">` + line + `</div>`
+		at := strings.Index(rest, needle)
+		if at < 0 {
+			t.Fatalf(".panel-temp[%d] = want %q\n%s", i, line, frag)
+		}
+		rest = rest[at+len(needle):]
+	}
+	if strings.Contains(rest, `class="panel-temp"`) {
+		t.Fatalf("extra .panel-temp:\n%s", frag)
+	}
+}
+
+func assertNoPanelTemps(t *testing.T, frag string) {
+	t.Helper()
+	if strings.Contains(frag, `id="panel-temps"`) || strings.Contains(frag, `class="panel-temp"`) {
+		t.Fatalf("#panel-temps present:\n%s", frag)
+	}
+}
+
+func assertNoPanelJob(t *testing.T, frag string) {
+	t.Helper()
+	for _, needle := range []string{
+		`id="panel-job-name"`,
+		"job-thumbnail",
+		`class="material-list"`,
+		`class="filament-chip"`,
+		`id="panel-job-error"`,
+		`class="progress"`,
+		`class="time-left"`,
+	} {
+		if strings.Contains(frag, needle) {
+			t.Fatalf("panel job section has %s:\n%s", needle, frag)
+		}
+	}
+}
+
+func assertNoPanelProgress(t *testing.T, frag string) {
+	t.Helper()
+	if strings.Contains(frag, `class="progress"`) || strings.Contains(frag, `class="time-left"`) {
+		t.Fatalf("panel progress present:\n%s", frag)
+	}
+}
+
+func assertNoPanelControls(t *testing.T, page string) {
+	t.Helper()
+	for _, id := range []string{"pause-print", "resume-print", "stop-print", "light-chamber"} {
+		if strings.Contains(page, `id="`+id+`"`) {
+			t.Fatalf("#%s is present:\n%s", id, page)
+		}
+	}
+}
+
+func exactIDIndex(page, id string) int {
+	marker := `id="` + id + `"`
+	from := 0
+	for from < len(page) {
+		rel := strings.Index(page[from:], marker)
+		if rel < 0 {
+			return -1
+		}
+		at := from + rel
+		next := at + len(marker)
+		if next >= len(page) || panelAttrEnd(page[next]) {
+			return at
+		}
+		from = next
+	}
+	return -1
+}
+
+func panelAttrEnd(b byte) bool {
+	switch b {
+	case ' ', '\n', '\t', '\r', '>', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func openTagAtID(t *testing.T, page, id string) string {
+	t.Helper()
+	at := exactIDIndex(page, id)
+	if at < 0 {
+		t.Fatalf("#%s missing:\n%s", id, page)
+	}
+	start := strings.LastIndex(page[:at], "<")
+	end := strings.Index(page[at:], ">")
+	if start < 0 || end < 0 {
+		t.Fatalf("#%s tag is not closed:\n%s", id, page)
+	}
+	return page[start : at+end+1]
+}
+
+func outerDivByExactID(t *testing.T, page, id string) string {
+	t.Helper()
+	at := exactIDIndex(page, id)
+	if at < 0 {
+		t.Fatalf("#%s missing:\n%s", id, page)
+	}
+	start := strings.LastIndex(page[:at], "<div")
+	if start < 0 {
+		t.Fatalf("#%s is not on a div:\n%s", id, page)
+	}
+	rest := page[start:]
+	depth := 0
+	for pos := 0; pos < len(rest); {
+		nextOpen := strings.Index(rest[pos:], "<div")
+		nextClose := strings.Index(rest[pos:], "</div>")
+		if nextClose < 0 {
+			t.Fatalf("#%s is not closed:\n%s", id, page)
+		}
+		if nextOpen >= 0 && nextOpen < nextClose {
+			depth++
+			pos += nextOpen + len("<div")
+			continue
+		}
+		depth--
+		pos += nextClose + len("</div>")
+		if depth == 0 {
+			return rest[:pos]
+		}
+	}
+	t.Fatalf("#%s is not closed:\n%s", id, page)
+	return ""
+}
+
 func assertPrinterBadge(t *testing.T, pageHTML, id, name, word, status string) {
 	t.Helper()
 	var article string
