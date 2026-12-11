@@ -136,7 +136,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: `/printers/command`, chamber light
 
 ## Batch 4: Direct printer controls
-**Status:** in progress
+**Status:** done
 **Scope:** Printer pause, resume, and stop when there is no current job. Chamber light toggle and hold. Excludes: work light, job actions.
 
 ### Task 4.1: Printer command client methods
@@ -167,7 +167,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: checkbox revert in the script
 
 ### Task 4.4: Printer buttons and the chamber toggle
-**Status:** in progress
+**Status:** done — `6b8448d`
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 7, Flow 8
