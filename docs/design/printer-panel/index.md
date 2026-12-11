@@ -1,7 +1,7 @@
 # Printer panel
 
 ## Implementation status
-**Status:** in progress — Batch 2 of 4 done
+**Status:** in progress — Batch 3 of 4 done
 
 Status badges, a bottom error line, and a click panel on the printers page. The panel shows the job, temperatures, chamber light, and pause, resume, and stop.
 

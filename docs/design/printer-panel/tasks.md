@@ -96,7 +96,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: HTML
 
 ## Batch 3: Job pause, resume, and cancel
-**Status:** in progress
+**Status:** done
 **Scope:** Job posts and the buttons that show when a current job exists. Excludes: printer commands and the chamber light.
 
 ### Task 3.1: Pause and resume client methods
@@ -127,7 +127,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: button markup, printer commands
 
 ### Task 3.4: Job buttons and panel errors
-**Status:** in progress
+**Status:** done — `a5f09d4`
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6
@@ -136,11 +136,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: `/printers/command`, chamber light
 
 ## Batch 4: Direct printer controls
-**Status:** pending
+**Status:** in progress
 **Scope:** Printer pause, resume, and stop when there is no current job. Chamber light toggle and hold. Excludes: work light, job actions.
 
 ### Task 4.1: Printer command client methods
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and the fakes listed in Task 3.1
 - TDD: yes
 - UI flow: N/A
