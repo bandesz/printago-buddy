@@ -78,7 +78,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: click behaviour, posts
 
 ### Task 2.4: Open, close, and refresh the panel
-**Status:** in progress
+**Status:** done — `2f3626e`
 - Files: Modify `internal/web/templates/live.js`, Test `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 3 steps 1 and 8–10
@@ -87,7 +87,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: form posts
 
 ### Task 2.5: Stat notify at most every 5 seconds
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
