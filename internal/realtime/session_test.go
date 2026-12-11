@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -228,6 +229,208 @@ func TestPrinterStatPrintProgress(t *testing.T) {
 	if stat.PrintJobID != "job-run" {
 		t.Fatalf("PrintJobID = %q, want job-run", stat.PrintJobID)
 	}
+}
+
+func TestParsePrinterStatTemperatures(t *testing.T) {
+	const topic = "stores/store-42/printer-stats/p1"
+
+	t.Run("temperatures and light_chamber", func(t *testing.T) {
+		s := testSession()
+		payload := []byte(`{
+			"printerId":"p1",
+			"state":"RUNNING",
+			"isOnline":true,
+			"data":{
+				"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"},
+				"temperatures":{
+					"chamber_0":{"current":35.5,"target":40},
+					"bed_0":{"current":60,"target":null},
+					"bed_1":{},
+					"chamber_1":{"current":null,"target":null},
+					"unknown":{"current":1,"target":2},
+					"fan_0":{"current":9,"target":9},
+					"nozzle":{"current":1,"target":1},
+					"nozzle_1":{"target":200},
+					"nozzle_0":{"current":210.5,"target":220}
+				},
+				"temps":{"nozzleTemp":1,"nozzleTempTarget":2,"bedTemp":3,"bedTempTarget":4,"chamberTemp":5,"chamberTempTarget":6},
+				"lights":{"light_chamber":"on","chamber":"off","light_work":"off"}
+			}
+		}`)
+		if got := s.ClassifyMessage(topic, payload); got == realtime.MessageDrop {
+			t.Fatal("printer-stats payload was dropped")
+		}
+		stat := mustPrinterStat(t, s, "p1")
+		if stat.PrintPercent == nil || *stat.PrintPercent != 8 {
+			t.Fatalf("PrintPercent = %v, want 8", stat.PrintPercent)
+		}
+		if stat.PrintMinutesLeft == nil || *stat.PrintMinutesLeft != 118 {
+			t.Fatalf("PrintMinutesLeft = %v, want 118", stat.PrintMinutesLeft)
+		}
+		if stat.PrintJobID != "job-run" {
+			t.Fatalf("PrintJobID = %q, want job-run", stat.PrintJobID)
+		}
+		if stat.ChamberLight != "on" {
+			t.Fatalf("ChamberLight = %q, want on", stat.ChamberLight)
+		}
+		assertHeaters(t, stat.Heaters, []realtime.Heater{
+			{Kind: "nozzle", Index: 0, Current: floatPtr(210.5), Target: floatPtr(220)},
+			{Kind: "nozzle", Index: 1, Current: nil, Target: floatPtr(200)},
+			{Kind: "bed", Index: 0, Current: floatPtr(60), Target: nil},
+			{Kind: "chamber", Index: 0, Current: floatPtr(35.5), Target: floatPtr(40)},
+		})
+		assertHeaterCopies(t, s, "p1")
+	})
+
+	t.Run("empty temperatures ignores temps", func(t *testing.T) {
+		s := testSession()
+		payload := []byte(`{"printerId":"p1","data":{"temperatures":{},"temps":{"nozzleTemp":200,"nozzleTempTarget":210,"bedTemp":50,"bedTempTarget":60,"chamberTemp":30,"chamberTempTarget":40}}}`)
+		s.ClassifyMessage(topic, payload)
+		stat := mustPrinterStat(t, s, "p1")
+		if len(stat.Heaters) != 0 {
+			t.Fatalf("Heaters = %s, want none when temperatures is empty", formatHeaters(stat.Heaters))
+		}
+	})
+
+	t.Run("null temperatures ignores temps", func(t *testing.T) {
+		s := testSession()
+		payload := []byte(`{"printerId":"p1","data":{"temperatures":null,"temps":{"nozzleTemp":200,"nozzleTempTarget":210}}}`)
+		s.ClassifyMessage(topic, payload)
+		stat := mustPrinterStat(t, s, "p1")
+		if len(stat.Heaters) != 0 {
+			t.Fatalf("Heaters = %s, want none when temperatures is null", formatHeaters(stat.Heaters))
+		}
+	})
+
+	t.Run("temps when temperatures is missing", func(t *testing.T) {
+		s := testSession()
+		payload := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":201,"nozzleTempTarget":211,"bedTemp":51,"bedTempTarget":61,"chamberTemp":31,"chamberTempTarget":41,"nozzleTemp2":999},"lights":{"light_work":"on","work":"on"}}}`)
+		s.ClassifyMessage(topic, payload)
+		stat := mustPrinterStat(t, s, "p1")
+		if stat.ChamberLight != "" {
+			t.Fatalf("ChamberLight = %q, want empty when only work lights are set", stat.ChamberLight)
+		}
+		assertHeaters(t, stat.Heaters, []realtime.Heater{
+			{Kind: "nozzle", Index: 0, Current: floatPtr(201), Target: floatPtr(211)},
+			{Kind: "bed", Index: 0, Current: floatPtr(51), Target: floatPtr(61)},
+			{Kind: "chamber", Index: 0, Current: floatPtr(31), Target: floatPtr(41)},
+		})
+		assertHeaterCopies(t, s, "p1")
+	})
+
+	t.Run("temps keeps a heater when one value is missing", func(t *testing.T) {
+		s := testSession()
+		payload := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":null,"nozzleTempTarget":180,"bedTemp":45,"chamberTemp":null}}}`)
+		s.ClassifyMessage(topic, payload)
+		stat := mustPrinterStat(t, s, "p1")
+		assertHeaters(t, stat.Heaters, []realtime.Heater{
+			{Kind: "nozzle", Index: 0, Target: floatPtr(180)},
+			{Kind: "bed", Index: 0, Current: floatPtr(45)},
+		})
+	})
+
+	t.Run("chamber light", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			lights string
+			want   string
+		}{
+			{name: "light_chamber off", lights: `"lights":{"light_chamber":"off","chamber":"on"}`, want: "off"},
+			{name: "chamber fallback on", lights: `"lights":{"chamber":"on","light_work":"off"}`, want: "on"},
+			{name: "chamber fallback off", lights: `"lights":{"chamber":"off","work":"on"}`, want: "off"},
+			{name: "invalid light_chamber", lights: `"lights":{"light_chamber":"ON","chamber":"on"}`, want: ""},
+			{name: "invalid chamber", lights: `"lights":{"chamber":"true"}`, want: ""},
+			{name: "empty light_chamber", lights: `"lights":{"light_chamber":""}`, want: ""},
+			{name: "boolean light_chamber", lights: `"lights":{"light_chamber":true,"chamber":"off"}`, want: ""},
+			{name: "light_work only", lights: `"lights":{"light_work":"on"}`, want: ""},
+			{name: "work only", lights: `"lights":{"work":"off"}`, want: ""},
+			{name: "missing lights", lights: "", want: ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := testSession()
+				payload := []byte(`{"printerId":"p1","data":{` + tc.lights + `}}`)
+				s.ClassifyMessage(topic, payload)
+				stat := mustPrinterStat(t, s, "p1")
+				if stat.ChamberLight != tc.want {
+					t.Fatalf("ChamberLight = %q, want %q", stat.ChamberLight, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func mustPrinterStat(t *testing.T, s *realtime.Session, id string) realtime.PrinterStat {
+	t.Helper()
+	stat, ok := s.PrinterStats()[id]
+	if !ok {
+		t.Fatalf("PrinterStats() missing %s", id)
+	}
+	return stat
+}
+
+func assertHeaters(t *testing.T, got, want []realtime.Heater) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("Heaters = %s, want %s", formatHeaters(got), formatHeaters(want))
+	}
+	for i := range want {
+		if got[i].Kind != want[i].Kind || got[i].Index != want[i].Index || !sameTestFloat(got[i].Current, want[i].Current) || !sameTestFloat(got[i].Target, want[i].Target) {
+			t.Fatalf("Heaters[%d] = %s, want %s", i, formatHeater(got[i]), formatHeater(want[i]))
+		}
+	}
+}
+
+func assertHeaterCopies(t *testing.T, s *realtime.Session, id string) {
+	t.Helper()
+	first := mustPrinterStat(t, s, id)
+	second := mustPrinterStat(t, s, id)
+	if len(first.Heaters) == 0 || first.Heaters[0].Current == nil || first.Heaters[0].Target == nil {
+		t.Fatal("copy check needs a heater with current and target")
+	}
+	*first.Heaters[0].Current = -1
+	*first.Heaters[0].Target = -2
+	first.Heaters[0].Kind = "changed"
+	if second.Heaters[0].Kind == "changed" || *second.Heaters[0].Current == -1 || *second.Heaters[0].Target == -2 {
+		t.Fatal("PrinterStats copies share heater pointers or the heaters slice")
+	}
+	stored := mustPrinterStat(t, s, id)
+	if stored.Heaters[0].Kind == "changed" || *stored.Heaters[0].Current == -1 || *stored.Heaters[0].Target == -2 {
+		t.Fatal("PrinterStats copies alias the stored heaters")
+	}
+}
+
+func sameTestFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func formatHeaters(heaters []realtime.Heater) string {
+	if len(heaters) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(heaters))
+	for i, heater := range heaters {
+		parts[i] = formatHeater(heater)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatHeater(heater realtime.Heater) string {
+	return fmt.Sprintf("%s_%d current=%s target=%s", heater.Kind, heater.Index, formatFloatPtr(heater.Current), formatFloatPtr(heater.Target))
+}
+
+func formatFloatPtr(v *float64) string {
+	if v == nil {
+		return "nil"
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
 }
 
 func TestPrinterStats(t *testing.T) {

@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +109,14 @@ type Store interface {
 	Enqueue(topic string, payload []byte)
 }
 
+// Heater is one nozzle, bed, or chamber reading from a printer stat.
+type Heater struct {
+	Kind    string // nozzle, bed, or chamber
+	Index   int
+	Current *float64
+	Target  *float64
+}
+
 // PrinterStat is the latest printer-stats object for one printer.
 // PrintPercent and PrintMinutesLeft come from data.print. Time remaining is
 // minutes. A missing print section leaves those pointers nil.
@@ -119,6 +129,8 @@ type PrinterStat struct {
 	PrintJobID       string
 	PrintPercent     *float64
 	PrintMinutesLeft *float64
+	Heaters          []Heater
+	ChamberLight     string // "on", "off", or ""
 	Raw              json.RawMessage
 }
 
@@ -218,6 +230,7 @@ func (s *Session) PrinterStats() map[string]PrinterStat {
 		stat.Raw = bytes.Clone(stat.Raw)
 		stat.PrintPercent = copyFloat(stat.PrintPercent)
 		stat.PrintMinutesLeft = copyFloat(stat.PrintMinutesLeft)
+		stat.Heaters = copyHeaters(stat.Heaters)
 		out[id] = stat
 	}
 	return out
@@ -380,7 +393,10 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 		ReceivedAt string `json:"receivedAt"`
 		ExpiresAt  string `json:"expiresAt"`
 		Data       struct {
-			Print struct {
+			Temperatures json.RawMessage `json:"temperatures"`
+			Temps        json.RawMessage `json:"temps"`
+			Lights       json.RawMessage `json:"lights"`
+			Print        struct {
 				Percent       *float64 `json:"percent"`
 				TimeRemaining *float64 `json:"timeRemaining"`
 				PrintJobID    string   `json:"printJobId"`
@@ -399,8 +415,162 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 		PrintJobID:       body.Data.Print.PrintJobID,
 		PrintPercent:     copyFloat(body.Data.Print.Percent),
 		PrintMinutesLeft: copyFloat(body.Data.Print.TimeRemaining),
+		Heaters:          parseHeaters(body.Data.Temperatures, body.Data.Temps),
+		ChamberLight:     parseChamberLight(body.Data.Lights),
 		Raw:              bytes.Clone(payload),
 	}, true
+}
+
+func parseHeaters(temperatures, temps json.RawMessage) []Heater {
+	if temperatures != nil {
+		return heatersFromTemperatures(temperatures)
+	}
+	return heatersFromTemps(temps)
+}
+
+func heatersFromTemperatures(raw json.RawMessage) []Heater {
+	var readings map[string]struct {
+		Current *float64 `json:"current"`
+		Target  *float64 `json:"target"`
+	}
+	if err := json.Unmarshal(raw, &readings); err != nil {
+		return nil
+	}
+	heaters := make([]Heater, 0, len(readings))
+	for key, reading := range readings {
+		kind, index, ok := parseHeaterKey(key)
+		if !ok || (reading.Current == nil && reading.Target == nil) {
+			continue
+		}
+		heaters = append(heaters, Heater{
+			Kind:    kind,
+			Index:   index,
+			Current: copyFloat(reading.Current),
+			Target:  copyFloat(reading.Target),
+		})
+	}
+	sortHeaters(heaters)
+	if len(heaters) == 0 {
+		return nil
+	}
+	return heaters
+}
+
+func heatersFromTemps(raw json.RawMessage) []Heater {
+	if len(raw) == 0 {
+		return nil
+	}
+	var temps struct {
+		NozzleTemp        *float64 `json:"nozzleTemp"`
+		NozzleTempTarget  *float64 `json:"nozzleTempTarget"`
+		BedTemp           *float64 `json:"bedTemp"`
+		BedTempTarget     *float64 `json:"bedTempTarget"`
+		ChamberTemp       *float64 `json:"chamberTemp"`
+		ChamberTempTarget *float64 `json:"chamberTempTarget"`
+	}
+	if err := json.Unmarshal(raw, &temps); err != nil {
+		return nil
+	}
+	heaters := appendHeater(nil, "nozzle", 0, temps.NozzleTemp, temps.NozzleTempTarget)
+	heaters = appendHeater(heaters, "bed", 0, temps.BedTemp, temps.BedTempTarget)
+	heaters = appendHeater(heaters, "chamber", 0, temps.ChamberTemp, temps.ChamberTempTarget)
+	return heaters
+}
+
+func appendHeater(heaters []Heater, kind string, index int, current, target *float64) []Heater {
+	if current == nil && target == nil {
+		return heaters
+	}
+	return append(heaters, Heater{
+		Kind:    kind,
+		Index:   index,
+		Current: copyFloat(current),
+		Target:  copyFloat(target),
+	})
+}
+
+func parseHeaterKey(key string) (string, int, bool) {
+	kind, indexText, ok := strings.Cut(key, "_")
+	if !ok || indexText == "" {
+		return "", 0, false
+	}
+	switch kind {
+	case "nozzle", "bed", "chamber":
+	default:
+		return "", 0, false
+	}
+	for _, r := range indexText {
+		if r < '0' || r > '9' {
+			return "", 0, false
+		}
+	}
+	index, err := strconv.Atoi(indexText)
+	if err != nil {
+		return "", 0, false
+	}
+	return kind, index, true
+}
+
+func sortHeaters(heaters []Heater) {
+	sort.Slice(heaters, func(i, j int) bool {
+		left, right := heaterKindRank(heaters[i].Kind), heaterKindRank(heaters[j].Kind)
+		if left != right {
+			return left < right
+		}
+		return heaters[i].Index < heaters[j].Index
+	})
+}
+
+func heaterKindRank(kind string) int {
+	switch kind {
+	case "nozzle":
+		return 0
+	case "bed":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func parseChamberLight(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var lights map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &lights); err != nil {
+		return ""
+	}
+	if value, ok := lights["light_chamber"]; ok {
+		return chamberLightValue(value)
+	}
+	if value, ok := lights["chamber"]; ok {
+		return chamberLightValue(value)
+	}
+	return ""
+}
+
+func chamberLightValue(raw json.RawMessage) string {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return ""
+	}
+	if value == "on" || value == "off" {
+		return value
+	}
+	return ""
+}
+
+func copyHeaters(heaters []Heater) []Heater {
+	if heaters == nil {
+		return nil
+	}
+	out := make([]Heater, len(heaters))
+	for i, heater := range heaters {
+		heater.Current = copyFloat(heater.Current)
+		heater.Target = copyFloat(heater.Target)
+		out[i] = heater
+	}
+	return out
 }
 
 func copyFloat(v *float64) *float64 {
