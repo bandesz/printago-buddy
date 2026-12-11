@@ -36,6 +36,36 @@ func runningStatus(status string) bool {
 	}
 }
 
+// BadgeText maps a floor status and the current job status to the badge word.
+// Running uses Printing, Paused, or Sending. Any other job status, including
+// none, is Running. Every other floor status ignores the job status.
+func BadgeText(status, jobStatus string) string {
+	if status == "running" {
+		switch jobStatus {
+		case "printing":
+			return "Printing"
+		case "paused":
+			return "Paused"
+		case "sending-to-printer":
+			return "Sending"
+		default:
+			return "Running"
+		}
+	}
+	switch status {
+	case "offline":
+		return "Offline"
+	case "error":
+		return "Error"
+	case "ready":
+		return "Ready"
+	case "unmatched":
+		return "Unmatched"
+	default:
+		return ""
+	}
+}
+
 // FormatPercent rounds percent to the nearest integer, clamps it to 0-100,
 // and appends a percent sign.
 func FormatPercent(percent float64) string {

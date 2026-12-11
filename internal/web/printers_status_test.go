@@ -136,6 +136,32 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestBadgeText(t *testing.T) {
+	tests := []struct {
+		status    string
+		jobStatus string
+		want      string
+	}{
+		{status: "offline", jobStatus: "", want: "Offline"},
+		{status: "error", jobStatus: "paused", want: "Error"},
+		{status: "running", jobStatus: "printing", want: "Printing"},
+		{status: "running", jobStatus: "paused", want: "Paused"},
+		{status: "running", jobStatus: "sending-to-printer", want: "Sending"},
+		{status: "running", jobStatus: "", want: "Running"},
+		{status: "ready", jobStatus: "", want: "Ready"},
+		{status: "unmatched", jobStatus: "", want: "Unmatched"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			got := web.BadgeText(tt.status, tt.jobStatus)
+			if got != tt.want {
+				t.Errorf("BadgeText(%q, %q) = %q, want %q", tt.status, tt.jobStatus, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFormatPercent(t *testing.T) {
 	tests := []struct {
 		percent float64
