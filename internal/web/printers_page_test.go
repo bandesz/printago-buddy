@@ -1033,6 +1033,132 @@ func TestPrintersPagePanel(t *testing.T) {
 	})
 }
 
+func TestPrintersPageJobControls(t *testing.T) {
+	const jobID = "job-run"
+
+	t.Run("printing", func(t *testing.T) {
+		assertJobActions(t, runningPanel(t, "printing"), jobID, true, false)
+	})
+
+	t.Run("sending", func(t *testing.T) {
+		assertJobActions(t, runningPanel(t, "sending-to-printer"), jobID, true, false)
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		assertJobActions(t, runningPanel(t, "paused"), jobID, false, true)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		job := runningJob("paused", "", "")
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
+		})
+		frag := panelTemplate(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+		assertJobActions(t, frag, jobID, false, false)
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		const id = "p-yes"
+		api := newAssignedClient(readyPrinter(id, "Ready Yes", true))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", "", "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
+		assertNoJobActions(t, panelTemplate(t, page, id))
+	})
+
+	t.Run("unmatched", func(t *testing.T) {
+		const id = "p-idle"
+		api := newAssignedClient(readyPrinter(id, "Idle", true))
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertNoJobActions(t, panelTemplate(t, page, id))
+	})
+
+	t.Run("offline", func(t *testing.T) {
+		const id = "p-off"
+		activeID := "job-printing"
+		api := newAssignedClient(printago.Printer{
+			ID:            id,
+			Name:          "Down",
+			IsOnline:      false,
+			PrintingJobID: &activeID,
+		})
+		api.activeJobs = []printago.PrintJob{{ID: activeID, Status: "printing", PartName: "Secret"}}
+		frag := panelTemplate(t, renderPrinters(t, newPrintersServer(t, api)), id)
+		assertNoJobActions(t, frag)
+	})
+}
+
+func runningPanel(t *testing.T, status string) string {
+	t.Helper()
+	api := newRunningClient(runningJob(status, "", ""), nil)
+	return panelTemplate(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+}
+
+func assertJobActions(t *testing.T, frag, jobID string, pauseOn, resumeOn bool) {
+	t.Helper()
+	assertJobAction(t, frag, "pause-print", "/printers/jobs/pause", jobID, pauseOn, "")
+	assertJobAction(t, frag, "resume-print", "/printers/jobs/resume", jobID, resumeOn, "")
+	assertJobAction(t, frag, "stop-print", "/printers/jobs/cancel", jobID, true, "return confirm('Cancel this job?')")
+}
+
+func assertJobAction(t *testing.T, frag, id, action, jobID string, enabled bool, onsubmit string) {
+	t.Helper()
+	form := formAroundID(t, frag, id)
+	open := form[:strings.Index(form, ">")+1]
+	if !strings.Contains(open, `method="POST"`) || !strings.Contains(open, `action="`+action+`"`) {
+		t.Fatalf("#%s form = %s, want POST %s", id, open, action)
+	}
+	if onsubmit == "" {
+		if strings.Contains(open, "onsubmit") || strings.Contains(form, "confirm(") {
+			t.Fatalf("#%s form has a confirm:\n%s", id, form)
+		}
+	} else if !strings.Contains(open, `onsubmit="`+onsubmit+`"`) {
+		t.Fatalf("#%s onsubmit = %s, want %s", id, open, onsubmit)
+	}
+	hidden := `<input type="hidden" name="id" value="` + jobID + `">`
+	if !strings.Contains(form, hidden) {
+		t.Fatalf("#%s form = want %s\n%s", id, hidden, form)
+	}
+	tag := openTagAtID(t, form, id)
+	if !strings.Contains(tag, `type="submit"`) {
+		t.Fatalf("#%s = %s, want a submit button", id, tag)
+	}
+	if enabled == strings.Contains(tag, "disabled") {
+		state := "enabled"
+		if !enabled {
+			state = "disabled"
+		}
+		t.Fatalf("#%s = %s, want %s", id, tag, state)
+	}
+}
+
+func assertNoJobActions(t *testing.T, frag string) {
+	t.Helper()
+	for _, action := range []string{"/printers/jobs/pause", "/printers/jobs/resume", "/printers/jobs/cancel"} {
+		if strings.Contains(frag, `action="`+action+`"`) {
+			t.Fatalf("fragment posts %s:\n%s", action, frag)
+		}
+	}
+	for _, id := range []string{"pause-print", "resume-print", "stop-print"} {
+		if strings.Contains(frag, `id="`+id+`"`) {
+			t.Fatalf("#%s is present:\n%s", id, frag)
+		}
+	}
+}
+
+func formAroundID(t *testing.T, frag, id string) string {
+	t.Helper()
+	at := strings.Index(frag, `id="`+id+`"`)
+	if at < 0 {
+		t.Fatalf("#%s missing:\n%s", id, frag)
+	}
+	start := strings.LastIndex(frag[:at], "<form")
+	endRel := strings.Index(frag[at:], "</form>")
+	if start < 0 || endRel < 0 {
+		t.Fatalf("#%s is not in a form:\n%s", id, frag)
+	}
+	return frag[start : at+endRel+len("</form>")]
+}
+
 func assertPanelShell(t *testing.T, page string) {
 	t.Helper()
 	live := outerElementByID(t, page, "printers-live")
@@ -1064,6 +1190,11 @@ func assertPanelShell(t *testing.T, page string) {
 func panelFragment(t *testing.T, page, id string) string {
 	t.Helper()
 	assertNoPanelControls(t, page)
+	return panelTemplate(t, page, id)
+}
+
+func panelTemplate(t *testing.T, page, id string) string {
+	t.Helper()
 	marker := `<template id="panel-` + id + `">`
 	article := articleByID(t, page, "printer-"+id)
 	if !strings.Contains(article, marker) {
@@ -1156,10 +1287,8 @@ func assertNoPanelProgress(t *testing.T, frag string) {
 
 func assertNoPanelControls(t *testing.T, page string) {
 	t.Helper()
-	for _, id := range []string{"pause-print", "resume-print", "stop-print", "light-chamber"} {
-		if strings.Contains(page, `id="`+id+`"`) {
-			t.Fatalf("#%s is present:\n%s", id, page)
-		}
+	if strings.Contains(page, `id="light-chamber"`) {
+		t.Fatalf("#light-chamber is present:\n%s", page)
 	}
 }
 

@@ -125,6 +125,17 @@ function hidePrinterPanel() {
     var panel = document.getElementById("printer-panel");
     if (!panel) return;
     panel.setAttribute("hidden", "");
+    var err = document.getElementById("printer-panel-error");
+    if (err) err.textContent = "";
+}
+
+function formInPrinterPanel(form) {
+    return nodeWithin(form, "printer-panel");
+}
+
+function setPrinterPanelError(text) {
+    var err = document.getElementById("printer-panel-error");
+    if (err) err.textContent = text || "";
 }
 
 function openPrinterPanel(card) {
@@ -261,12 +272,20 @@ document.onsubmit = function (ev) {
         form.__buddySending = false;
         if (res.status === 422) {
             return res.text().then(function (text) {
+                if (formInPrinterPanel(form)) {
+                    setPrinterPanelError(text);
+                    return;
+                }
                 liveSetActionError(text);
                 restoreReadyCheckbox(form);
             });
         }
         if (res.status === 204) {
-            liveSetActionError("");
+            if (formInPrinterPanel(form)) {
+                setPrinterPanelError("");
+            } else {
+                liveSetActionError("");
+            }
             if (halfLife !== null) {
                 document.getElementById("half-life-input").value = String(halfLife).trim();
             }

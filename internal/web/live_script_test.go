@@ -59,6 +59,31 @@ const livePrintersPanelHTML = `<body data-live-page="printers" data-live-root="p
 	`<div id="printer-panel-body"></div>` +
 	`</div></div></body>`
 
+const liveJobControlForms = `<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="job-run"><button type="submit" id="pause-print">Pause</button></form>` +
+	`<form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="job-run"><button type="submit" id="resume-print" disabled>Resume</button></form>` +
+	`<form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="job-run"><button type="submit" id="stop-print">Stop</button></form>`
+
+const livePrintersJobPanelHTML = `<body data-live-page="printers" data-live-root="printers-live">` +
+	`<span id="live-status">Connecting…</span>` +
+	`<span id="data-status"></span>` +
+	`<div id="printers-live"><div id="printers">` +
+	`<article class="printer" id="printer-aaa" data-status="running">` +
+	`<div class="printer-name">Alpha</div>` +
+	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on">` +
+	`<input id="ready-aaa" type="checkbox"></form>` +
+	`<template id="panel-aaa"><div id="printer-panel-title">Alpha</div><span class="status-badge">Printing</span>` +
+	liveJobControlForms +
+	`</template>` +
+	`</article>` +
+	`</div></div>` +
+	`<div id="printer-panel" hidden>` +
+	`<div id="printer-panel-backdrop"></div>` +
+	`<div role="dialog">` +
+	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-error"></div>` +
+	`<div id="printer-panel-body"></div>` +
+	`</div></div></body>`
+
 func TestLiveScript(t *testing.T) {
 	t.Run("socket url", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
@@ -700,6 +725,100 @@ func TestPrintersPanelScript(t *testing.T) {
 		jsEqual(t, vm, "halfLifeValue()", "2h")
 		jsEqual(t, vm, "panelHidden()", "missing")
 	})
+
+	t.Run("close clears error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		for _, closeJS := range []string{
+			`click(document.getElementById('printer-panel-close'))`,
+			`click(document.getElementById('printer-panel-backdrop'))`,
+			`pressKey('Escape')`,
+		} {
+			jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+			jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+			jsRun(t, vm, closeJS)
+			jsEqual(t, vm, "panelHidden()", "yes")
+			jsEqual(t, vm, "panelErrorText()", "")
+			jsEqual(t, vm, "location.pathname", "/printers")
+		}
+	})
+
+	t.Run("panel form rejected", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersJobPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `liveSetActionError('ready stayed')`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `panelControlForm('pause-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "fetchURL()", "/printers/jobs/pause")
+		jsEqual(t, vm, "fetchMethod()", "POST")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchBody()", "id=job-run")
+		jsEqual(t, vm, "location.pathname", "/printers")
+		jsRun(t, vm, `resolveFetch(422, 'Failed to pause print: rejected')`)
+		jsEqual(t, vm, "panelErrorText()", "Failed to pause print: rejected")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("panel form success", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersJobPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `liveSetActionError('ready stayed')`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `panelControlForm('resume-print').submit()`)
+		jsEqual(t, vm, "fetchURL()", "/printers/jobs/resume")
+		jsEqual(t, vm, "fetchBody()", "id=job-run")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("stop confirm", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersJobPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `setConfirm(false)`)
+		jsRun(t, vm, `panelControlForm('stop-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "0")
+		jsEqual(t, vm, "confirmText()", "Cancel this job?")
+		jsEqual(t, vm, "panelErrorText()", "keep me")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "panelTitle()", "Alpha")
+		jsEqual(t, vm, "location.pathname", "/printers")
+
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `panelControlForm('stop-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "fetchURL()", "/printers/jobs/cancel")
+		jsEqual(t, vm, "fetchBody()", "id=job-run")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "confirmText()", "Cancel this job?")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("ready form keeps banner", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersJobPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
+		jsEqual(t, vm, "fetchURL()", "/printers/ready")
+		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "panelErrorText()", "keep me")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error') ? 'yes' : 'no'", "yes")
+	})
 }
 
 func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
@@ -809,8 +928,20 @@ function HTMLFormElement() {
 HTMLFormElement.prototype = Object.create(El.prototype);
 HTMLFormElement.prototype.constructor = HTMLFormElement;
 HTMLFormElement.prototype.submit = function() {};
+function runOnSubmit(form, code) {
+  var fn = new Function('confirm', 'return (function(){ ' + code + ' }).call(this);');
+  return fn.call(form, confirm);
+}
+
 HTMLFormElement.prototype.dispatchEvent = function(ev) {
   if (!ev.target) ev.target = this;
+  if (ev.type === 'submit' && !ev.defaultPrevented) {
+    var code = this.getAttribute('onsubmit');
+    if (code) {
+      var result = runOnSubmit(this, code);
+      if (result === false) ev.preventDefault();
+    }
+  }
   if (ev.bubbles && ev.type === 'submit' && typeof document.onsubmit === 'function') {
     document.onsubmit(ev);
     return !ev.defaultPrevented;
@@ -1363,5 +1494,26 @@ function templateTitle(id) {
   if (!tpl || !tpl.getElementById) return '';
   var title = tpl.getElementById('printer-panel-title');
   return title ? title.textContent : '';
+}
+
+var confirmAnswer = true;
+var confirmMessages = [];
+function confirm(message) {
+  confirmMessages.push(String(message));
+  return confirmAnswer;
+}
+window.confirm = confirm;
+
+function setConfirm(answer) { confirmAnswer = !!answer; }
+function confirmText() {
+  return confirmMessages.length ? confirmMessages[confirmMessages.length - 1] : '';
+}
+
+function panelControlForm(id) {
+  var body = document.getElementById('printer-panel-body');
+  var el = body && body.getElementById ? body.getElementById(id) : null;
+  var node = el;
+  while (node && node.tag !== 'form') node = node.parentElement;
+  return node;
 }
 `

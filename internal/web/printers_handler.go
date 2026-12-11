@@ -45,6 +45,7 @@ type printerCard struct {
 	Overlay         string
 	Badge           string
 	JobName         string
+	JobID           string
 	Temps           []string
 }
 
@@ -430,12 +431,14 @@ func (s *Server) printerCard(
 	card.Badge = BadgeText(card.Status, jobStatus)
 	switch card.Status {
 	case "running":
+		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		card.Progress, card.TimeLeft = runningProgress(sample, s.printStat(printer.ID, current.ID))
 	case "error":
+		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
