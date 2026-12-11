@@ -3056,6 +3056,439 @@ func TestStoreGetPartMaterialAssignmentsUnknownPart(t *testing.T) {
 	}
 }
 
+func TestStorePausePrintJobHold(t *testing.T) {
+	t.Run("sets paused", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		assertHeldStatus(t, store, "job-a", "paused", "plate")
+		if calls := pauseCalls(client); len(calls) != 1 || calls[0] != "job-a" {
+			t.Fatalf("PausePrintJob calls = %v, want [job-a]", calls)
+		}
+	})
+
+	t.Run("missing id does not insert", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true, resumeSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+
+		if err := store.PausePrintJob(context.Background(), "missing"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		if err := store.ResumePrintJob(context.Background(), "missing"); err != nil {
+			t.Fatalf("ResumePrintJob: %v", err)
+		}
+		assertHeldStatus(t, store, "job-a", "printing", "plate")
+		active, err := store.GetActivePrintJobs(context.Background())
+		if err != nil {
+			t.Fatalf("GetActivePrintJobs: %v", err)
+		}
+		if len(active) != 1 {
+			t.Fatalf("GetActivePrintJobs = %+v, want only job-a", active)
+		}
+		if _, err := store.GetPrintJob(context.Background(), "missing"); err == nil {
+			t.Fatal("GetPrintJob(missing) succeeded, want no row")
+		}
+	})
+
+	t.Run("refresh replace", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		insertPrintJob(t, store, "job-b", jobObject("job-b", "other", "printing", 2))
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "stale", Status: "printing", QueueOrder: 1},
+			{ID: "job-b", PartName: "other", Status: "printing", QueueOrder: 2},
+		})
+		store.RefreshActivePrintJobs(context.Background())
+		assertHeldStatus(t, store, "job-a", "paused", "stale")
+		assertHeldStatus(t, store, "job-b", "printing", "other")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "echo", Status: "paused", QueueOrder: 1},
+			{ID: "job-b", PartName: "other", Status: "printing", QueueOrder: 2},
+		})
+		store.RefreshActivePrintJobs(context.Background())
+		assertHeldStatus(t, store, "job-a", "paused", "echo")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "next", Status: "printing", QueueOrder: 1},
+		})
+		store.RefreshActivePrintJobs(context.Background())
+		assertHeldStatus(t, store, "job-a", "printing", "next")
+		active, err := store.GetActivePrintJobs(context.Background())
+		if err != nil {
+			t.Fatalf("GetActivePrintJobs: %v", err)
+		}
+		if ids := printJobIDs(active); !reflect.DeepEqual(ids, []string{"job-a"}) {
+			t.Fatalf("GetActivePrintJobs ids = %v, want [job-a]", ids)
+		}
+	})
+
+	t.Run("connected replace", func(t *testing.T) {
+		client := &snapshotClient{
+			pauseSet: true,
+			activeJobs: []printago.PrintJob{
+				{ID: "job-a", PartName: "plate", Status: "printing", QueueOrder: 1},
+			},
+		}
+		store := printago.NewStore(client)
+		store.Connected(context.Background())
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "stale", Status: "printing", QueueOrder: 1},
+		})
+		store.Connected(context.Background())
+		assertHeldStatus(t, store, "job-a", "paused", "stale")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "echo", Status: "paused", QueueOrder: 1},
+		})
+		store.Connected(context.Background())
+		assertHeldStatus(t, store, "job-a", "paused", "echo")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "next", Status: "printing", QueueOrder: 1},
+		})
+		store.Connected(context.Background())
+		assertHeldStatus(t, store, "job-a", "printing", "next")
+	})
+
+	t.Run("mqtt upsert", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {"job-a": {"status": {"old": "paused", "new": "printing"}, "partName": {"old": "plate", "new": "stale-change"}}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "paused", "stale-change")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "stale-entity", "status": "printing", "queueOrder": 1, "label": "seed"}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "paused", "stale-entity")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {},
+			"changes": {"job-a": {"label": {"old": "seed", "new": "renamed"}}}
+		}`)
+		job, err := store.GetPrintJob(context.Background(), "job-a")
+		if err != nil {
+			t.Fatalf("GetPrintJob: %v", err)
+		}
+		if job.Status != "paused" || job.Label != "renamed" {
+			t.Fatalf("GetPrintJob = status %q label %q, want paused and renamed", job.Status, job.Label)
+		}
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "still", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "paused", "still")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "echo", "status": "paused", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "paused", "echo")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "next", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "next")
+	})
+
+	t.Run("resume holds printing", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true, resumeSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		if err := store.ResumePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("ResumePrintJob: %v", err)
+		}
+		assertHeldStatus(t, store, "job-a", "printing", "plate")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "stale", Status: "paused", QueueOrder: 1},
+		})
+		store.RefreshActivePrintJobs(context.Background())
+		assertHeldStatus(t, store, "job-a", "printing", "stale")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "mqtt", "status": "paused", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "mqtt")
+
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "echo", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "echo")
+
+		client.setActiveJobs([]printago.PrintJob{
+			{ID: "job-a", PartName: "after", Status: "paused", QueueOrder: 1},
+		})
+		store.RefreshActivePrintJobs(context.Background())
+		assertHeldStatus(t, store, "job-a", "paused", "after")
+	})
+
+	t.Run("failed pause leaves the hold", func(t *testing.T) {
+		pauseErr := errors.New("rejected")
+		client := &snapshotClient{pauseSet: true, pauseErr: pauseErr}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+
+		err := store.PausePrintJob(context.Background(), "job-a")
+		if err != pauseErr {
+			t.Fatalf("PausePrintJob error = %v, want %v", err, pauseErr)
+		}
+		assertHeldStatus(t, store, "job-a", "printing", "plate")
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "open", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "open")
+
+		client.pauseErr = nil
+		if err = store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		assertHeldStatus(t, store, "job-a", "paused", "open")
+
+		client.pauseErr = pauseErr
+		err = store.PausePrintJob(context.Background(), "job-a")
+		if err != pauseErr {
+			t.Fatalf("second PausePrintJob error = %v, want %v", err, pauseErr)
+		}
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "still", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "paused", "still")
+	})
+
+	t.Run("failed resume leaves the hold", func(t *testing.T) {
+		resumeErr := errors.New("rejected")
+		client := &snapshotClient{pauseSet: true, resumeSet: true, resumeErr: resumeErr}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "paused", 1))
+
+		err := store.ResumePrintJob(context.Background(), "job-a")
+		if err != resumeErr {
+			t.Fatalf("ResumePrintJob error = %v, want %v", err, resumeErr)
+		}
+		assertHeldStatus(t, store, "job-a", "paused", "plate")
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "open", "status": "printing", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "open")
+
+		client.resumeErr = nil
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "held", "status": "paused", "queueOrder": 1}}
+		}`)
+		if err = store.ResumePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("ResumePrintJob: %v", err)
+		}
+		client.resumeErr = resumeErr
+		err = store.ResumePrintJob(context.Background(), "job-a")
+		if err != resumeErr {
+			t.Fatalf("second ResumePrintJob error = %v, want %v", err, resumeErr)
+		}
+		applyPrintJobs(t, store, `{
+			"action": "UPDATE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a", "partName": "still", "status": "paused", "queueOrder": 1}}
+		}`)
+		assertHeldStatus(t, store, "job-a", "printing", "still")
+	})
+
+	t.Run("cancel clears the hold", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true, cancelSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		insertPrintJob(t, store, "job-b", jobObject("job-b", "other", "printing", 2))
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		if err := store.CancelPrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("CancelPrintJob: %v", err)
+		}
+		if _, ok := store.PrintJobs()["job-a"]; ok {
+			t.Fatal("canceled job stayed in the pending map")
+		}
+		if got := store.PrintJobs()["job-b"]; got.PartName != "other" {
+			t.Fatalf("pending job-b = %+v, want it kept", got)
+		}
+		active, err := store.GetActivePrintJobs(context.Background())
+		if err != nil {
+			t.Fatalf("GetActivePrintJobs: %v", err)
+		}
+		if ids := printJobIDs(active); !reflect.DeepEqual(ids, []string{"job-b"}) {
+			t.Fatalf("GetActivePrintJobs ids = %v, want [job-b]", ids)
+		}
+		if _, err := store.GetPrintJob(context.Background(), "job-a"); err == nil {
+			t.Fatal("GetPrintJob(job-a) succeeded after cancel")
+		}
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		assertHeldStatus(t, store, "job-a", "printing", "plate")
+	})
+
+	t.Run("mqtt delete clears the hold", func(t *testing.T) {
+		client := &snapshotClient{pauseSet: true}
+		store := printago.NewStore(client)
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		if err := store.PausePrintJob(context.Background(), "job-a"); err != nil {
+			t.Fatalf("PausePrintJob: %v", err)
+		}
+		applyPrintJobs(t, store, `{
+			"action": "DELETE",
+			"entityType": "print_jobs",
+			"entities": {"job-a": {"id": "job-a"}},
+			"changes": {}
+		}`)
+		if _, err := store.GetPrintJob(context.Background(), "job-a"); err == nil {
+			t.Fatal("GetPrintJob(job-a) succeeded after delete")
+		}
+		insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", "printing", 1))
+		assertHeldStatus(t, store, "job-a", "printing", "plate")
+	})
+
+	t.Run("does not hold the store lock across the patch", func(t *testing.T) {
+		for _, action := range []string{"pause", "resume"} {
+			t.Run(action, func(t *testing.T) {
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				status := "printing"
+				client := &snapshotClient{pauseSet: true, resumeSet: true}
+				block := func() {
+					close(entered)
+					<-release
+				}
+				if action == "pause" {
+					client.blockPausePrintJob = block
+				} else {
+					status = "paused"
+					client.blockResumePrintJob = block
+				}
+				store := printago.NewStore(client)
+				insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", status, 1))
+
+				errc := make(chan error, 1)
+				go func() {
+					if action == "pause" {
+						errc <- store.PausePrintJob(context.Background(), "job-a")
+						return
+					}
+					errc <- store.ResumePrintJob(context.Background(), "job-a")
+				}()
+				waitSnapshot(t, entered)
+
+				read := make(chan error, 1)
+				go func() {
+					_, err := store.GetActivePrintJobs(context.Background())
+					read <- err
+				}()
+				select {
+				case err := <-read:
+					if err != nil {
+						t.Fatalf("GetActivePrintJobs: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("GetActivePrintJobs blocked while the patch was in flight")
+				}
+				assertHeldStatus(t, store, "job-a", status, "plate")
+				close(release)
+				if err := <-errc; err != nil {
+					t.Fatalf("%s: %v", action, err)
+				}
+				want := "paused"
+				if action == "resume" {
+					want = "printing"
+				}
+				assertHeldStatus(t, store, "job-a", want, "plate")
+			})
+		}
+	})
+}
+
+func assertHeldStatus(t *testing.T, store *printago.Store, id, status, partName string) {
+	t.Helper()
+	active, err := store.GetActivePrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetActivePrintJobs: %v", err)
+	}
+	var found printago.PrintJob
+	ok := false
+	for _, job := range active {
+		if job.ID == id {
+			found = job
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		t.Fatalf("GetActivePrintJobs missing %s", id)
+	}
+	if found.Status != status || found.PartName != partName {
+		t.Fatalf("GetActivePrintJobs %s = status %q partName %q, want %q %q", id, found.Status, found.PartName, status, partName)
+	}
+	got, err := store.GetPrintJob(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetPrintJob: %v", err)
+	}
+	if got.Status != status || got.PartName != partName {
+		t.Fatalf("GetPrintJob %s = status %q partName %q, want %q %q", id, got.Status, got.PartName, status, partName)
+	}
+}
+
+func pauseCalls(client *snapshotClient) []string {
+	var ids []string
+	for _, call := range client.snapshotCalls() {
+		if call.method == "PausePrintJob" {
+			ids = append(ids, call.partID)
+		}
+	}
+	return ids
+}
+
 func TestStoreCancelPrintJobRemovesID(t *testing.T) {
 	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
 	client := &snapshotClient{
@@ -5240,6 +5673,12 @@ type snapshotClient struct {
 	confirmLog               []confirmPost
 	confirmReadyErr          error
 	blockConfirmPrinterReady func()
+	pauseSet                 bool
+	pauseErr                 error
+	blockPausePrintJob       func()
+	resumeSet                bool
+	resumeErr                error
+	blockResumePrintJob      func()
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -5414,6 +5853,12 @@ func (c *snapshotClient) setPrinters(rows []printago.Printer) {
 	c.printers = rows
 }
 
+func (c *snapshotClient) setActiveJobs(rows []printago.PrintJob) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.activeJobs = rows
+}
+
 func (c *snapshotClient) confirmPosts() []confirmPost {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -5430,14 +5875,36 @@ func (c *snapshotClient) CancelPrintJob(_ context.Context, jobID string) error {
 	return errors.New("unexpected CancelPrintJob")
 }
 
-func (c *snapshotClient) PausePrintJob(context.Context, string) error {
-	c.record("PausePrintJob", "")
-	return errors.New("unexpected PausePrintJob")
+func (c *snapshotClient) PausePrintJob(_ context.Context, jobID string) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, snapshotCall{method: "PausePrintJob", partID: jobID})
+	err := c.pauseErr
+	set := c.pauseSet
+	block := c.blockPausePrintJob
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	if !set {
+		return errors.New("unexpected PausePrintJob")
+	}
+	return err
 }
 
-func (c *snapshotClient) ResumePrintJob(context.Context, string) error {
-	c.record("ResumePrintJob", "")
-	return errors.New("unexpected ResumePrintJob")
+func (c *snapshotClient) ResumePrintJob(_ context.Context, jobID string) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, snapshotCall{method: "ResumePrintJob", partID: jobID})
+	err := c.resumeErr
+	set := c.resumeSet
+	block := c.blockResumePrintJob
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	if !set {
+		return errors.New("unexpected ResumePrintJob")
+	}
+	return err
 }
 
 func (c *snapshotClient) PrioritizePrintJob(context.Context, string) error {

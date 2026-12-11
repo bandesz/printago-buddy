@@ -59,35 +59,36 @@ type readStamp struct {
 
 // Store holds rows applied from entity messages.
 type Store struct {
-	jobs        map[string]PrintJob
-	activeJobs  map[string]PrintJob
-	telemetry   map[string]PrintTelemetry
-	activeKnown bool
-	printers    map[string]Printer
-	slots       map[string]PrinterSlot
-	materials   map[string]Material
-	variants    map[string]MaterialVariant
-	assignments map[string]PartMaterialAssignment
-	mqttAt      map[string]time.Time
-	restAt      map[string]time.Time
-	loadErr     map[string]error
-	partBuildAt time.Time
-	paused      bool
-	generation  uint64
-	epoch       uint64
-	queue       []queuedMessage
-	idleWait    time.Duration
-	onChange    func()
-	shortEvery  time.Duration
-	longEvery   time.Duration
-	statusEvery time.Duration
-	announced   string
-	wake        chan struct{}
-	touched     map[string]map[string]struct{}
-	readyHold   map[string]bool
-	inner       ClientInterface
-	now         func() time.Time
-	mu          sync.Mutex
+	jobs          map[string]PrintJob
+	activeJobs    map[string]PrintJob
+	telemetry     map[string]PrintTelemetry
+	activeKnown   bool
+	printers      map[string]Printer
+	slots         map[string]PrinterSlot
+	materials     map[string]Material
+	variants      map[string]MaterialVariant
+	assignments   map[string]PartMaterialAssignment
+	mqttAt        map[string]time.Time
+	restAt        map[string]time.Time
+	loadErr       map[string]error
+	partBuildAt   time.Time
+	paused        bool
+	generation    uint64
+	epoch         uint64
+	queue         []queuedMessage
+	idleWait      time.Duration
+	onChange      func()
+	shortEvery    time.Duration
+	longEvery     time.Duration
+	statusEvery   time.Duration
+	announced     string
+	wake          chan struct{}
+	touched       map[string]map[string]struct{}
+	readyHold     map[string]bool
+	jobStatusHold map[string]string
+	inner         ClientInterface
+	now           func() time.Time
+	mu            sync.Mutex
 }
 
 var _ ClientInterface = (*Store)(nil)
@@ -112,27 +113,28 @@ type entityMessage struct {
 // The apply loop stays paused until Connected stores a snapshot.
 func NewStore(inner ClientInterface) *Store {
 	s := &Store{
-		jobs:        map[string]PrintJob{},
-		activeJobs:  map[string]PrintJob{},
-		telemetry:   map[string]PrintTelemetry{},
-		printers:    map[string]Printer{},
-		slots:       map[string]PrinterSlot{},
-		materials:   map[string]Material{},
-		variants:    map[string]MaterialVariant{},
-		assignments: map[string]PartMaterialAssignment{},
-		mqttAt:      map[string]time.Time{},
-		restAt:      map[string]time.Time{},
-		loadErr:     map[string]error{},
-		paused:      true,
-		idleWait:    applyIdleWait,
-		shortEvery:  refreshShortInterval,
-		longEvery:   refreshLongInterval,
-		statusEvery: refreshStatusInterval,
-		wake:        make(chan struct{}, 1),
-		touched:     map[string]map[string]struct{}{},
-		readyHold:   map[string]bool{},
-		inner:       inner,
-		now:         time.Now,
+		jobs:          map[string]PrintJob{},
+		activeJobs:    map[string]PrintJob{},
+		telemetry:     map[string]PrintTelemetry{},
+		printers:      map[string]Printer{},
+		slots:         map[string]PrinterSlot{},
+		materials:     map[string]Material{},
+		variants:      map[string]MaterialVariant{},
+		assignments:   map[string]PartMaterialAssignment{},
+		mqttAt:        map[string]time.Time{},
+		restAt:        map[string]time.Time{},
+		loadErr:       map[string]error{},
+		paused:        true,
+		idleWait:      applyIdleWait,
+		shortEvery:    refreshShortInterval,
+		longEvery:     refreshLongInterval,
+		statusEvery:   refreshStatusInterval,
+		wake:          make(chan struct{}, 1),
+		touched:       map[string]map[string]struct{}{},
+		readyHold:     map[string]bool{},
+		jobStatusHold: map[string]string{},
+		inner:         inner,
+		now:           time.Now,
 	}
 	go s.runApply()
 	return s
@@ -290,17 +292,39 @@ func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
 	}
 	s.mu.Lock()
 	delete(s.jobs, jobID)
-	delete(s.activeJobs, jobID)
+	s.dropActiveJob(jobID)
 	s.mu.Unlock()
 	return nil
 }
 
 func (s *Store) PausePrintJob(ctx context.Context, jobID string) error {
-	return s.inner.PausePrintJob(ctx, jobID)
+	if err := s.inner.PausePrintJob(ctx, jobID); err != nil {
+		return err
+	}
+	s.holdActiveStatus(jobID, "paused")
+	return nil
 }
 
 func (s *Store) ResumePrintJob(ctx context.Context, jobID string) error {
-	return s.inner.ResumePrintJob(ctx, jobID)
+	if err := s.inner.ResumePrintJob(ctx, jobID); err != nil {
+		return err
+	}
+	s.holdActiveStatus(jobID, "printing")
+	return nil
+}
+
+// holdActiveStatus records status for an id already in the active map.
+// The caller does not hold s.mu. An id that is not active does not create a row.
+func (s *Store) holdActiveStatus(jobID, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, ok := s.activeJobs[jobID]
+	if !ok {
+		return
+	}
+	job.Status = status
+	s.activeJobs[jobID] = job
+	s.jobStatusHold[jobID] = status
 }
 
 func (s *Store) PrioritizePrintJob(ctx context.Context, jobID string) error {
@@ -502,7 +526,7 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	s.rememberRead(printJobsEntity, jobsErr)
 	if activeErr == nil {
-		s.activeJobs = mergeJobMap(s.activeJobs, activeJobs, map[string]struct{}{})
+		s.activeJobs = s.applyActiveHolds(mergeJobMap(s.activeJobs, activeJobs, map[string]struct{}{}), nil)
 		s.restAt[activePrintJobsEntity] = now
 		s.activeKnown = true
 		s.storeTelemetry(s.activeJobs, fetched)
@@ -544,7 +568,7 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	s.activeJobs = mergeJobMap(s.activeJobs, jobs, touched)
+	s.activeJobs = s.applyActiveHolds(mergeJobMap(s.activeJobs, jobs, touched), touched)
 	s.restAt[activePrintJobsEntity] = s.now()
 	s.activeKnown = true
 	s.rememberRead(activePrintJobsEntity, nil)
@@ -1484,20 +1508,21 @@ func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (b
 			}
 			keepAbsentPrintJobFields(&job, fieldNews(fields), &prev)
 			if !activePrintJobStatus(job.Status) {
-				delete(s.activeJobs, id)
+				s.dropActiveJob(id)
 				s.noteActive(id)
 				return true, nil
 			}
-			s.activeJobs[id] = copyPrintJob(job)
+			s.putActiveJob(id, job)
 			s.activeKnown = true
 			s.noteActive(id)
 			return true, nil
 		}
 		pending, ok := s.jobs[id]
 		if !ok || !activePrintJobStatus(pending.Status) {
+			delete(s.jobStatusHold, id)
 			return false, nil
 		}
-		s.activeJobs[id] = copyPrintJob(pending)
+		s.putActiveJob(id, pending)
 		s.activeKnown = true
 		s.noteActive(id)
 		return true, nil
@@ -1526,15 +1551,17 @@ func (s *Store) applyActiveFromEntity(id string, job PrintJob, keys map[string]j
 	}
 	if !activePrintJobStatus(job.Status) {
 		if _, ok := s.activeJobs[id]; ok {
-			delete(s.activeJobs, id)
+			s.dropActiveJob(id)
 			s.noteActive(id)
+		} else {
+			delete(s.jobStatusHold, id)
 		}
 		return
 	}
 	if prev, ok := s.activeJobs[id]; ok {
 		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
-	s.activeJobs[id] = copyPrintJob(job)
+	s.putActiveJob(id, job)
 	s.activeKnown = true
 	s.noteActive(id)
 }
@@ -1574,6 +1601,7 @@ func (s *Store) deletePrintJobs(msg entityMessage) bool {
 		s.noteTouched(printJobsEntity, id)
 	})
 	active := deleteIDs(s.activeJobs, msg, func(id string) {
+		delete(s.jobStatusHold, id)
 		s.noteActive(id)
 	})
 	return pending || active
@@ -1591,6 +1619,51 @@ func (s *Store) replacePrinters(rows map[string]Printer) {
 		rows[id] = s.applyReadyHold(id, row)
 	}
 	s.printers = rows
+}
+
+// applyActiveHolds writes jobStatusHold onto active rows replaced from a
+// payload. A touched id keeps the row mergeJobMap stored, whose status is
+// already held. An id that left the map drops its hold. The caller holds s.mu.
+func (s *Store) applyActiveHolds(jobs map[string]PrintJob, touched map[string]struct{}) map[string]PrintJob {
+	for id, job := range jobs {
+		if _, kept := touched[id]; kept {
+			continue
+		}
+		jobs[id] = s.applyJobStatusHold(id, job)
+	}
+	for id := range s.jobStatusHold {
+		if _, ok := jobs[id]; !ok {
+			delete(s.jobStatusHold, id)
+		}
+	}
+	return jobs
+}
+
+// applyJobStatusHold writes a posted active status back onto job until a
+// decoded status echoes it. The caller holds s.mu.
+func (s *Store) applyJobStatusHold(id string, job PrintJob) PrintJob {
+	hold, ok := s.jobStatusHold[id]
+	if !ok {
+		return job
+	}
+	if job.Status == hold {
+		delete(s.jobStatusHold, id)
+		return job
+	}
+	job.Status = hold
+	return job
+}
+
+// putActiveJob stores job after applying jobStatusHold. The caller holds s.mu.
+func (s *Store) putActiveJob(id string, job PrintJob) {
+	s.activeJobs[id] = copyPrintJob(s.applyJobStatusHold(id, job))
+}
+
+// dropActiveJob removes id from the active map and drops its status hold.
+// The caller holds s.mu.
+func (s *Store) dropActiveJob(id string) {
+	delete(s.activeJobs, id)
+	delete(s.jobStatusHold, id)
 }
 
 // applyReadyHold writes a posted confirmedReady back onto row until a decoded
