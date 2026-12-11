@@ -47,7 +47,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel error text
 
 ## Batch 2: Printer panel
-**Status:** in progress
+**Status:** done
 **Scope:** Dialog, fragment, temperatures, open and close, 5 second stat notify. Excludes: pause, resume, stop, and the light post.
 
 ### Task 2.1: Parse heaters and chamber light
@@ -87,7 +87,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: form posts
 
 ### Task 2.5: Stat notify at most every 5 seconds
-**Status:** in progress
+**Status:** done — `409458b`
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -96,11 +96,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: HTML
 
 ## Batch 3: Job pause, resume, and cancel
-**Status:** pending
+**Status:** in progress
 **Scope:** Job posts and the buttons that show when a current job exists. Excludes: printer commands and the chamber light.
 
 ### Task 3.1: Pause and resume client methods
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and every `CancelPrintJob` fake (`internal/web/live_view_test.go`, `internal/web/queue_page_test.go`, `internal/printago/store_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`)
 - TDD: yes
 - UI flow: N/A
