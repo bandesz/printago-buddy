@@ -51,7 +51,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 **Scope:** Dialog, fragment, temperatures, open and close, 5 second stat notify. Excludes: pause, resume, stop, and the light post.
 
 ### Task 2.1: Parse heaters and chamber light
-**Status:** in progress
+**Status:** done — `2299887`
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -60,7 +60,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: display text, notify interval
 
 ### Task 2.2: Heater text
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_status.go`, Test `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
