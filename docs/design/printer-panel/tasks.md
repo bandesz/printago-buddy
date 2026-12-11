@@ -15,6 +15,8 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 | Temperature parse and the 5 second notify | `TestParsePrinterStatTemperatures`, `TestPrinterStatNotifyInterval` |
 | Job status hold | `TestStorePausePrintJobHold` |
 
+`TestPrintersPauseJobRejected`, `TestPrintersResumeJobRejected`, `TestPrintersCancelFromPanelRejected`, `TestPrintersCommandRejected`, and `TestPrintersChamberLightRejected` are subtests of the parent test (`printago error`, `invalid id`, `invalid command`, `invalid light`, `invalid light state`, `rejected`), not separate functions.
+
 ## Batch 1: Badge and error line
 **Status:** done
 **Scope:** Badge text on every card. Error overlay moves to the bottom of the thumbnail. Excludes: the panel, posts, temperatures.

@@ -1,7 +1,8 @@
 # Printer panel
 
 ## Implementation status
-**Status:** in progress — implementation review
+**Status:** complete
+**Review fixes:** `cc344a0`
 
 Status badges, a bottom error line, and a click panel on the printers page. The panel shows the job, temperatures, chamber light, and pause, resume, and stop.
 
