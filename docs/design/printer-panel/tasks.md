@@ -149,7 +149,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: light hold, routes
 
 ### Task 4.2: Printer command and light routes
-**Status:** in progress
+**Status:** done — `b4a3087`
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 7 and Flow 8 HTTP results
@@ -158,7 +158,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: toggle hold, button markup
 
 ### Task 4.3: Chamber light hold
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: yes
 - UI flow: Flow 8 steps 3–4
