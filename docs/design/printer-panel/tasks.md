@@ -29,7 +29,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: template, overlay CSS
 
 ### Task 1.2: Badge on the card
-**Status:** in progress
+**Status:** done — `2d2253a`
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 1
@@ -38,7 +38,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: overlay position, panel
 
 ### Task 1.3: Error overlay on the bottom
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 2
