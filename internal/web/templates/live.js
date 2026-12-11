@@ -4,6 +4,7 @@ var liveState = "Connecting…";
 var liveActionError = "";
 var liveAttempt = 1;
 var liveTimer = null;
+var panelPrinterID = "";
 
 function liveStatus() {
     return liveState;
@@ -87,7 +88,89 @@ function liveApplySnapshot(html) {
         live.insertAdjacentHTML("afterbegin", actionErrorHTML(sticky));
     }
     setLiveStatus("Live");
+    refreshPrinterPanel();
 }
+
+function nodeParent(node) {
+    if (!node) return null;
+    return node.parentElement || null;
+}
+
+function nodeTag(node) {
+    if (!node || !node.tagName) return "";
+    return String(node.tagName).toLowerCase();
+}
+
+function nodeWithin(node, id) {
+    var el = node;
+    while (el) {
+        if (el.id === id) return true;
+        el = nodeParent(el);
+    }
+    return false;
+}
+
+function printerCard(node) {
+    var el = node;
+    while (el) {
+        var tag = nodeTag(el);
+        if (tag === "input" || tag === "button" || tag === "a" || tag === "form") return null;
+        if (tag === "article" && el.matches(".printer")) return el;
+        el = nodeParent(el);
+    }
+    return null;
+}
+
+function hidePrinterPanel() {
+    var panel = document.getElementById("printer-panel");
+    if (!panel) return;
+    panel.setAttribute("hidden", "");
+}
+
+function openPrinterPanel(card) {
+    var raw = card.id || "";
+    if (raw.indexOf("printer-") !== 0) return;
+    var id = raw.slice("printer-".length);
+    if (!id) return;
+    var template = document.getElementById("panel-" + id);
+    var panel = document.getElementById("printer-panel");
+    var body = document.getElementById("printer-panel-body");
+    if (!template || !panel || !body) return;
+    body.innerHTML = template.innerHTML;
+    panel.removeAttribute("hidden");
+    panelPrinterID = id;
+}
+
+function refreshPrinterPanel() {
+    var panel = document.getElementById("printer-panel");
+    if (!panel || panel.getAttribute("hidden") !== null || !panelPrinterID) return;
+    var template = document.getElementById("panel-" + panelPrinterID);
+    var body = document.getElementById("printer-panel-body");
+    if (!template) {
+        body.innerHTML = "";
+        document.getElementById("printer-panel-error").textContent = "";
+        panel.setAttribute("hidden", "");
+        panelPrinterID = "";
+        return;
+    }
+    body.innerHTML = template.innerHTML;
+}
+
+document.onclick = function (ev) {
+    var target = ev && ev.target;
+    if (!target) return;
+    if (nodeWithin(target, "printer-panel-close") || nodeWithin(target, "printer-panel-backdrop")) {
+        hidePrinterPanel();
+        return;
+    }
+    var card = printerCard(target);
+    if (card) openPrinterPanel(card);
+};
+
+document.onkeydown = function (ev) {
+    if (!ev || ev.key !== "Escape") return;
+    hidePrinterPanel();
+};
 
 function liveApplyUpsert(msg) {
     var existing = document.getElementById(liveItemID(msg.id));

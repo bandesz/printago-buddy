@@ -40,6 +40,25 @@ const livePrintersHTML = `<body data-live-page="printers" data-live-root="printe
 	`<input id="ready-bbb" type="checkbox" disabled="disabled"></form></article>` +
 	`</div></div></body>`
 
+const livePrintersPanelHTML = `<body data-live-page="printers" data-live-root="printers-live">` +
+	`<span id="live-status">Connecting…</span>` +
+	`<span id="data-status"></span>` +
+	`<div id="printers-live"><div id="printers">` +
+	`<article class="printer" id="printer-aaa" data-status="unmatched">` +
+	`<div class="printer-name">Alpha</div>` +
+	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on">` +
+	`<input id="ready-aaa" type="checkbox"></form>` +
+	`<template id="panel-aaa"><div id="printer-panel-title">Alpha</div><span class="status-badge">Unmatched</span></template>` +
+	`</article>` +
+	`</div></div>` +
+	`<div id="printer-panel" hidden>` +
+	`<div id="printer-panel-backdrop"></div>` +
+	`<div role="dialog">` +
+	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-error"></div>` +
+	`<div id="printer-panel-body"></div>` +
+	`</div></div></body>`
+
 func TestLiveScript(t *testing.T) {
 	t.Run("socket url", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
@@ -595,6 +614,94 @@ func TestPrintersLiveScript(t *testing.T) {
 	})
 }
 
+func TestPrintersPanelScript(t *testing.T) {
+	t.Run("click card", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "panelTitle()", "")
+		jsRun(t, vm, `click(document.getElementById('ready-aaa'))`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "panelTitle()", "")
+		jsEqual(t, vm, "location.pathname", "/printers")
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "panelTitle()", "Alpha")
+		jsEqual(t, vm, "panelBadge()", "Unmatched")
+		jsEqual(t, vm, "templateTitle('aaa')", "Alpha")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("close", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `click(document.getElementById('printer-panel-close'))`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "location.pathname", "/printers")
+
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `click(document.getElementById('printer-panel-backdrop'))`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "location.pathname", "/printers")
+
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `pressKey('Escape')`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "panelTitle()", "Alpha")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("snapshot refresh", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div id="printers"><article class="printer" id="printer-aaa"><template id="panel-aaa"><div id="printer-panel-title">Alpha 2</div><span class="status-badge">Printing</span></template></article></div></div>')`)
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "panelTitle()", "Alpha 2")
+		jsEqual(t, vm, "panelBadge()", "Printing")
+		jsEqual(t, vm, "panelErrorText()", "keep me")
+		jsEqual(t, vm, "templateTitle('aaa')", "Alpha 2")
+		jsEqual(t, vm, "statusText()", "Live")
+	})
+
+	t.Run("snapshot drops printer", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div id="printers"><article class="printer" id="printer-bbb"><template id="panel-bbb"><div id="printer-panel-title">Beta</div></template></article></div></div>')`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "panelTitle()", "")
+		jsEqual(t, vm, "document.getElementById('panel-aaa') ? 'yes' : 'no'", "no")
+		jsEqual(t, vm, "statusText()", "Live")
+	})
+
+	t.Run("snapshot while closed", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrintersPanelHTML)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `click(document.getElementById('printer-panel-close'))`)
+		jsRun(t, vm, `liveApplySnapshot('<div id="printers-live"><div id="printers"><article class="printer" id="printer-aaa"><template id="panel-aaa"><div id="printer-panel-title">Alpha 2</div><span class="status-badge">Printing</span></template></article></div></div>')`)
+		jsEqual(t, vm, "panelHidden()", "yes")
+		jsEqual(t, vm, "panelTitle()", "Alpha")
+		jsEqual(t, vm, "panelBadge()", "Unmatched")
+		jsEqual(t, vm, "templateTitle('aaa')", "Alpha 2")
+	})
+
+	t.Run("queue snapshot", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
+		jsEqual(t, vm, "queueText()", "No pending print jobs.")
+		jsEqual(t, vm, "panelHidden()", "missing")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+		jsRun(t, vm, `click(document.getElementById('half-life-input'))`)
+		jsRun(t, vm, `pressKey('Escape')`)
+		jsEqual(t, vm, "queueText()", "No pending print jobs.")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+		jsEqual(t, vm, "panelHidden()", "missing")
+	})
+}
+
 func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
 	t.Helper()
 	vm := goja.New()
@@ -677,6 +784,14 @@ function El(tag) {
   this.text = '';
 }
 
+Object.defineProperty(El.prototype, 'tagName', {
+  get: function() { return String(this.tag || '').toUpperCase(); }
+});
+
+Object.defineProperty(El.prototype, 'parentElement', {
+  get: function() { return this.parent; }
+});
+
 function Event(type, init) {
   this.type = type;
   this.bubbles = !!(init && init.bubbles);
@@ -695,10 +810,18 @@ HTMLFormElement.prototype = Object.create(El.prototype);
 HTMLFormElement.prototype.constructor = HTMLFormElement;
 HTMLFormElement.prototype.submit = function() {};
 HTMLFormElement.prototype.dispatchEvent = function(ev) {
-  ev.target = this;
+  if (!ev.target) ev.target = this;
   if (ev.bubbles && ev.type === 'submit' && typeof document.onsubmit === 'function') {
     document.onsubmit(ev);
+    return !ev.defaultPrevented;
   }
+  return El.prototype.dispatchEvent.call(this, ev);
+};
+
+El.prototype.dispatchEvent = function(ev) {
+  if (!ev.target) ev.target = this;
+  if (ev.bubbles && ev.type === 'click' && typeof document.onclick === 'function') document.onclick(ev);
+  if (ev.bubbles && ev.type === 'keydown' && typeof document.onkeydown === 'function') document.onkeydown(ev);
   return !ev.defaultPrevented;
 };
 
@@ -713,6 +836,49 @@ Object.defineProperty(El.prototype, 'textContent', {
   set: function(v) {
     this.children = [];
     this.text = String(v);
+  }
+});
+
+function escapeMarkup(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function serializeAttrs(node) {
+  var s = '';
+  var attrs = node.attrs || {};
+  var keys = Object.keys(attrs);
+  for (var i = 0; i < keys.length; i++) {
+    s += ' ' + keys[i] + '="' + escapeMarkup(attrs[keys[i]]).replace(/"/g, '&quot;') + '"';
+  }
+  return s;
+}
+
+function serializeHTML(node) {
+  if (!node || node.tag === '#text') return escapeMarkup(node ? node.text : '');
+  if (isVoid(node.tag)) return '<' + node.tag + serializeAttrs(node) + '>';
+  var s = '<' + node.tag + serializeAttrs(node) + '>';
+  if (node.children.length) {
+    for (var i = 0; i < node.children.length; i++) s += serializeHTML(node.children[i]);
+  } else if (node.text) {
+    s += escapeMarkup(node.text);
+  }
+  return s + '</' + node.tag + '>';
+}
+
+Object.defineProperty(El.prototype, 'innerHTML', {
+  get: function() {
+    var s = '';
+    for (var i = 0; i < this.children.length; i++) s += serializeHTML(this.children[i]);
+    return s;
+  },
+  set: function(html) {
+    var nodes = parseHTML(String(html));
+    this.children = [];
+    this.text = '';
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].parent = this;
+      this.children.push(nodes[i]);
+    }
   }
 });
 
@@ -791,6 +957,23 @@ El.prototype.getAttribute = function(name) {
   return this.attrs[name];
 };
 
+El.prototype.setAttribute = function(name, value) {
+  var attrs = {};
+  attrs[String(name).toLowerCase()] = String(value);
+  applyAttrs(this, attrs);
+};
+
+El.prototype.removeAttribute = function(name) {
+  name = String(name).toLowerCase();
+  if (this.attrs) delete this.attrs[name];
+  if (name === 'id') this.id = '';
+  else if (name === 'class') this.className = '';
+  else if (name === 'name') this.name = '';
+  else if (name === 'value') this.value = '';
+  else if (name === 'type') this.type = '';
+  else if (name === 'action') this.action = '';
+};
+
 El.prototype.prepend = function(node) {
   if (typeof node === 'string') {
     var text = new El('#text');
@@ -864,12 +1047,47 @@ function readTag(html, i) {
   var nameEnd = 0;
   while (nameEnd < raw.length && raw.charAt(nameEnd) !== ' ' && raw.charAt(nameEnd) !== '\n' && raw.charAt(nameEnd) !== '\t') nameEnd++;
   var name = raw.slice(0, nameEnd).toLowerCase();
-  var attrs = {};
-  var rest = raw.slice(nameEnd);
-  var re = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-  var m;
-  while ((m = re.exec(rest))) attrs[m[1].toLowerCase()] = m[3] != null ? m[3] : m[4];
+  var attrs = parseAttrs(raw.slice(nameEnd));
   return {name: name, attrs: attrs, end: j + 1, selfClose: selfClose, closing: closing};
+}
+
+function isAttrSpace(ch) {
+  return ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r';
+}
+
+function parseAttrs(rest) {
+  var attrs = {};
+  var i = 0;
+  while (i < rest.length) {
+    while (i < rest.length && isAttrSpace(rest.charAt(i))) i++;
+    if (i >= rest.length) break;
+    var start = i;
+    while (i < rest.length && !isAttrSpace(rest.charAt(i)) && rest.charAt(i) !== '=') i++;
+    var key = rest.slice(start, i).toLowerCase();
+    if (!key) break;
+    while (i < rest.length && isAttrSpace(rest.charAt(i))) i++;
+    if (i < rest.length && rest.charAt(i) === '=') {
+      i++;
+      while (i < rest.length && isAttrSpace(rest.charAt(i))) i++;
+      var val = '';
+      var quote = i < rest.length ? rest.charAt(i) : '';
+      if (quote === '"' || quote === "'") {
+        i++;
+        var end = rest.indexOf(quote, i);
+        if (end < 0) end = rest.length;
+        val = rest.slice(i, end);
+        i = end < rest.length ? end + 1 : end;
+      } else {
+        var vstart = i;
+        while (i < rest.length && !isAttrSpace(rest.charAt(i))) i++;
+        val = rest.slice(vstart, i);
+      }
+      attrs[key] = val;
+    } else {
+      attrs[key] = '';
+    }
+  }
+  return attrs;
 }
 
 function applyAttrs(el, attrs) {
@@ -964,6 +1182,8 @@ var document = {
   getElementById: function(id) { return root.getElementById(id); },
   querySelector: function(sel) { return findMatch(root, sel); },
   onsubmit: null,
+  onclick: null,
+  onkeydown: null,
   onvisibilitychange: null,
   visibilityState: 'visible'
 };
@@ -1098,5 +1318,50 @@ function readyChecked(id) {
 function printersText() {
   var live = document.getElementById('printers-live');
   return live ? live.textContent : '';
+}
+
+function click(el) {
+  var ev = new Event('click', {bubbles: true, cancelable: true});
+  el.dispatchEvent(ev);
+  return 'clicked';
+}
+
+function pressKey(key) {
+  var ev = new Event('keydown', {bubbles: true});
+  ev.key = key;
+  if (typeof document.onkeydown === 'function') document.onkeydown(ev);
+  return ev.key;
+}
+
+function panelHidden() {
+  var panel = document.getElementById('printer-panel');
+  if (!panel) return 'missing';
+  return panel.getAttribute('hidden') !== null ? 'yes' : 'no';
+}
+
+function panelTitle() {
+  var body = document.getElementById('printer-panel-body');
+  if (!body || !body.getElementById) return '';
+  var title = body.getElementById('printer-panel-title');
+  return title ? title.textContent : '';
+}
+
+function panelBadge() {
+  var body = document.getElementById('printer-panel-body');
+  if (!body || !body.querySelector) return '';
+  var badge = body.querySelector('.status-badge');
+  return badge ? badge.textContent : '';
+}
+
+function panelErrorText() {
+  var err = document.getElementById('printer-panel-error');
+  return err ? err.textContent : '';
+}
+
+function templateTitle(id) {
+  var tpl = document.getElementById('panel-' + id);
+  if (!tpl || !tpl.getElementById) return '';
+  var title = tpl.getElementById('printer-panel-title');
+  return title ? title.textContent : '';
 }
 `
