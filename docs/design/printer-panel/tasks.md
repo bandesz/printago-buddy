@@ -118,7 +118,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel HTML
 
 ### Task 3.3: Job post routes
-**Status:** in progress
+**Status:** done — `ed41641`
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6 error paths for the HTTP result
@@ -127,7 +127,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: button markup, printer commands
 
 ### Task 3.4: Job buttons and panel errors
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6
