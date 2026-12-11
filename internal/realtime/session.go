@@ -138,21 +138,34 @@ type PrinterStat struct {
 type Session struct {
 	cfg SessionConfig
 
-	mu                sync.Mutex
-	stats             map[string]PrinterStat
-	store             Store
-	connectRetry      time.Duration
-	progressNotify    func()
-	progressScheduled bool
+	mu                 sync.Mutex
+	stats              map[string]PrinterStat
+	store              Store
+	connectRetry       time.Duration
+	progressNotify     func()
+	progressScheduled  bool
+	statNotifyInterval time.Duration
+	statScheduled      bool
+	lastStatNotify     time.Time
 }
 
-// SetPrintProgressNotify registers a callback for a change in print percent,
-// minutes left, or print job id. Temperature-only updates do not call it.
-// A burst of changes calls it once.
+// SetPrintProgressNotify registers the callback for a print-progress change
+// and for a heater or chamber-light change. Progress bursts call it once
+// after 200ms. Heater and chamber-light changes call the same function at
+// most once per stat interval. The default interval is 5s. The first
+// stat-only change waits 200ms.
 func (s *Session) SetPrintProgressNotify(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.progressNotify = fn
+}
+
+// SetStatNotifyInterval overrides how long a later heater or chamber-light
+// change waits after the previous stat notify. The default is 5s.
+func (s *Session) SetStatNotifyInterval(interval time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statNotifyInterval = interval
 }
 
 // NewSession starts a session using the store subscriptions in cfg.
@@ -181,6 +194,8 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	s.mu.Unlock()
 	if printProgressChanged(had, prev, stat) {
 		s.schedulePrintProgressNotify()
+	} else if printerStatChanged(had, prev, stat) {
+		s.scheduleStatNotify()
 	}
 	return MessageNone
 }
@@ -201,6 +216,31 @@ func sameFloat(a, b *float64) bool {
 	return *a == *b
 }
 
+func printerStatChanged(had bool, prev, next PrinterStat) bool {
+	if !had {
+		return len(next.Heaters) > 0 || next.ChamberLight != ""
+	}
+	return prev.ChamberLight != next.ChamberLight || !sameHeaters(prev.Heaters, next.Heaters)
+}
+
+func sameHeaters(a, b []Heater) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Kind != b[i].Kind || a[i].Index != b[i].Index ||
+			!sameFloat(a[i].Current, b[i].Current) || !sameFloat(a[i].Target, b[i].Target) {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	printProgressNotifyDelay  = 200 * time.Millisecond
+	defaultStatNotifyInterval = 5 * time.Second
+)
+
 func (s *Session) schedulePrintProgressNotify() {
 	s.mu.Lock()
 	fn := s.progressNotify
@@ -210,7 +250,7 @@ func (s *Session) schedulePrintProgressNotify() {
 	}
 	s.progressScheduled = true
 	s.mu.Unlock()
-	time.AfterFunc(200*time.Millisecond, func() {
+	time.AfterFunc(printProgressNotifyDelay, func() {
 		s.mu.Lock()
 		s.progressScheduled = false
 		fn := s.progressNotify
@@ -219,6 +259,51 @@ func (s *Session) schedulePrintProgressNotify() {
 			fn()
 		}
 	})
+}
+
+func (s *Session) scheduleStatNotify() {
+	s.mu.Lock()
+	fn := s.progressNotify
+	if fn == nil || s.statScheduled {
+		s.mu.Unlock()
+		return
+	}
+	delay := s.statNotifyDelayLocked()
+	s.statScheduled = true
+	s.mu.Unlock()
+	time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		s.statScheduled = false
+		s.lastStatNotify = time.Now()
+		fn := s.progressNotify
+		s.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
+}
+
+// statNotifyDelayLocked reports how long to wait before the next stat callback.
+// The first stat-only change waits 200ms. A progress callback already queued
+// for this burst will read the latest stat, so that first stat notify waits
+// the interval instead of firing again on the 200ms path. Later stat-only
+// changes wait until the interval after the previous stat-only fire.
+func (s *Session) statNotifyDelayLocked() time.Duration {
+	interval := s.statNotifyInterval
+	if interval <= 0 {
+		interval = defaultStatNotifyInterval
+	}
+	if s.lastStatNotify.IsZero() {
+		if s.progressScheduled {
+			return interval
+		}
+		return printProgressNotifyDelay
+	}
+	delay := time.Until(s.lastStatNotify.Add(interval))
+	if delay < printProgressNotifyDelay {
+		return printProgressNotifyDelay
+	}
+	return delay
 }
 
 // PrinterStats returns a copy of the stored printer stats.

@@ -199,6 +199,134 @@ func TestPrintProgressNotify(t *testing.T) {
 	}
 }
 
+func TestPrinterStatNotifyInterval(t *testing.T) {
+	const topic = "stores/store-42/printer-stats/p1"
+
+	t.Run("progress does not also schedule a stat callback", func(t *testing.T) {
+		s := testSession()
+		var calls atomic.Int32
+		s.SetPrintProgressNotify(func() { calls.Add(1) })
+		s.SetStatNotifyInterval(150 * time.Millisecond)
+		payload := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":200},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+		s.ClassifyMessage(topic, payload)
+		time.Sleep(450 * time.Millisecond)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("notify calls = %d, want 1 for a progress change that also sets a heater", got)
+		}
+	})
+
+	t.Run("short interval counts a temperature change", func(t *testing.T) {
+		s := testSession()
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var temps []float64
+		s.SetPrintProgressNotify(func() {
+			stat := s.PrinterStats()["p1"]
+			var temp float64
+			if len(stat.Heaters) > 0 && stat.Heaters[0].Current != nil {
+				temp = *stat.Heaters[0].Current
+			}
+			mu.Lock()
+			temps = append(temps, temp)
+			mu.Unlock()
+			calls.Add(1)
+		})
+		s.SetStatNotifyInterval(250 * time.Millisecond)
+		first := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":200},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+		warmer := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":210},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+		latest := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"temps":{"nozzleTemp":220},"print":{"percent":8,"timeRemaining":118,"printJobId":"job-run"}}}`)
+		s.ClassifyMessage(topic, first)
+		s.ClassifyMessage(topic, warmer)
+		s.ClassifyMessage(topic, latest)
+		waitForCalls(t, &calls, 2)
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("notify calls = %d, want 2 when the stat interval is shorter than the wait", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(temps) != 2 || temps[0] != 220 || temps[1] != 220 {
+			t.Fatalf("callback temps = %v, want the latest nozzle temp 220 on both calls", temps)
+		}
+	})
+
+	t.Run("same heaters and chamber light do not schedule", func(t *testing.T) {
+		s := testSession()
+		var calls atomic.Int32
+		s.SetPrintProgressNotify(func() { calls.Add(1) })
+		s.SetStatNotifyInterval(300 * time.Millisecond)
+		first := []byte(`{"printerId":"p1","state":"idle","receivedAt":"t1","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"chamber":"on"}}}`)
+		same := []byte(`{"printerId":"p1","state":"printing","receivedAt":"t2","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"light_chamber":"on"}}}`)
+		s.ClassifyMessage(topic, first)
+		waitForCalls(t, &calls, 1)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("notify calls = %d, want 1 for the first heater and light", got)
+		}
+		s.ClassifyMessage(topic, same)
+		time.Sleep(500 * time.Millisecond)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("notify calls = %d, want 1 after the same heaters and chamber light", got)
+		}
+		changed := []byte(`{"printerId":"p1","state":"printing","receivedAt":"t3","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"chamber":"off"}}}`)
+		s.ClassifyMessage(topic, changed)
+		waitForCalls(t, &calls, 2)
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("notify calls = %d, want 2 after the chamber light changes", got)
+		}
+	})
+
+	t.Run("next stat waits until the interval", func(t *testing.T) {
+		s := testSession()
+		interval := 500 * time.Millisecond
+		var calls atomic.Int32
+		var mu sync.Mutex
+		var marks []time.Time
+		s.SetPrintProgressNotify(func() {
+			mu.Lock()
+			marks = append(marks, time.Now())
+			mu.Unlock()
+			calls.Add(1)
+		})
+		s.SetStatNotifyInterval(interval)
+		first := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":180},"lights":{"chamber":"off"}}}`)
+		coalesced := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":185},"lights":{"chamber":"off"}}}`)
+		progress := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":185},"lights":{"chamber":"off"},"print":{"percent":4,"timeRemaining":40,"printJobId":"job-1"}}}`)
+		next := []byte(`{"printerId":"p1","data":{"temps":{"nozzleTemp":190},"lights":{"chamber":"off"},"print":{"percent":4,"timeRemaining":40,"printJobId":"job-1"}}}`)
+		started := time.Now()
+		s.ClassifyMessage(topic, first)
+		s.ClassifyMessage(topic, coalesced)
+		waitForCalls(t, &calls, 1)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("notify calls = %d, want 1 after coalesced heater updates", got)
+		}
+		if time.Since(started) > 400*time.Millisecond {
+			t.Fatalf("first stat notify took %s, want the 200ms coalesce", time.Since(started))
+		}
+		stat := mustPrinterStat(t, s, "p1")
+		if len(stat.Heaters) == 0 || stat.Heaters[0].Current == nil || *stat.Heaters[0].Current != 185 {
+			t.Fatalf("nozzle = %s, want 185 from the coalesced update", formatHeaters(stat.Heaters))
+		}
+		s.ClassifyMessage(topic, progress)
+		waitForCalls(t, &calls, 2)
+		s.ClassifyMessage(topic, next)
+		waitForCalls(t, &calls, 3)
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("notify calls = %d, want 3", got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(marks) != 3 {
+			t.Fatalf("marks = %d, want 3", len(marks))
+		}
+		gap := marks[2].Sub(marks[0])
+		if gap < interval-50*time.Millisecond {
+			t.Fatalf("second stat fired after %s, want at least %s", gap, interval)
+		}
+		if gap > interval+120*time.Millisecond {
+			t.Fatalf("second stat fired after %s, want %s after the previous stat fire", gap, interval)
+		}
+	})
+}
+
 func waitForCalls(t *testing.T, calls *atomic.Int32, want int32) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
