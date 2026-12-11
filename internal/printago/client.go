@@ -49,6 +49,8 @@ type ClientInterface interface {
 	CancelPrintJob(ctx context.Context, jobID string) error
 	PausePrintJob(ctx context.Context, jobID string) error
 	ResumePrintJob(ctx context.Context, jobID string) error
+	SendPrinterCommand(ctx context.Context, printerID, command string) error
+	SetChamberLight(ctx context.Context, printerID string, on bool) error
 	PrioritizePrintJob(ctx context.Context, jobID string) error
 	UpdatePrintJobTags(ctx context.Context, jobID string, tags map[string]string) error
 	SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remove []string) error
@@ -337,6 +339,34 @@ func (c *Client) PausePrintJob(ctx context.Context, jobID string) error {
 func (c *Client) ResumePrintJob(ctx context.Context, jobID string) error {
 	body := map[string]any{"printJobIds": []string{jobID}}
 	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/resume", body, nil)
+}
+
+// SendPrinterCommand posts pause, resume, or stop to one printer.
+func (c *Client) SendPrinterCommand(ctx context.Context, printerID, command string) error {
+	body := map[string]any{
+		"ids": []string{printerID},
+		"command": map[string]string{
+			"command": command,
+		},
+	}
+	return c.do(ctx, http.MethodPost, "/v1/printer-commands/send", body, nil)
+}
+
+// SetChamberLight posts the chamber light on or off for one printer.
+func (c *Client) SetChamberLight(ctx context.Context, printerID string, on bool) error {
+	state := "off"
+	if on {
+		state = "on"
+	}
+	body := map[string]any{
+		"ids": []string{printerID},
+		"command": map[string]string{
+			"command": "led-control",
+			"light":   "chamber_light",
+			"state":   state,
+		},
+	}
+	return c.do(ctx, http.MethodPost, "/v1/printer-commands/send", body, nil)
 }
 
 // PrioritizePrintJob moves a single print job to the front of the queue.

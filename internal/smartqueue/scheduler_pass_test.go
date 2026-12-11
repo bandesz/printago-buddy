@@ -118,10 +118,14 @@ func (c *passClient) GetPrintJobTelemetry(context.Context, string) (printago.Pri
 func (c *passClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	return nil, nil
 }
-func (c *passClient) CancelPrintJob(context.Context, string) error     { return nil }
-func (c *passClient) PausePrintJob(context.Context, string) error      { return nil }
-func (c *passClient) ResumePrintJob(context.Context, string) error     { return nil }
-func (c *passClient) PrioritizePrintJob(context.Context, string) error { return nil }
+func (c *passClient) CancelPrintJob(context.Context, string) error { return nil }
+func (c *passClient) PausePrintJob(context.Context, string) error  { return nil }
+func (c *passClient) ResumePrintJob(context.Context, string) error { return nil }
+func (c *passClient) SendPrinterCommand(context.Context, string, string) error {
+	return nil
+}
+func (c *passClient) SetChamberLight(context.Context, string, bool) error { return nil }
+func (c *passClient) PrioritizePrintJob(context.Context, string) error    { return nil }
 func (c *passClient) UpdatePrintJobTags(context.Context, string, map[string]string) error {
 	return nil
 }

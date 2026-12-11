@@ -3579,6 +3579,143 @@ func TestStoreGetStoreSettingsForwards(t *testing.T) {
 	}
 }
 
+func TestStorePrinterCommandsForward(t *testing.T) {
+	insertPrinter := func(t *testing.T, store *printago.Store) {
+		t.Helper()
+		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p1": {"id": "p1", "name": "A1", "confirmedReady": false}`, ""))
+	}
+	assertPrinterUnchanged := func(t *testing.T, store *printago.Store) {
+		t.Helper()
+		got := storedPrinter(t, store, "p1")
+		if got.Name != "A1" || got.ConfirmedReady {
+			t.Fatalf("printer = %+v, want name A1 and confirmedReady false", got)
+		}
+	}
+
+	t.Run("send", func(t *testing.T) {
+		client := &snapshotClient{}
+		store := printago.NewStore(client)
+		insertPrinter(t, store)
+
+		for _, command := range []string{"pause", "resume", "stop"} {
+			if err := store.SendPrinterCommand(context.Background(), "p1", command); err != nil {
+				t.Fatalf("SendPrinterCommand(%s): %v", command, err)
+			}
+		}
+		want := []printerCommandPost{
+			{id: "p1", command: "pause"},
+			{id: "p1", command: "resume"},
+			{id: "p1", command: "stop"},
+		}
+		if got := client.commandPosts(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("commands = %+v, want %+v", got, want)
+		}
+		assertPrinterUnchanged(t, store)
+	})
+
+	t.Run("chamber light", func(t *testing.T) {
+		client := &snapshotClient{}
+		store := printago.NewStore(client)
+		insertPrinter(t, store)
+
+		if err := store.SetChamberLight(context.Background(), "p1", true); err != nil {
+			t.Fatalf("SetChamberLight(true): %v", err)
+		}
+		if err := store.SetChamberLight(context.Background(), "p1", false); err != nil {
+			t.Fatalf("SetChamberLight(false): %v", err)
+		}
+		want := []chamberLightPost{{id: "p1", on: true}, {id: "p1", on: false}}
+		if got := client.lightPosts(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("lights = %+v, want %+v", got, want)
+		}
+		assertPrinterUnchanged(t, store)
+	})
+
+	t.Run("send error", func(t *testing.T) {
+		rejected := errors.New("rejected")
+		client := &snapshotClient{commandErr: rejected}
+		store := printago.NewStore(client)
+		insertPrinter(t, store)
+
+		err := store.SendPrinterCommand(context.Background(), "p1", "stop")
+		if err != rejected {
+			t.Fatalf("SendPrinterCommand error = %v, want %v", err, rejected)
+		}
+		assertPrinterUnchanged(t, store)
+	})
+
+	t.Run("light error", func(t *testing.T) {
+		rejected := errors.New("rejected")
+		client := &snapshotClient{lightErr: rejected}
+		store := printago.NewStore(client)
+		insertPrinter(t, store)
+
+		err := store.SetChamberLight(context.Background(), "p1", true)
+		if err != rejected {
+			t.Fatalf("SetChamberLight error = %v, want %v", err, rejected)
+		}
+		assertPrinterUnchanged(t, store)
+	})
+
+	t.Run("does not hold the store lock", func(t *testing.T) {
+		for _, action := range []string{"send", "light"} {
+			t.Run(action, func(t *testing.T) {
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				block := func() {
+					close(entered)
+					<-release
+				}
+				client := &snapshotClient{
+					printers: []printago.Printer{{ID: "p1", Name: "A1"}},
+				}
+				if action == "send" {
+					client.blockSendPrinterCommand = block
+				} else {
+					client.blockSetChamberLight = block
+				}
+				store := printago.NewStore(client)
+				store.RefreshPrinters(context.Background())
+
+				errc := make(chan error, 1)
+				go func() {
+					if action == "send" {
+						errc <- store.SendPrinterCommand(context.Background(), "p1", "pause")
+						return
+					}
+					errc <- store.SetChamberLight(context.Background(), "p1", true)
+				}()
+				select {
+				case <-entered:
+				case err := <-errc:
+					t.Fatalf("%s returned %v before the inner client ran", action, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for the inner client")
+				}
+
+				read := make(chan error, 1)
+				go func() {
+					_, err := store.GetPrinters(context.Background())
+					read <- err
+				}()
+				select {
+				case err := <-read:
+					if err != nil {
+						t.Fatalf("GetPrinters: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("GetPrinters blocked while the printer command was in flight")
+				}
+				close(release)
+				if err := <-errc; err != nil {
+					t.Fatalf("%s: %v", action, err)
+				}
+				assertPrinterUnchanged(t, store)
+			})
+		}
+	})
+}
+
 func TestStoreGetRunQueueForwards(t *testing.T) {
 	client := &snapshotClient{
 		runSet: true,
@@ -5679,6 +5816,22 @@ type snapshotClient struct {
 	resumeSet                bool
 	resumeErr                error
 	blockResumePrintJob      func()
+	commandLog               []printerCommandPost
+	commandErr               error
+	blockSendPrinterCommand  func()
+	lightLog                 []chamberLightPost
+	lightErr                 error
+	blockSetChamberLight     func()
+}
+
+type printerCommandPost struct {
+	id      string
+	command string
+}
+
+type chamberLightPost struct {
+	id string
+	on bool
 }
 
 var _ printago.ClientInterface = (*snapshotClient)(nil)
@@ -5889,6 +6042,44 @@ func (c *snapshotClient) PausePrintJob(_ context.Context, jobID string) error {
 		return errors.New("unexpected PausePrintJob")
 	}
 	return err
+}
+
+func (c *snapshotClient) SendPrinterCommand(_ context.Context, id, command string) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, snapshotCall{method: "SendPrinterCommand", partID: id})
+	c.commandLog = append(c.commandLog, printerCommandPost{id: id, command: command})
+	err := c.commandErr
+	block := c.blockSendPrinterCommand
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return err
+}
+
+func (c *snapshotClient) commandPosts() []printerCommandPost {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]printerCommandPost(nil), c.commandLog...)
+}
+
+func (c *snapshotClient) SetChamberLight(_ context.Context, id string, on bool) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, snapshotCall{method: "SetChamberLight", partID: id})
+	c.lightLog = append(c.lightLog, chamberLightPost{id: id, on: on})
+	err := c.lightErr
+	block := c.blockSetChamberLight
+	c.mu.Unlock()
+	if block != nil {
+		block()
+	}
+	return err
+}
+
+func (c *snapshotClient) lightPosts() []chamberLightPost {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]chamberLightPost(nil), c.lightLog...)
 }
 
 func (c *snapshotClient) ResumePrintJob(_ context.Context, jobID string) error {

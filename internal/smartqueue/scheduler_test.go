@@ -1849,6 +1849,10 @@ func (a *enableAPI) PausePrintJob(context.Context, string) error { return nil }
 
 func (a *enableAPI) ResumePrintJob(context.Context, string) error { return nil }
 
+func (a *enableAPI) SendPrinterCommand(context.Context, string, string) error { return nil }
+
+func (a *enableAPI) SetChamberLight(context.Context, string, bool) error { return nil }
+
 func (a *enableAPI) PrioritizePrintJob(_ context.Context, id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

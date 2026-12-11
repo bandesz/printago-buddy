@@ -985,6 +985,81 @@ func TestClientPausePrintJob(t *testing.T) {
 	assertJSON(t, body, `{"printJobIds":["job-a"]}`)
 }
 
+func TestClientSendPrinterCommand(t *testing.T) {
+	for _, command := range []string{"pause", "resume", "stop"} {
+		t.Run(command, func(t *testing.T) {
+			var gotMethod, gotPath string
+			var body []byte
+			_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				var err error
+				body, err = io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.WriteHeader(http.StatusOK)
+			})))
+
+			if err := client.SendPrinterCommand(context.Background(), "printer-a", command); err != nil {
+				t.Fatalf("SendPrinterCommand: %v", err)
+			}
+			if body == nil {
+				t.Fatal("POST /v1/printer-commands/send was not called")
+			}
+			if gotMethod != http.MethodPost {
+				t.Errorf("method = %q, want POST", gotMethod)
+			}
+			if gotPath != "/v1/printer-commands/send" {
+				t.Errorf("path = %q, want /v1/printer-commands/send", gotPath)
+			}
+			assertJSON(t, body, fmt.Sprintf(`{"ids":["printer-a"],"command":{"command":%q}}`, command))
+		})
+	}
+}
+
+func TestClientSetChamberLight(t *testing.T) {
+	cases := []struct {
+		name  string
+		on    bool
+		state string
+	}{
+		{name: "on", on: true, state: "on"},
+		{name: "off", on: false, state: "off"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMethod, gotPath string
+			var body []byte
+			_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				var err error
+				body, err = io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.WriteHeader(http.StatusOK)
+			})))
+
+			if err := client.SetChamberLight(context.Background(), "printer-a", tc.on); err != nil {
+				t.Fatalf("SetChamberLight: %v", err)
+			}
+			if body == nil {
+				t.Fatal("POST /v1/printer-commands/send was not called")
+			}
+			if gotMethod != http.MethodPost {
+				t.Errorf("method = %q, want POST", gotMethod)
+			}
+			if gotPath != "/v1/printer-commands/send" {
+				t.Errorf("path = %q, want /v1/printer-commands/send", gotPath)
+			}
+			want := fmt.Sprintf(`{"ids":["printer-a"],"command":{"command":"led-control","light":"chamber_light","state":%q}}`, tc.state)
+			assertJSON(t, body, want)
+		})
+	}
+}
+
 func TestClientResumePrintJob(t *testing.T) {
 	var gotMethod, gotPath string
 	var body []byte

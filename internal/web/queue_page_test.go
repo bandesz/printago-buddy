@@ -1196,6 +1196,10 @@ func (c *recordingClient) PausePrintJob(context.Context, string) error { return 
 
 func (c *recordingClient) ResumePrintJob(context.Context, string) error { return nil }
 
+func (c *recordingClient) SendPrinterCommand(context.Context, string, string) error { return nil }
+
+func (c *recordingClient) SetChamberLight(context.Context, string, bool) error { return nil }
+
 func (c *recordingClient) CancelPrintJob(_ context.Context, id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

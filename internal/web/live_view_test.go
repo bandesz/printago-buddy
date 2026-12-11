@@ -816,6 +816,10 @@ func (c *viewClient) ResumePrintJob(ctx context.Context, id string) error {
 	return nil
 }
 
+func (c *viewClient) SendPrinterCommand(context.Context, string, string) error { return nil }
+
+func (c *viewClient) SetChamberLight(context.Context, string, bool) error { return nil }
+
 func (c *viewClient) noteJobPost(ctx context.Context, name, id string, dst *[]jobPostCall) {
 	c.calls = append(c.calls, name)
 	call := jobPostCall{id: id}

@@ -313,6 +313,14 @@ func (s *Store) ResumePrintJob(ctx context.Context, jobID string) error {
 	return nil
 }
 
+func (s *Store) SendPrinterCommand(ctx context.Context, printerID, command string) error {
+	return s.inner.SendPrinterCommand(ctx, printerID, command)
+}
+
+func (s *Store) SetChamberLight(ctx context.Context, printerID string, on bool) error {
+	return s.inner.SetChamberLight(ctx, printerID, on)
+}
+
 // holdActiveStatus records status for an id already in the active map.
 // The caller does not hold s.mu. An id that is not active does not create a row.
 func (s *Store) holdActiveStatus(jobID, status string) {
