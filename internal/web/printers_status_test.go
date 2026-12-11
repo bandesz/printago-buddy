@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/web"
 )
 
@@ -212,6 +213,97 @@ func TestFormatTimeLeft(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFormatHeater(t *testing.T) {
+	tests := []struct {
+		name    string
+		heaters []realtime.Heater
+		want    []string
+	}{
+		{
+			name: "current and target",
+			heaters: []realtime.Heater{{
+				Kind: "nozzle", Index: 0,
+				Current: floatPtr(210.4), Target: floatPtr(220.5),
+			}},
+			want: []string{"Nozzle 210° / 221°"},
+		},
+		{
+			name: "current only",
+			heaters: []realtime.Heater{{
+				Kind: "nozzle", Index: 0,
+				Current: floatPtr(210.4),
+			}},
+			want: []string{"Nozzle 210°"},
+		},
+		{
+			name: "target only",
+			heaters: []realtime.Heater{{
+				Kind: "nozzle", Index: 0,
+				Target: floatPtr(220),
+			}},
+			want: []string{"Nozzle \u2014 / 220°"},
+		},
+		{
+			name: "labels stay in the given order",
+			heaters: []realtime.Heater{
+				{Kind: "chamber", Index: 2, Current: floatPtr(35), Target: floatPtr(40)},
+				{Kind: "nozzle", Index: 0},
+				{Kind: "bed", Index: 0, Current: floatPtr(60.4)},
+				{Kind: "chamber", Index: 0, Target: floatPtr(25)},
+				{Kind: "nozzle", Index: 1, Current: floatPtr(180)},
+				{Kind: "nozzle", Index: 2, Current: floatPtr(190), Target: floatPtr(200)},
+				{Kind: "bed", Index: 1, Target: floatPtr(70)},
+				{Kind: "chamber", Index: 1, Current: floatPtr(28.4)},
+				{Kind: "bed", Index: 2, Current: floatPtr(40.2)},
+			},
+			want: []string{
+				"Chamber 3 35° / 40°",
+				"Bed 60°",
+				"Chamber \u2014 / 25°",
+				"Nozzle 2 180°",
+				"Nozzle 3 190° / 200°",
+				"Bed 2 \u2014 / 70°",
+				"Chamber 2 28°",
+				"Bed 3 40°",
+			},
+		},
+		{
+			name: "zero is a reading",
+			heaters: []realtime.Heater{{
+				Kind: "bed", Index: 0,
+				Current: floatPtr(0), Target: floatPtr(0),
+			}},
+			want: []string{"Bed 0° / 0°"},
+		},
+		{
+			name: "degrees are not clamped",
+			heaters: []realtime.Heater{{
+				Kind: "nozzle", Index: 0,
+				Current: floatPtr(-0.6), Target: floatPtr(350.5),
+			}},
+			want: []string{"Nozzle -1° / 351°"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := web.FormatHeaters(tt.heaters)
+			if len(got) != len(tt.want) {
+				t.Fatalf("FormatHeaters() = %#v, want %#v", got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("FormatHeaters()[%d] = %q, want %q", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
 }
 
 func TestErrorOverlay(t *testing.T) {

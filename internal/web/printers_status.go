@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 )
 
 // Classify returns offline, error, running, ready, or unmatched.
@@ -107,4 +108,52 @@ func ErrorOverlay(job *printago.PrintJob, event *printago.TelemetryEvent) string
 		return *job.ErrorMessage
 	}
 	return "Error"
+}
+
+// FormatHeaters returns one line per heater that has a current or target
+// reading, in the given order. A heater with neither pointer is omitted.
+// Degrees are rounded to the nearest integer and are not clamped. Index 0
+// is Nozzle, Bed, or Chamber. A later index is that label, a space, and
+// the index plus one. Both readings are "210° / 221°". Current only is
+// "210°". Target only is "— / 220°".
+func FormatHeaters(heaters []realtime.Heater) []string {
+	var lines []string
+	for _, heater := range heaters {
+		if heater.Current == nil && heater.Target == nil {
+			continue
+		}
+		lines = append(lines, heaterLabel(heater.Kind, heater.Index)+" "+heaterTemps(heater.Current, heater.Target))
+	}
+	return lines
+}
+
+func heaterLabel(kind string, index int) string {
+	name := kind
+	switch kind {
+	case "nozzle":
+		name = "Nozzle"
+	case "bed":
+		name = "Bed"
+	case "chamber":
+		name = "Chamber"
+	}
+	if index == 0 {
+		return name
+	}
+	return fmt.Sprintf("%s %d", name, index+1)
+}
+
+func heaterTemps(current, target *float64) string {
+	switch {
+	case current != nil && target != nil:
+		return fmt.Sprintf("%d° / %d°", roundedDegrees(*current), roundedDegrees(*target))
+	case current != nil:
+		return fmt.Sprintf("%d°", roundedDegrees(*current))
+	default:
+		return fmt.Sprintf("— / %d°", roundedDegrees(*target))
+	}
+}
+
+func roundedDegrees(v float64) int {
+	return int(math.Round(v))
 }
