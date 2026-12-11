@@ -227,12 +227,20 @@ function fieldValue(form, name) {
 }
 
 function restoreReadyCheckbox(form) {
-    var ready = fieldValue(form, "ready");
-    if (ready !== "on" && ready !== "off") return;
+    restoreChoiceCheckbox(form, "ready");
+}
+
+function restoreStateCheckbox(form) {
+    restoreChoiceCheckbox(form, "state");
+}
+
+function restoreChoiceCheckbox(form, name) {
+    var value = fieldValue(form, name);
+    if (value !== "on" && value !== "off") return;
     var els = form.elements;
     for (var i = 0; i < els.length; i++) {
         if (String(els[i].type || "").toLowerCase() !== "checkbox") continue;
-        els[i].checked = ready === "off";
+        els[i].checked = value === "off";
         return;
     }
 }
@@ -261,6 +269,7 @@ document.onsubmit = function (ev) {
     if (form.__buddySending) return;
     form.__buddySending = true;
     var halfLife = fieldValue(form, "halfLife");
+    var inPanel = formInPrinterPanel(form);
     fetch(form.action, {
         method: "POST",
         headers: {
@@ -272,8 +281,9 @@ document.onsubmit = function (ev) {
         form.__buddySending = false;
         if (res.status === 422) {
             return res.text().then(function (text) {
-                if (formInPrinterPanel(form)) {
+                if (inPanel) {
                     setPrinterPanelError(text);
+                    restoreStateCheckbox(form);
                     return;
                 }
                 liveSetActionError(text);
@@ -281,7 +291,7 @@ document.onsubmit = function (ev) {
             });
         }
         if (res.status === 204) {
-            if (formInPrinterPanel(form)) {
+            if (inPanel) {
                 setPrinterPanelError("");
             } else {
                 liveSetActionError("");

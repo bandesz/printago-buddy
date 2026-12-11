@@ -59,6 +59,32 @@ const livePrintersPanelHTML = `<body data-live-page="printers" data-live-root="p
 	`<div id="printer-panel-body"></div>` +
 	`</div></div></body>`
 
+const livePrinterCommandForms = `<form method="POST" action="/printers/command"><input type="hidden" name="id" value="aaa"><input type="hidden" name="command" value="pause"><button type="submit" id="pause-print">Pause</button></form>` +
+	`<form method="POST" action="/printers/command"><input type="hidden" name="id" value="aaa"><input type="hidden" name="command" value="resume"><button type="submit" id="resume-print">Resume</button></form>` +
+	`<form method="POST" action="/printers/command" onsubmit="return confirm('Stop the printer?')"><input type="hidden" name="id" value="aaa"><input type="hidden" name="command" value="stop"><button type="submit" id="stop-print">Stop</button></form>` +
+	`<form method="POST" action="/printers/light"><input type="hidden" name="id" value="aaa"><input type="hidden" name="light" value="chamber"><input type="hidden" name="state" value="on"><label>Chamber<input id="light-chamber" type="checkbox"></label></form>`
+
+const livePrinterCommandPanelHTML = `<body data-live-page="printers" data-live-root="printers-live">` +
+	`<span id="live-status">Connecting…</span>` +
+	`<span id="data-status"></span>` +
+	`<div id="printers-live"><div id="printers">` +
+	`<article class="printer" id="printer-aaa" data-status="unmatched">` +
+	`<div class="printer-name">Alpha</div>` +
+	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on">` +
+	`<input id="ready-aaa" type="checkbox"></form>` +
+	`<template id="panel-aaa"><div id="printer-panel-title">Alpha</div><span class="status-badge">Unmatched</span>` +
+	livePrinterCommandForms +
+	`</template>` +
+	`</article>` +
+	`</div></div>` +
+	`<div id="printer-panel" hidden>` +
+	`<div id="printer-panel-backdrop"></div>` +
+	`<div role="dialog">` +
+	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-error"></div>` +
+	`<div id="printer-panel-body"></div>` +
+	`</div></div></body>`
+
 const liveJobControlForms = `<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="job-run"><button type="submit" id="pause-print">Pause</button></form>` +
 	`<form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="job-run"><button type="submit" id="resume-print" disabled>Resume</button></form>` +
 	`<form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="job-run"><button type="submit" id="stop-print">Stop</button></form>`
@@ -819,6 +845,103 @@ func TestPrintersPanelScript(t *testing.T) {
 		jsEqual(t, vm, "panelErrorText()", "keep me")
 		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error') ? 'yes' : 'no'", "yes")
 	})
+
+	t.Run("printer stop confirm", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterCommandPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `setConfirm(false)`)
+		jsRun(t, vm, `panelControlForm('stop-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "0")
+		jsEqual(t, vm, "confirmText()", "Stop the printer?")
+		jsEqual(t, vm, "panelErrorText()", "keep me")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "location.pathname", "/printers")
+
+		jsRun(t, vm, `setConfirm(false)`)
+		jsRun(t, vm, `panelControlForm('pause-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "fetchURL()", "/printers/command")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&command=pause")
+		jsEqual(t, vm, "confirmText()", "Stop the printer?")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `panelControlForm('stop-print').submit()`)
+		jsEqual(t, vm, "fetchCount()", "2")
+		jsEqual(t, vm, "fetchURL()", "/printers/command")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&command=stop")
+		jsEqual(t, vm, "confirmText()", "Stop the printer?")
+		jsEqual(t, vm, "panelHidden()", "no")
+		jsEqual(t, vm, "location.pathname", "/printers")
+	})
+
+	t.Run("chamber light rejected", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterCommandPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `liveSetActionError('ready stayed')`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-body').getElementById('light-chamber').checked = true`)
+		jsRun(t, vm, `panelControlForm('light-chamber').submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "fetchURL()", "/printers/light")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&light=chamber&state=on")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsRun(t, vm, `resolveFetch(422, 'Failed to set chamber light: rejected')`)
+		jsEqual(t, vm, "panelChamberChecked()", "no")
+		jsEqual(t, vm, "panelErrorText()", "Failed to set chamber light: rejected")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+
+		jsRun(t, vm, `var lightInputs = panelControlForm('light-chamber').elements; for (var i = 0; i < lightInputs.length; i++) { if (lightInputs[i].name === 'state') lightInputs[i].value = 'off'; }`)
+		jsRun(t, vm, `document.getElementById('printer-panel-body').getElementById('light-chamber').checked = false`)
+		jsRun(t, vm, `panelControlForm('light-chamber').submit()`)
+		jsEqual(t, vm, "fetchBody()", "id=aaa&light=chamber&state=off")
+		jsRun(t, vm, `resolveFetch(422, 'Failed to set chamber light: busy')`)
+		jsEqual(t, vm, "panelChamberChecked()", "yes")
+		jsEqual(t, vm, "panelErrorText()", "Failed to set chamber light: busy")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `var lightInputs = panelControlForm('light-chamber').elements; for (var i = 0; i < lightInputs.length; i++) { if (lightInputs[i].name === 'state') lightInputs[i].value = 'on'; }`)
+		jsRun(t, vm, `document.getElementById('printer-panel-body').getElementById('light-chamber').checked = true`)
+		jsRun(t, vm, `panelControlForm('light-chamber').submit()`)
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "panelChamberChecked()", "yes")
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+	})
+
+	t.Run("detached panel form", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterCommandPanelHTML)
+		jsRun(t, vm, `location.pathname = '/printers'`)
+		jsRun(t, vm, `liveSetActionError('ready stayed')`)
+		jsRun(t, vm, `click(document.querySelector('.printer-name'))`)
+		jsRun(t, vm, `document.getElementById('printer-panel-error').textContent = 'keep me'`)
+		jsRun(t, vm, `var sent = panelControlForm('pause-print'); sent.submit(); sent.remove();`)
+		jsRun(t, vm, `resolveFetch(422, 'Failed to pause printer: rejected')`)
+		jsEqual(t, vm, "panelErrorText()", "Failed to pause printer: rejected")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+
+		jsRun(t, vm, `var sent = panelControlForm('resume-print'); sent.submit(); sent.remove();`)
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "errorText()", "ready stayed")
+		jsEqual(t, vm, "panelHidden()", "no")
+	})
+
+	t.Run("queue has no panel", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
+		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
+		jsRun(t, vm, `resolveFetch(422, 'Invalid half-life: abc')`)
+		jsEqual(t, vm, "errorText()", "Invalid half-life: abc")
+		jsEqual(t, vm, "panelHidden()", "missing")
+		jsEqual(t, vm, "panelErrorText()", "")
+		jsEqual(t, vm, "halfLifeValue()", "2h")
+	})
 }
 
 func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
@@ -1487,6 +1610,12 @@ function panelBadge() {
 function panelErrorText() {
   var err = document.getElementById('printer-panel-error');
   return err ? err.textContent : '';
+}
+
+function panelChamberChecked() {
+  var body = document.getElementById('printer-panel-body');
+  var el = body && body.getElementById ? body.getElementById('light-chamber') : null;
+  return el && el.checked ? 'yes' : 'no';
 }
 
 function templateTitle(id) {

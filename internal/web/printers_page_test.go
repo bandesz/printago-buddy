@@ -1087,6 +1087,108 @@ func TestPrintersPageJobControls(t *testing.T) {
 	})
 }
 
+func TestPrintersPagePrinterControls(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		const id = "p-yes"
+		api := newAssignedClient(readyPrinter(id, "Ready Yes", true))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", "", "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
+		assertIdlePrinterCommands(t, page, id, false)
+	})
+
+	t.Run("unmatched", func(t *testing.T) {
+		const id = "p-idle"
+		api := newAssignedClient(readyPrinter(id, "Idle", true))
+		page := renderChamber(t, newPrintersServer(t, api), id, "off")
+		assertIdlePrinterCommands(t, page, id, false)
+	})
+
+	t.Run("offline", func(t *testing.T) {
+		const id = "p-off"
+		activeID := "job-printing"
+		api := newAssignedClient(printago.Printer{
+			ID:            id,
+			Name:          "Down",
+			IsOnline:      false,
+			PrintingJobID: &activeID,
+		})
+		api.activeJobs = []printago.PrintJob{{ID: activeID, Status: "printing", PartName: "Secret"}}
+		page := renderChamber(t, newPrintersServer(t, api), id, "on")
+		assertIdlePrinterCommands(t, page, id, true)
+	})
+
+	t.Run("printing", func(t *testing.T) {
+		page := renderJobChamber(t, "printing", nil, "on")
+		assertCurrentJobCommands(t, page, "p-run", "job-run", true, false, true)
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		page := renderJobChamber(t, "paused", nil, "off")
+		assertCurrentJobCommands(t, page, "p-run", "job-run", false, true, false)
+	})
+
+	t.Run("sending", func(t *testing.T) {
+		page := renderJobChamber(t, "sending-to-printer", nil, "lamp")
+		assertCurrentJobCommands(t, page, "p-run", "job-run", true, false, false)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		sample := &printago.PrintTelemetry{
+			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
+		}
+		page := renderJobChamber(t, "paused", sample, "")
+		assertCurrentJobCommands(t, page, "p-run", "job-run", false, false, false)
+	})
+}
+
+func renderChamber(t *testing.T, srv *Server, id, light string) string {
+	t.Helper()
+	if light != "" {
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {ChamberLight: light},
+			}
+		})
+	}
+	return renderPrinters(t, srv)
+}
+
+func renderJobChamber(t *testing.T, status string, sample *printago.PrintTelemetry, light string) string {
+	t.Helper()
+	api := newRunningClient(runningJob(status, "", ""), sample)
+	return renderChamber(t, newPrintersServer(t, api), "p-run", light)
+}
+
+func assertIdlePrinterCommands(t *testing.T, page, id string, chamberOn bool) {
+	t.Helper()
+	frag := panelTemplate(t, page, id)
+	assertPrinterCommand(t, frag, "pause-print", id, "pause", "")
+	assertPrinterCommand(t, frag, "resume-print", id, "resume", "")
+	assertPrinterCommand(t, frag, "stop-print", id, "stop", "return confirm('Stop the printer?')")
+	assertNoJobActions(t, frag)
+	assertNoPanelControls(t, page)
+	assertChamberCheckbox(t, page, id, chamberOn)
+}
+
+func assertCurrentJobCommands(t *testing.T, page, id, jobID string, pauseOn, resumeOn, chamberOn bool) {
+	t.Helper()
+	frag := panelTemplate(t, page, id)
+	assertJobActions(t, frag, jobID, pauseOn, resumeOn)
+	if strings.Contains(frag, `action="/printers/command"`) {
+		t.Fatalf("current job posts /printers/command:\n%s", frag)
+	}
+	assertNoPanelControls(t, page)
+	assertChamberCheckbox(t, page, id, chamberOn)
+}
+
+func assertPrinterCommand(t *testing.T, frag, controlID, printerID, command, onsubmit string) {
+	t.Helper()
+	assertJobAction(t, frag, controlID, "/printers/command", printerID, true, onsubmit)
+	if got := hiddenInput(t, formAroundID(t, frag, controlID), "command"); got != command {
+		t.Fatalf("#%s command = %s, want %s", controlID, got, command)
+	}
+}
+
 func runningPanel(t *testing.T, status string) string {
 	t.Helper()
 	api := newRunningClient(runningJob(status, "", ""), nil)
@@ -1136,11 +1238,6 @@ func assertNoJobActions(t *testing.T, frag string) {
 	for _, action := range []string{"/printers/jobs/pause", "/printers/jobs/resume", "/printers/jobs/cancel"} {
 		if strings.Contains(frag, `action="`+action+`"`) {
 			t.Fatalf("fragment posts %s:\n%s", action, frag)
-		}
-	}
-	for _, id := range []string{"pause-print", "resume-print", "stop-print"} {
-		if strings.Contains(frag, `id="`+id+`"`) {
-			t.Fatalf("#%s is present:\n%s", id, frag)
 		}
 	}
 }
@@ -1287,12 +1384,36 @@ func assertNoPanelProgress(t *testing.T, frag string) {
 
 func assertNoPanelControls(t *testing.T, page string) {
 	t.Helper()
-	if strings.Contains(page, `action="/printers/command"`) {
-		t.Fatalf("printer command control is present:\n%s", page)
-	}
 	if strings.Contains(page, ">Work<") {
 		t.Fatalf("a control labeled Work is present:\n%s", page)
 	}
+	rest := page
+	for {
+		const marker = `<template id="panel-`
+		at := strings.Index(rest, marker)
+		if at < 0 {
+			return
+		}
+		rest = rest[at+len(marker):]
+		end := strings.Index(rest, "</template>")
+		if end < 0 {
+			t.Fatalf("panel template is not closed:\n%s", page)
+		}
+		frag := rest[:end]
+		rest = rest[end+len("</template>"):]
+		if currentJobFragment(frag) && strings.Contains(frag, `action="/printers/command"`) {
+			t.Fatalf("printer command control is present:\n%s", frag)
+		}
+	}
+}
+
+func currentJobFragment(frag string) bool {
+	for _, word := range []string{"Printing", "Paused", "Sending", "Error"} {
+		if strings.Contains(frag, `<span class="status-badge">`+word+`</span>`) {
+			return true
+		}
+	}
+	return false
 }
 
 func exactIDIndex(page, id string) int {

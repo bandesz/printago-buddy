@@ -20,6 +20,8 @@
 
 {{define "job-actions"}}<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="stop-print">Stop</button></form>{{end}}
 
+{{define "printer-commands"}}<form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="pause"><button type="submit" id="pause-print">Pause</button></form><form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="resume"><button type="submit" id="resume-print">Resume</button></form><form method="POST" action="/printers/command" onsubmit="return confirm('Stop the printer?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="stop"><button type="submit" id="stop-print">Stop</button></form>{{end}}
+
 {{define "panel-fragment"}}<template id="panel-{{.ID}}">
 <div id="printer-panel-title">{{.Name}}</div>
 <span class="status-badge">{{.Badge}}</span>
@@ -32,7 +34,7 @@
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
 {{if .Overlay}}<div id="panel-job-error">{{.Overlay}}</div>{{end}}
 {{end}}
-{{if .JobID}}{{template "job-actions" .}}{{end}}
+{{if .JobID}}{{template "job-actions" .}}{{else}}{{template "printer-commands" .}}{{end}}
 {{template "chamber-light" .}}
 </template>{{end}}
 
