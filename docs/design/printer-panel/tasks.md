@@ -60,7 +60,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: display text, notify interval
 
 ### Task 2.2: Heater text
-**Status:** in progress
+**Status:** done — `1a86047`
 - Files: Modify `internal/web/printers_status.go`, Test `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -69,7 +69,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: HTML
 
 ### Task 2.3: Panel fragment
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 3 steps 2–7
