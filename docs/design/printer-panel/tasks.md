@@ -20,7 +20,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 **Scope:** Badge text on every card. Error overlay moves to the bottom of the thumbnail. Excludes: the panel, posts, temperatures.
 
 ### Task 1.1: Badge words
-**Status:** in progress
+**Status:** done — `5493531`
 - Files: Modify `internal/web/printers_status.go`, Test `internal/web/printers_status_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -29,7 +29,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: template, overlay CSS
 
 ### Task 1.2: Badge on the card
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 1
