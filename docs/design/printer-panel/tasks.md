@@ -100,7 +100,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 **Scope:** Job posts and the buttons that show when a current job exists. Excludes: printer commands and the chamber light.
 
 ### Task 3.1: Pause and resume client methods
-**Status:** in progress
+**Status:** done — `1478a10`
 - Files: Modify `internal/printago/client.go`, `internal/printago/store.go`, `internal/printago/client_test.go`, and every `CancelPrintJob` fake (`internal/web/live_view_test.go`, `internal/web/queue_page_test.go`, `internal/printago/store_test.go`, `internal/smartqueue/scheduler_test.go`, `internal/smartqueue/scheduler_pass_test.go`, `internal/jobs/filament_tagger_test.go`)
 - TDD: yes
 - UI flow: N/A
@@ -109,7 +109,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: status hold, HTTP routes
 
 ### Task 3.2: Job status hold
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/printago/store.go`, Test `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4 step 3, Flow 5 step 3
