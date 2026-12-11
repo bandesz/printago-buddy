@@ -696,6 +696,177 @@ func TestPrintersPageOffline(t *testing.T) {
 	assertNoGroupMatching(t, api)
 }
 
+func TestPrintersPageBadge(t *testing.T) {
+	const buildURI = "https://cdn.example/badge.png"
+
+	t.Run("printing", func(t *testing.T) {
+		api := newRunningClient(runningJob("printing", buildURI, ""), nil)
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertPrinterBadge(t, page, "p-run", "Runner", "Printing", "running")
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		api := newRunningClient(runningJob("paused", buildURI, ""), nil)
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertPrinterBadge(t, page, "p-run", "Runner", "Paused", "running")
+	})
+
+	t.Run("sending", func(t *testing.T) {
+		api := newRunningClient(runningJob("sending-to-printer", buildURI, ""), nil)
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertPrinterBadge(t, page, "p-run", "Runner", "Sending", "running")
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		const id = "p-yes"
+		api := newAssignedClient(readyPrinter(id, "Ready Yes", true))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", buildURI, "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
+		assertPrinterBadge(t, page, id, "Ready Yes", "Ready", "ready")
+	})
+
+	t.Run("unmatched", func(t *testing.T) {
+		const id = "p-idle"
+		api := newAssignedClient(readyPrinter(id, "Idle", false))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-other", buildURI, "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-other", "p-other"))))
+		assertPrinterBadge(t, page, id, "Idle", "Unmatched", "unmatched")
+	})
+
+	t.Run("offline", func(t *testing.T) {
+		const id = "p-off"
+		jobID := "job-printing"
+		api := newAssignedClient(printago.Printer{
+			ID:             id,
+			Name:           "Down",
+			IsOnline:       false,
+			ConfirmedReady: true,
+			PrintingJobID:  &jobID,
+		})
+		api.activeJobs = []printago.PrintJob{{
+			ID:     jobID,
+			Status: "printing",
+		}}
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", buildURI, "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-pending", id))))
+		assertPrinterBadge(t, page, id, "Down", "Offline", "offline")
+	})
+
+	t.Run("error", func(t *testing.T) {
+		job := runningJob("paused", buildURI, "")
+		api := newRunningClient(job, &printago.PrintTelemetry{
+			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
+		})
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertPrinterBadge(t, page, "p-run", "Runner", "Error", "error")
+	})
+
+	t.Run("degraded running", func(t *testing.T) {
+		runJob := "job-run"
+		api := newAssignedClient(
+			printago.Printer{ID: "p-off", Name: "Down", IsOnline: false},
+			printago.Printer{ID: "p-idle", Name: "Idle", IsOnline: true},
+			printago.Printer{ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob},
+		)
+		api.jobsErr = errors.New("disk full")
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertPrinterBadge(t, page, "p-run", "Runner", "Running", "running")
+		assertPrinterBadge(t, page, "p-off", "Down", "Offline", "offline")
+		assertPrinterBadge(t, page, "p-idle", "Idle", "Unmatched", "unmatched")
+		running := articleByID(t, page, "printer-p-run")
+		if strings.Contains(running, "job-thumbnail") || strings.Contains(running, "Printing") {
+			t.Fatalf("degraded running card showed a job word or thumbnail:\n%s", running)
+		}
+	})
+}
+
+func assertPrinterBadge(t *testing.T, pageHTML, id, name, word, status string) {
+	t.Helper()
+	var article string
+	switch status {
+	case "running":
+		article = assertRunningBlock(t, pageHTML, id)
+	case "offline":
+		article = assertStatusBlock(t, pageHTML, id, status, "#94a3b8")
+	case "error":
+		article = assertStatusBlock(t, pageHTML, id, status, "#dc2626")
+	case "ready":
+		article = assertStatusBlock(t, pageHTML, id, status, "#16a34a")
+	case "unmatched":
+		article = assertStatusBlock(t, pageHTML, id, status, "#ea580c")
+	default:
+		t.Fatalf("status %q", status)
+	}
+	head := `<div class="printer-head"><div class="printer-name">` + html.EscapeString(name) + `</div><span class="status-badge">` + html.EscapeString(word) + `</span></div>`
+	if !strings.Contains(article, head) {
+		t.Fatalf("#printer-%s = %s, want %s", id, article, head)
+	}
+	if strings.Index(article, `class="status-badge"`) > strings.Index(article, `id="ready-`+id+`"`) {
+		t.Fatalf("#printer-%s badge is not left of #ready-%s:\n%s", id, id, article)
+	}
+	if status != "running" {
+		tag := readyInput(t, article, id)
+		if strings.Contains(tag, "disabled") {
+			t.Fatalf("#ready-%s = %s, want enabled when data-status is %s", id, tag, status)
+		}
+	}
+	assertBadgeChrome(t, pageHTML)
+}
+
+func assertBadgeChrome(t *testing.T, pageHTML string) {
+	t.Helper()
+	card := cssRule(t, pageHTML, "article.printer {")
+	for _, want := range []string{"width: 240px", "height: 320px"} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("article.printer = %s, want %s", card, want)
+		}
+	}
+	name := cssRule(t, pageHTML, ".printer-name {")
+	for _, want := range []string{
+		"flex: 1",
+		"min-width: 0",
+		"white-space: nowrap",
+		"overflow: hidden",
+		"text-overflow: ellipsis",
+	} {
+		if !strings.Contains(name, want) {
+			t.Fatalf(".printer-name = %s, want %s", name, want)
+		}
+	}
+	head := cssRule(t, pageHTML, ".printer-head {")
+	for _, want := range []string{"display: flex", "padding: 12px 36px 8px 12px"} {
+		if !strings.Contains(head, want) {
+			t.Fatalf(".printer-head = %s, want %s", head, want)
+		}
+	}
+	badge := cssRule(t, pageHTML, ".status-badge {")
+	if !strings.Contains(badge, "flex-shrink: 0") || strings.Contains(badge, "position: absolute") {
+		t.Fatalf(".status-badge = %s, want a flex item to the left of the checkbox", badge)
+	}
+	box := cssRule(t, pageHTML, `article.printer input[type="checkbox"] {`)
+	if !strings.Contains(box, "position: absolute") || !strings.Contains(box, "right: 12px") {
+		t.Fatalf("ready checkbox = %s, want absolute at the right", box)
+	}
+	bar := cssRule(t, pageHTML, "article.printer.status-running::before {")
+	if !strings.Contains(bar, "#2563eb") {
+		t.Fatalf("running bar = %s, want #2563eb", bar)
+	}
+}
+
+func cssRule(t *testing.T, pageHTML, selector string) string {
+	t.Helper()
+	i := strings.Index(pageHTML, selector)
+	if i < 0 {
+		t.Fatalf("css rule %s missing:\n%s", selector, pageHTML)
+	}
+	rest := pageHTML[i:]
+	end := strings.Index(rest, "}")
+	if end < 0 {
+		t.Fatalf("css rule %s is not closed:\n%s", selector, pageHTML)
+	}
+	return rest[:end+1]
+}
+
 func TestPrintersPageErrorOverlay(t *testing.T) {
 	const (
 		printerID = "p-run"

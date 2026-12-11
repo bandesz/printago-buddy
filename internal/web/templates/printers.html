@@ -14,6 +14,8 @@
 
 {{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><input id="ready-{{.ID}}" type="checkbox"{{if eq .Status "running"}} disabled{{else}} onchange="this.form.submit()"{{end}}{{if .ReadyChecked}} checked{{end}}></form>{{end}}
 
+{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span></div>{{end}}
+
 {{define "content"}}
 <style>
     h1 { font-size: 22px; font-weight: 700; }
@@ -44,7 +46,9 @@
     article.printer.status-unmatched::before { background: #ea580c; }
     article.printer.status-offline::before { background: #94a3b8; }
     article.printer.status-error::before { background: #dc2626; }
-    .printer-name { color: #0f172a; font-weight: 700; padding: 12px 36px 8px 12px; }
+    .printer-head { display: flex; align-items: center; gap: 8px; padding: 12px 36px 8px 12px; }
+    .printer-name { flex: 1; min-width: 0; color: #0f172a; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status-badge { flex-shrink: 0; }
     article.printer input[type="checkbox"] { position: absolute; top: 16px; right: 12px; }
     article.printer input[type="checkbox"]:disabled { opacity: 0.45; }
     .job-thumbnail, .job-thumbnail-placeholder {
@@ -117,7 +121,7 @@
 {{range .Printers}}
 {{if eq .Status "running"}}
 <article class="printer status-running" id="printer-{{.ID}}" data-status="running">
-<div class="printer-name">{{.Name}}</div>
+{{template "printer-head" .}}
 {{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
@@ -126,14 +130,14 @@
 </article>
 {{else if eq .Status "ready"}}
 <article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
-<div class="printer-name">{{.Name}}</div>
+{{template "printer-head" .}}
 {{template "ready-toggle" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 </article>
 {{else if eq .Status "error"}}
 <article class="printer status-error" id="printer-{{.ID}}" data-status="error">
-<div class="printer-name">{{.Name}}</div>
+{{template "printer-head" .}}
 {{template "ready-toggle" .}}
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
@@ -143,11 +147,11 @@
 </article>
 {{else if or (eq .Status "unmatched") (eq .Status "offline")}}
 <article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
-<div class="printer-name">{{.Name}}</div>
+{{template "printer-head" .}}
 {{template "ready-toggle" .}}
 </article>
 {{else}}
-<article class="printer" id="printer-{{.ID}}"><div class="printer-name">{{.Name}}</div></article>
+<article class="printer" id="printer-{{.ID}}">{{template "printer-head" .}}</article>
 {{end}}
 {{end}}
 </div>

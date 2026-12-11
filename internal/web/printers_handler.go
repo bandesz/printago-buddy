@@ -43,6 +43,7 @@ type printerCard struct {
 	Progress        string
 	TimeLeft        string
 	Overlay         string
+	Badge           string
 }
 
 // readyConfirmKey marks the refresh started by a successful ready post.
@@ -347,6 +348,7 @@ func degradedPrinterCards(printers []printago.Printer) []printerCard {
 			ID:           printer.ID,
 			Name:         printer.Name,
 			Status:       status,
+			Badge:        BadgeText(status, ""),
 			ReadyChecked: printer.ConfirmedReady,
 		})
 	}
@@ -371,6 +373,11 @@ func (s *Server) printerCard(
 		}
 	}
 	card.Status = Classify(printer.IsOnline, current, sample.Event, next)
+	jobStatus := ""
+	if current != nil {
+		jobStatus = current.Status
+	}
+	card.Badge = BadgeText(card.Status, jobStatus)
 	switch card.Status {
 	case "running":
 		card.ShowPlaceholder = true
