@@ -16,7 +16,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 | Job status hold | `TestStorePausePrintJobHold` |
 
 ## Batch 1: Badge and error line
-**Status:** in progress
+**Status:** done
 **Scope:** Badge text on every card. Error overlay moves to the bottom of the thumbnail. Excludes: the panel, posts, temperatures.
 
 ### Task 1.1: Badge words
@@ -38,7 +38,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: overlay position, panel
 
 ### Task 1.3: Error overlay on the bottom
-**Status:** in progress
+**Status:** done — `b94f79f`
 - Files: Modify `internal/web/templates/printers.html`, Test `internal/web/printers_page_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 2
@@ -47,11 +47,11 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel error text
 
 ## Batch 2: Printer panel
-**Status:** pending
+**Status:** in progress
 **Scope:** Dialog, fragment, temperatures, open and close, 5 second stat notify. Excludes: pause, resume, stop, and the light post.
 
 ### Task 2.1: Parse heaters and chamber light
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/realtime/session.go`, Test `internal/realtime/session_test.go`
 - TDD: yes
 - UI flow: N/A
