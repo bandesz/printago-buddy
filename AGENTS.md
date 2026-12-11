@@ -29,6 +29,8 @@ All requests are authenticated with `Authorization: ApiKey <key>` and scoped to 
 | `PATCH` | `/v1/printers/confirm-ready` | `printer.ready` | `ConfirmPrinterReady` |
 | `GET` | `/v1/print-jobs` | `queue.view` | `GetPrintJobs` |
 | `GET` | `/v1/part-material-assignments` | `part.view` | `GetPartMaterialAssignments` |
+| `PATCH` | `/v1/print-jobs/pause` | `queue.manage` | `PausePrintJob` |
+| `PATCH` | `/v1/print-jobs/resume` | `queue.manage` | `ResumePrintJob` |
 | `PATCH` | `/v1/print-jobs/cancel` | `queue.manage` | `CancelPrintJob` |
 | `PATCH` | `/v1/print-jobs/move-to-queue-front` | `queue.override` | `PrioritizePrintJob` |
 | `PATCH` | `/v1/print-jobs/{id}` | `job.edit.all` | `UpdatePrintJobTags` |
@@ -85,12 +87,12 @@ The process exits immediately on startup if either required variable is missing.
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`. `Enable` and `Disable` save the desired switch and update matching settings before returning; tag writes run on the following pass
 - `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
-  - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `SetPrintJobUserTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)
+  - `client.go` — `Client` with methods `GetPrinters`, `GetPrinterSlots`, `GetMaterials`, `GetMaterialVariants`, `UpdatePrinterTags`, `GetPrintJobs`, `GetPartMaterialAssignments`, `CancelPrintJob`, `PausePrintJob`, `ResumePrintJob`, `PrioritizePrintJob`, `GetStoreSettings`, `UpdateStoreSettings`, `UpdatePrintJobTags`, `SetPrintJobUserTags`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`; also exports `ClientInterface` (used for dependency injection in jobs, the scheduler, and the web server)
   - `store.go` — `printago.Store` is the reader for printers, slots, materials, variants, part assignments, and print jobs. Entity MQTT messages update that store. A failed refresh keeps the last copy. Write and action methods (`UpdatePrinterTags`, `PrioritizePrintJob`, `UpdatePrintJobTags`, `SetPrintJobUserTags`, `GetStoreSettings`, `UpdateStoreSettings`, `GroupMatching`, `MatchingTroubleshoot`, `RunQueue`) are forwarded to the REST client. `CancelPrintJob` calls the REST client and drops that job from the store when the call succeeds
 - `internal/jobs/` — cron job implementations
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI
-  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `GET /printers`, `POST /printers/ready`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`. `/queue` shows `Data is stale` in `#data-status` when a clock is past its interval; the stale line also counts active jobs after their first success, and telemetry age does not. `GET /printers` reads the store and subscribes with `GET /live?page=printers`
+  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `GET /printers`, `POST /printers/ready`, `POST /printers/jobs/pause`, `POST /printers/jobs/resume`, `POST /printers/jobs/cancel`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`. The three job posts call `PausePrintJob`, `ResumePrintJob`, and `CancelPrintJob` and require `queue.manage`. `POST /cancel-job` still belongs to the queue page. `/queue` shows `Data is stale` in `#data-status` when a clock is past its interval; the stale line also counts active jobs after their first success, and telemetry age does not. `GET /printers` reads the store and subscribes with `GET /live?page=printers`
   - `handlers.go` — request handlers; `BuildQueueView` reads jobs, printers, slots, materials, and variants in order and stops at the first error (part assignments stay concurrent), then renders the queue page
   - `matcher.go` — `RankPrinters`; ranks printers by filament compatibility for a given job's `PartMaterialAssignment` list
   - `templates/` — embedded HTML templates

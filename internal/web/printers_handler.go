@@ -139,6 +139,50 @@ func (s *Server) handlePrinterReady(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handlePausePrintJob(w http.ResponseWriter, r *http.Request) {
+	s.postPrinterJob(w, r, s.client.PausePrintJob, "Failed to pause print: ", "web: failed to pause print")
+}
+
+func (s *Server) handleResumePrintJob(w http.ResponseWriter, r *http.Request) {
+	s.postPrinterJob(w, r, s.client.ResumePrintJob, "Failed to resume print: ", "web: failed to resume print")
+}
+
+func (s *Server) handleCancelPrintFromPanel(w http.ResponseWriter, r *http.Request) {
+	s.postPrinterJob(w, r, s.client.CancelPrintJob, "Failed to cancel print: ", "web: failed to cancel print")
+}
+
+func (s *Server) postPrinterJob(w http.ResponseWriter, r *http.Request, act func(context.Context, string) error, failText, logMsg string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	jobID := r.FormValue("id")
+	if !validJobID.MatchString(jobID) {
+		redirectPrinters(w, r, "invalid job id")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := act(ctx, jobID); err != nil {
+		slog.Error(logMsg, "job", jobID, "error", err) //nolint:gosec // job id is validated against ^[a-z0-9]{24}$ above
+		redirectPrinters(w, r, failText+err.Error())
+		return
+	}
+	redirectPrinters(w, r, "")
+	if s.hub != nil {
+		go func() { //nolint:gosec // G118: request context is already done; a child stores a false load error and drops open sockets
+			refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s.hub.Refresh(refreshCtx)
+		}()
+	}
+}
+
 func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) {
 	if inlinePost(r) {
 		writeInline(w, errorText)

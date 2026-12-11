@@ -2163,63 +2163,12 @@ func (w *commitWriter) WriteHeader(status int) {
 
 func postPrinterReady(t *testing.T, srv *Server, form url.Values, inline bool, obs *readyRefreshObs) *httptest.ResponseRecorder {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/printers/ready", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if inline {
-		req.Header.Set("X-Buddy-Inline", "1")
-	}
-	rec := httptest.NewRecorder()
-	var w http.ResponseWriter = rec
-	if obs != nil {
-		w = &commitWriter{ResponseWriter: rec, onCommit: func() {
-			obs.markCommitted()
-			cancel()
-		}}
-	}
-	srv.routes().ServeHTTP(w, req)
-	return rec
+	return postPrinterAction(t, srv, "/printers/ready", form, inline, obs)
 }
 
 func assertReadyPostRefreshes(t *testing.T, srv *Server, api *viewClient, form url.Values, inline bool, want func(*httptest.ResponseRecorder)) {
 	t.Helper()
-	obs := armReadyRefresh(api, srv, true)
-	var once sync.Once
-	release := func() { once.Do(func() { close(obs.release) }) }
-	t.Cleanup(release)
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- postPrinterReady(t, srv, form, inline, obs)
-	}()
-	select {
-	case <-obs.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("successful post did not call Hub.Refresh")
-	}
-	select {
-	case rec := <-done:
-		want(rec)
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("ready handler waited for Hub.Refresh")
-	}
-	obs.mu.Lock()
-	early := obs.early
-	ctx := obs.ctx
-	obs.mu.Unlock()
-	if early {
-		t.Fatal("Hub.Refresh ran before the response status was written")
-	}
-	assertAboutTenSeconds(t, ctx)
-	if err := ctx.Err(); err != nil {
-		t.Fatalf("refresh context = %v, want a live background context", err)
-	}
-	release()
-	select {
-	case <-obs.second:
-	case <-time.After(2 * time.Second):
-		t.Fatal("refresh did not read print jobs for the printers view")
-	}
+	assertPrinterPostRefreshes(t, srv, api, "/printers/ready", form, inline, want)
 }
 
 func assertAboutTenSeconds(t *testing.T, ctx context.Context) {
@@ -2247,6 +2196,259 @@ func renderPrintersURL(t *testing.T, srv *Server, rawURL string) string {
 		t.Fatalf("GET %s status = %d, body:\n%s", rawURL, rec.Code, rec.Body.String())
 	}
 	return rec.Body.String()
+}
+
+const panelJobID = "aaaaaaaaaaaaaaaaaaaaaaaa"
+
+type printerJobRoute struct {
+	path      string
+	start     string
+	wantBadge string
+	failText  string
+	calls     func(*viewClient) []jobPostCall
+	setErr    func(*viewClient, error)
+}
+
+func TestPrintersPauseJob(t *testing.T) {
+	testPrinterJobRoute(t, printerJobRoute{
+		path:      "/printers/jobs/pause",
+		start:     "printing",
+		wantBadge: "Paused",
+		failText:  "Failed to pause print: ",
+		calls:     func(api *viewClient) []jobPostCall { return api.pauseCallList() },
+		setErr:    func(api *viewClient, err error) { api.pauseErr = err },
+	})
+}
+
+func TestPrintersResumeJob(t *testing.T) {
+	testPrinterJobRoute(t, printerJobRoute{
+		path:     "/printers/jobs/resume",
+		start:    "paused",
+		failText: "Failed to resume print: ",
+		calls:    func(api *viewClient) []jobPostCall { return api.resumeCallList() },
+		setErr:   func(api *viewClient, err error) { api.resumeErr = err },
+	})
+}
+
+func TestPrintersCancelFromPanel(t *testing.T) {
+	testPrinterJobRoute(t, printerJobRoute{
+		path:     "/printers/jobs/cancel",
+		start:    "printing",
+		failText: "Failed to cancel print: ",
+		calls:    func(api *viewClient) []jobPostCall { return api.cancelCallList() },
+		setErr:   func(api *viewClient, err error) { api.cancelErr = err },
+	})
+}
+
+func testPrinterJobRoute(t *testing.T, route printerJobRoute) {
+	t.Helper()
+	startBadge := panelBadgeWord(t, route.start)
+
+	t.Run("inline", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		assertPanelBadge(t, srv, startBadge)
+		assertPrinterJobRefreshes(t, srv, api, route.path, true, func(rec *httptest.ResponseRecorder) {
+			assertNoContent(t, rec)
+		})
+		assertJobPostCall(t, route.calls(api), panelJobID)
+		word := startBadge
+		if route.wantBadge != "" {
+			word = route.wantBadge
+		}
+		assertPanelBadge(t, srv, word)
+	})
+
+	t.Run("without header", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		assertPrinterJobRefreshes(t, srv, api, route.path, false, func(rec *httptest.ResponseRecorder) {
+			assertSeeOther(t, rec, "/printers")
+		})
+		assertJobPostCall(t, route.calls(api), panelJobID)
+		word := startBadge
+		if route.wantBadge != "" {
+			word = route.wantBadge
+		}
+		assertPanelBadge(t, srv, word)
+	})
+
+	t.Run("printago error", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		route.setErr(api, errors.New("disk full"))
+		assertPanelBadge(t, srv, startBadge)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, route.path, url.Values{"id": {panelJobID}}, true, obs)
+		assertUnprocessable(t, rec, route.failText+"disk full")
+		obs.assertQuiet(t)
+		assertJobPostCall(t, route.calls(api), panelJobID)
+		assertPanelBadge(t, srv, startBadge)
+	})
+
+	t.Run("printago error without header", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		route.setErr(api, errors.New("disk full"))
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, route.path, url.Values{"id": {panelJobID}}, false, obs)
+		assertSeeOther(t, rec, printersErrorLocation(route.failText+"disk full"))
+		obs.assertQuiet(t)
+		assertJobPostCall(t, route.calls(api), panelJobID)
+		assertPanelBadge(t, srv, startBadge)
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, route.path, url.Values{"id": {"nope"}}, true, obs)
+		assertUnprocessable(t, rec, "invalid job id")
+		obs.assertQuiet(t)
+		if calls := route.calls(api); len(calls) != 0 {
+			t.Fatalf("job post = %+v, want no call", calls)
+		}
+		assertPanelBadge(t, srv, startBadge)
+	})
+
+	t.Run("invalid id without header", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, route.path, url.Values{"id": {"nope"}}, false, obs)
+		assertSeeOther(t, rec, "/printers?error=invalid%20job%20id")
+		obs.assertQuiet(t)
+		if calls := route.calls(api); len(calls) != 0 {
+			t.Fatalf("job post = %+v, want no call", calls)
+		}
+		assertPanelBadge(t, srv, startBadge)
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		api, srv := newPanelJobServer(t, route.start)
+		for _, inline := range []bool{false, true} {
+			rec := postRaw(t, srv, http.MethodGet, route.path, "", "", inline)
+			assertStatusText(t, rec, http.StatusMethodNotAllowed, "method not allowed")
+			rec = postRaw(t, srv, http.MethodPost, route.path, strings.Repeat("x", 1025), "application/x-www-form-urlencoded", inline)
+			assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+			rec = postRaw(t, srv, http.MethodPost, route.path, "id=%zz", "application/x-www-form-urlencoded", inline)
+			assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+		}
+		if calls := route.calls(api); len(calls) != 0 {
+			t.Fatalf("job post = %+v, want no call", calls)
+		}
+		assertPanelBadge(t, srv, startBadge)
+	})
+}
+
+func panelBadgeWord(t *testing.T, status string) string {
+	t.Helper()
+	switch status {
+	case "printing":
+		return "Printing"
+	case "paused":
+		return "Paused"
+	case "sending-to-printer":
+		return "Sending"
+	default:
+		t.Fatalf("status %q", status)
+		return ""
+	}
+}
+
+func printersErrorLocation(text string) string {
+	return "/printers?error=" + strings.ReplaceAll(url.QueryEscape(text), "+", "%20")
+}
+
+func newPanelJobServer(t *testing.T, status string) (*viewClient, *Server) {
+	t.Helper()
+	jobID := panelJobID
+	api := &viewClient{
+		printers: []printago.Printer{{
+			ID:            "p-run",
+			Name:          "Runner",
+			IsOnline:      true,
+			PrintingJobID: &jobID,
+		}},
+		activeJobs: []printago.PrintJob{{
+			ID:     jobID,
+			Status: status,
+		}},
+	}
+	return api, newPrintersServer(t, api)
+}
+
+func assertPanelBadge(t *testing.T, srv *Server, word string) {
+	t.Helper()
+	assertPrinterBadge(t, renderPrinters(t, srv), "p-run", "Runner", word, "running")
+}
+
+func assertJobPostCall(t *testing.T, calls []jobPostCall, id string) {
+	t.Helper()
+	if len(calls) != 1 || calls[0].id != id {
+		t.Fatalf("job post = %+v, want one call for %s", calls, id)
+	}
+	assertAboutTenSecondsDuration(t, calls[0].limit, calls[0].limited)
+}
+
+func postPrinterAction(t *testing.T, srv *Server, path string, form url.Values, inline bool, obs *readyRefreshObs) *httptest.ResponseRecorder {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if inline {
+		req.Header.Set("X-Buddy-Inline", "1")
+	}
+	rec := httptest.NewRecorder()
+	var w http.ResponseWriter = rec
+	if obs != nil {
+		w = &commitWriter{ResponseWriter: rec, onCommit: func() {
+			obs.markCommitted()
+			cancel()
+		}}
+	}
+	srv.routes().ServeHTTP(w, req)
+	return rec
+}
+
+func assertPrinterJobRefreshes(t *testing.T, srv *Server, api *viewClient, path string, inline bool, want func(*httptest.ResponseRecorder)) {
+	t.Helper()
+	assertPrinterPostRefreshes(t, srv, api, path, url.Values{"id": {panelJobID}}, inline, want)
+}
+
+func assertPrinterPostRefreshes(t *testing.T, srv *Server, api *viewClient, path string, form url.Values, inline bool, want func(*httptest.ResponseRecorder)) {
+	t.Helper()
+	obs := armReadyRefresh(api, srv, true)
+	var once sync.Once
+	release := func() { once.Do(func() { close(obs.release) }) }
+	t.Cleanup(release)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postPrinterAction(t, srv, path, form, inline, obs)
+	}()
+	select {
+	case <-obs.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("successful post did not call Hub.Refresh")
+	}
+	select {
+	case rec := <-done:
+		want(rec)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("handler waited for Hub.Refresh")
+	}
+	obs.mu.Lock()
+	early := obs.early
+	ctx := obs.ctx
+	obs.mu.Unlock()
+	if early {
+		t.Fatal("Hub.Refresh ran before the response status was written")
+	}
+	assertAboutTenSeconds(t, ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("refresh context = %v, want a live background context", err)
+	}
+	release()
+	select {
+	case <-obs.second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not read print jobs for the printers view")
+	}
 }
 
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {

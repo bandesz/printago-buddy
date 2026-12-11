@@ -599,9 +599,23 @@ type viewClient struct {
 	troubleIDs   []string
 	readyErr     error
 	readyCalls   []printerReadyCall
+	pauseErr     error
+	resumeErr    error
+	cancelErr    error
+	pauseCalls   []jobPostCall
+	resumeCalls  []jobPostCall
+	cancelCalls  []jobPostCall
 	onJobs       func(context.Context)
 	onActive     func(context.Context)
 	onGroup      func(context.Context)
+}
+
+// jobPostCall is one pause, resume, or cancel invocation.
+// limit is the remaining deadline when the call started.
+type jobPostCall struct {
+	id      string
+	limit   time.Duration
+	limited bool
 }
 
 // printerReadyCall is one ConfirmPrinterReady invocation.
@@ -767,14 +781,68 @@ func (c *viewClient) GetPartMaterialAssignments(context.Context, string) ([]prin
 	return c.partAssignments, nil
 }
 
-func (c *viewClient) CancelPrintJob(context.Context, string) error {
-	c.record("cancel")
+func (c *viewClient) CancelPrintJob(ctx context.Context, id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteJobPost(ctx, "cancel", id, &c.cancelCalls)
+	if c.cancelErr != nil {
+		return c.cancelErr
+	}
 	return nil
 }
 
-func (c *viewClient) PausePrintJob(context.Context, string) error { return nil }
+func (c *viewClient) PausePrintJob(ctx context.Context, id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteJobPost(ctx, "pause-job", id, &c.pauseCalls)
+	if c.pauseErr != nil {
+		return c.pauseErr
+	}
+	for i := range c.activeJobs {
+		if c.activeJobs[i].ID == id {
+			c.activeJobs[i].Status = "paused"
+		}
+	}
+	return nil
+}
 
-func (c *viewClient) ResumePrintJob(context.Context, string) error { return nil }
+func (c *viewClient) ResumePrintJob(ctx context.Context, id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteJobPost(ctx, "resume-job", id, &c.resumeCalls)
+	if c.resumeErr != nil {
+		return c.resumeErr
+	}
+	return nil
+}
+
+func (c *viewClient) noteJobPost(ctx context.Context, name, id string, dst *[]jobPostCall) {
+	c.calls = append(c.calls, name)
+	call := jobPostCall{id: id}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.limit = time.Until(deadline)
+		call.limited = true
+	}
+	*dst = append(*dst, call)
+}
+
+func (c *viewClient) pauseCallList() []jobPostCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]jobPostCall(nil), c.pauseCalls...)
+}
+
+func (c *viewClient) resumeCallList() []jobPostCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]jobPostCall(nil), c.resumeCalls...)
+}
+
+func (c *viewClient) cancelCallList() []jobPostCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]jobPostCall(nil), c.cancelCalls...)
+}
 
 func (c *viewClient) PrioritizePrintJob(context.Context, string) error {
 	c.record("prioritize")
