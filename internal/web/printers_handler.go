@@ -248,31 +248,36 @@ func (s *Server) handlePrinterLight(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) setChamberHold(id, state string) {
+	var sequence uint64
+	if s.printerStats != nil {
+		sequence = s.printerStats()[id].Sequence
+	}
 	s.chamberMu.Lock()
 	defer s.chamberMu.Unlock()
 	if s.chamberHold == nil {
-		s.chamberHold = map[string]string{}
+		s.chamberHold = map[string]chamberLightHold{}
 	}
-	s.chamberHold[id] = state
+	s.chamberHold[id] = chamberLightHold{state: state, sequence: sequence}
 }
 
-// chamberOn is the chamber checkbox. A hold wins until the stat echoes it.
-// printerStats is read before chamberMu is taken.
+// chamberOn is the chamber checkbox. A hold wins until a later stat reports
+// the same on or off. printerStats is read before chamberMu is taken, and a
+// sample at or before the hold's sequence does not clear the hold.
 func (s *Server) chamberOn(printerID string) bool {
-	stat := ""
+	var sampled realtime.PrinterStat
 	if s.printerStats != nil {
-		stat = s.printerStats()[printerID].ChamberLight
+		sampled = s.printerStats()[printerID]
 	}
 	s.chamberMu.Lock()
 	defer s.chamberMu.Unlock()
 	hold, ok := s.chamberHold[printerID]
 	if !ok {
-		return stat == "on"
+		return sampled.ChamberLight == "on"
 	}
-	if stat == hold {
+	if sampled.Sequence > hold.sequence && sampled.ChamberLight == hold.state {
 		delete(s.chamberHold, printerID)
 	}
-	return hold == "on"
+	return hold.state == "on"
 }
 
 // readPrinterPost accepts a POST form of at most 1024 bytes with a printer id.

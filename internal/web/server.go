@@ -51,11 +51,18 @@ type Server struct {
 	// readyGen advances after each successful confirm. A printers build records
 	// the value it observed when it read printers.
 	readyGen atomic.Uint64
-	// chamberHold is the last successful chamber light, "on" or "off", per printer
-	// until that printer's stat echoes it. chamberMu guards the map.
+	// chamberHold is the last successful chamber light per printer, with the
+	// printer-stat sequence observed when that post completed. It stays until
+	// a later stat reports that same on or off. chamberMu guards the map.
 	// SetChamberLight does not run while chamberMu is held.
 	chamberMu   sync.Mutex
-	chamberHold map[string]string
+	chamberHold map[string]chamberLightHold
+}
+
+// chamberLightHold is one successful chamber post and the stat sequence then stored.
+type chamberLightHold struct {
+	state    string
+	sequence uint64
 }
 
 // NewServer parses templates and creates a Server. Returns an error if any

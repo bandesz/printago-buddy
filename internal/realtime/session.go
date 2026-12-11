@@ -131,7 +131,10 @@ type PrinterStat struct {
 	PrintMinutesLeft *float64
 	Heaters          []Heater
 	ChamberLight     string // "on", "off", or ""
-	Raw              json.RawMessage
+	// Sequence counts printer-stat messages stored for this printer.
+	// ClassifyMessage starts at 1 and increments on each store. Parsing leaves it 0.
+	Sequence uint64
+	Raw      json.RawMessage
 }
 
 // Session stores printer stats from broker messages.
@@ -190,6 +193,10 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 		s.stats = make(map[string]PrinterStat)
 	}
 	prev, had := s.stats[stat.PrinterID]
+	stat.Sequence = 1
+	if had {
+		stat.Sequence = prev.Sequence + 1
+	}
 	s.stats[stat.PrinterID] = stat
 	s.mu.Unlock()
 	if printProgressChanged(had, prev, stat) {

@@ -197,6 +197,9 @@ func TestPrintProgressNotify(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("notify calls = %d, want 2 after the percent changes", got)
 	}
+	if got := s.PrinterStats()["p1"].Sequence; got != 3 {
+		t.Fatalf("Sequence = %d, want 3 after three stored stats", got)
+	}
 }
 
 func TestPrinterStatNotifyInterval(t *testing.T) {
@@ -401,6 +404,9 @@ func TestParsePrinterStatTemperatures(t *testing.T) {
 		if stat.ChamberLight != "on" {
 			t.Fatalf("ChamberLight = %q, want on", stat.ChamberLight)
 		}
+		if stat.Sequence != 1 {
+			t.Fatalf("Sequence = %d, want 1 for the first stored stat", stat.Sequence)
+		}
 		assertHeaters(t, stat.Heaters, []realtime.Heater{
 			{Kind: "nozzle", Index: 0, Current: floatPtr(210.5), Target: floatPtr(220)},
 			{Kind: "nozzle", Index: 1, Current: nil, Target: floatPtr(200)},
@@ -575,6 +581,9 @@ func TestPrinterStats(t *testing.T) {
 	if stat.PrinterID != "p1" || stat.State != "printing" || !stat.IsOnline || stat.ReceivedAt != "t1" || stat.ExpiresAt != "t2" {
 		t.Errorf("stat = %+v, want the printer-stats payload", stat)
 	}
+	if stat.Sequence != 1 {
+		t.Errorf("Sequence = %d, want 1 for the first stored stat", stat.Sequence)
+	}
 	if string(stat.Raw) != string(payload) {
 		t.Errorf("Raw = %s, want the original JSON object", stat.Raw)
 	}
@@ -595,8 +604,14 @@ func TestPrinterStats(t *testing.T) {
 	if stats["p1"].State != "idle" || stats["p1"].IsOnline || stats["p1"].ReceivedAt != "t3" || stats["p1"].ExpiresAt != "t4" || string(stats["p1"].Raw) != string(second) {
 		t.Errorf("p1 = %+v, want the second payload", stats["p1"])
 	}
+	if stats["p1"].Sequence != 2 {
+		t.Errorf("p1 Sequence = %d, want 2 after the second stored stat", stats["p1"].Sequence)
+	}
 	if stats["p2"].PrinterID != "p2" || stats["p2"].State != "printing" || !stats["p2"].IsOnline {
 		t.Errorf("p2 = %+v, want the p2 payload kept beside p1", stats["p2"])
+	}
+	if stats["p2"].Sequence != 1 {
+		t.Errorf("p2 Sequence = %d, want 1 for that printer's first stored stat", stats["p2"].Sequence)
 	}
 
 	stats["p1"] = realtime.PrinterStat{PrinterID: "changed"}

@@ -34,7 +34,7 @@
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
 {{if .Overlay}}<div id="panel-job-error">{{.Overlay}}</div>{{end}}
 {{end}}
-{{if .JobID}}{{template "job-actions" .}}{{else}}{{template "printer-commands" .}}{{end}}
+{{if .JobID}}{{template "job-actions" .}}{{else if ne .Status "running"}}{{template "printer-commands" .}}{{end}}
 {{template "chamber-light" .}}
 </template>{{end}}
 

@@ -1139,6 +1139,31 @@ func TestPrintersPagePrinterControls(t *testing.T) {
 		page := renderJobChamber(t, "paused", sample, "")
 		assertCurrentJobCommands(t, page, "p-run", "job-run", false, false, false)
 	})
+
+	t.Run("degraded running", func(t *testing.T) {
+		runJob := "job-run"
+		api := newAssignedClient(
+			printago.Printer{ID: "p-off", Name: "Down", IsOnline: false},
+			printago.Printer{ID: "p-idle", Name: "Idle", IsOnline: true},
+			printago.Printer{ID: "p-run", Name: "Runner", IsOnline: true, PrintingJobID: &runJob},
+		)
+		api.jobsErr = errors.New("disk full")
+		srv := newPrintersServer(t, api)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p-run": {ChamberLight: "on"},
+			}
+		})
+		page := renderPrinters(t, srv)
+		run := panelTemplate(t, page, "p-run")
+		if strings.Contains(run, `action="/printers/command"`) || strings.Contains(run, "Stop the printer?") {
+			t.Fatalf("degraded running posts a printer command:\n%s", run)
+		}
+		assertNoJobActions(t, run)
+		assertChamberCheckbox(t, page, "p-run", true)
+		assertIdlePrinterCommands(t, page, "p-idle", false)
+		assertIdlePrinterCommands(t, page, "p-off", false)
+	})
 }
 
 func renderChamber(t *testing.T, srv *Server, id, light string) string {
@@ -2855,33 +2880,38 @@ func TestPrintersChamberLight(t *testing.T) {
 func TestPrintersChamberLightHold(t *testing.T) {
 	t.Run("echo", func(t *testing.T) {
 		_, srv := newPanelPrinterServer(t)
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 1, "off")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
 
 		rec := postChamberLight(t, srv, panelJobID, "on")
 		assertNoContent(t, rec)
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
 
-		setChamberStat(srv, "")
+		setChamberStat(srv, 1, "")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
-		setChamberStat(srv, "bright")
+		setChamberStat(srv, 1, "bright")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 1, "off")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
 
-		setChamberStat(srv, "on")
+		setChamberStat(srv, 1, "on")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 1, "off")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		setChamberStat(srv, 2, "on")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+		setChamberStat(srv, 3, "off")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
-		setChamberStat(srv, "bright")
+		setChamberStat(srv, 4, "bright")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
-		setChamberStat(srv, "on")
+		setChamberStat(srv, 5, "on")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
 	})
 
 	t.Run("rejected", func(t *testing.T) {
 		api, srv := newPanelPrinterServer(t)
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 1, "off")
 		api.lightErr = errors.New("disk full")
 		rec := postChamberLight(t, srv, panelJobID, "on")
 		assertUnprocessable(t, rec, "Failed to set chamber light: disk full")
@@ -2900,28 +2930,44 @@ func TestPrintersChamberLightHold(t *testing.T) {
 
 	t.Run("replaces", func(t *testing.T) {
 		_, srv := newPanelPrinterServer(t)
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 1, "off")
 		rec := postChamberLight(t, srv, panelJobID, "on")
 		assertNoContent(t, rec)
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
 
-		setChamberStat(srv, "on")
+		setChamberStat(srv, 2, "on")
 		rec = postChamberLight(t, srv, panelJobID, "off")
 		assertNoContent(t, rec)
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
 
-		setChamberStat(srv, "off")
+		setChamberStat(srv, 3, "off")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
-		setChamberStat(srv, "on")
+		setChamberStat(srv, 4, "on")
 		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+	})
+
+	t.Run("off then newer on", func(t *testing.T) {
+		_, srv := newPanelPrinterServer(t)
+		setChamberStat(srv, 4, "off")
+		rec := postChamberLight(t, srv, panelJobID, "on")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		setChamberStat(srv, 4, "off")
+		rec = postChamberLight(t, srv, panelJobID, "off")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+
+		setChamberStat(srv, 5, "on")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
 	})
 }
 
-func setChamberStat(srv *Server, light string) {
+func setChamberStat(srv *Server, sequence uint64, light string) {
 	srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
 		return map[string]realtime.PrinterStat{
-			panelJobID: {ChamberLight: light},
+			panelJobID: {Sequence: sequence, ChamberLight: light},
 		}
 	})
 }
