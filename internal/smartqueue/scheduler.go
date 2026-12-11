@@ -490,7 +490,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state))
+	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state), s.processLowPriority(ctx))
 	assignSig := AssignmentSignature(input)
 	dispatchSig := DispatchSignature(input)
 
@@ -533,12 +533,13 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 
 func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, groups []PlanGroup, assignSig, dispatchSig string, settingsErr error) error {
 	plan := BuildPlan(PlanInput{
-		Jobs:         planJobs(jobs),
-		PrinterNames: printerNames(printers),
-		Groups:       groups,
-		HalfLife:     s.halfLife(state),
-		Now:          time.Now(),
-		Prioritized:  idSet(state.PrioritizedJobIDs),
+		Jobs:            planJobs(jobs),
+		PrinterNames:    printerNames(printers),
+		Groups:          groups,
+		HalfLife:        s.halfLife(state),
+		Now:             time.Now(),
+		Prioritized:     idSet(state.PrioritizedJobIDs),
+		SkipLowPriority: !s.processLowPriority(ctx),
 	})
 	plan.Enabled = state.Enabled
 	if !state.Enabled {
@@ -1348,7 +1349,17 @@ func (s *Scheduler) storeSigs(assignment, dispatch string) {
 	s.dispatchSig = dispatch
 }
 
-func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prioritized []string, halfLife time.Duration) SignatureInput {
+func (s *Scheduler) processLowPriority(ctx context.Context) bool {
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	settings, err := s.client.GetStoreSettings(callCtx)
+	if err != nil {
+		return true
+	}
+	return settings.ProcessLowPriorityJobs
+}
+
+func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prioritized []string, halfLife time.Duration, processLowPriority bool) SignatureInput {
 	sigJobs := make([]SignatureJob, len(jobs))
 	for i, job := range jobs {
 		sigJobs[i] = SignatureJob{
@@ -1375,10 +1386,11 @@ func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots
 		}
 	}
 	return SignatureInput{
-		Jobs:              sigJobs,
-		Printers:          sigPrinters,
-		PrioritizedJobIDs: prioritized,
-		HalfLife:          halfLife,
+		Jobs:               sigJobs,
+		Printers:           sigPrinters,
+		PrioritizedJobIDs:  prioritized,
+		HalfLife:           halfLife,
+		ProcessLowPriority: processLowPriority,
 	}
 }
 

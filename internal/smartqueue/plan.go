@@ -56,6 +56,9 @@ type PlanInput struct {
 	HalfLife     time.Duration
 	Now          time.Time
 	Prioritized  map[string]struct{}
+	// SkipLowPriority leaves priority 1000 jobs unassigned. The low-priority
+	// queue is off.
+	SkipLowPriority bool
 }
 
 // BuildPlan classifies each job into a plan row.
@@ -69,6 +72,10 @@ func BuildPlan(in PlanInput) Plan {
 	for _, job := range in.Jobs {
 		if job.ParentJobID != "" {
 			rows[job.ID] = Row{Status: StatusMerged}
+			continue
+		}
+		if in.SkipLowPriority && job.Priority == LowPriority {
+			rows[job.ID] = Row{Status: StatusWaiting}
 			continue
 		}
 		created, err := time.Parse(time.RFC3339, job.CreatedAt)

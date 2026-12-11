@@ -1,3 +1,10 @@
+{{define "job-preview"}}
+<div class="thumbnail-wrap">
+{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{if eq .Badge "Waiting"}}<div class="next-label">Next</div>{{end}}
+</div>
+{{end}}
+
 {{define "materials"}}
 <div class="material-list">
     {{range .}}
@@ -16,11 +23,11 @@
 
 {{define "chamber-light"}}<form method="POST" action="/printers/light"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="light" value="chamber"><input type="hidden" name="state" value="{{if .ChamberOn}}off{{else}}on{{end}}"><label>Chamber<input id="light-chamber" type="checkbox" onchange="this.form.submit()"{{if .ChamberOn}} checked{{end}}></label></form>{{end}}
 
-{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span></div>{{end}}
+{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span>{{template "ready-toggle" .}}</div>{{end}}
 
 {{define "job-actions"}}<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="stop-print">Stop</button></form>{{end}}
 
-{{define "printer-commands"}}<form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="pause"><button type="submit" id="pause-print">Pause</button></form><form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="resume"><button type="submit" id="resume-print">Resume</button></form><form method="POST" action="/printers/command" onsubmit="return confirm('Stop the printer?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="stop"><button type="submit" id="stop-print">Stop</button></form>{{end}}
+{{define "printer-commands"}}<form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="pause"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/command"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="resume"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/command" onsubmit="return confirm('Stop the printer?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="command" value="stop"><button type="submit" id="stop-print"{{if and (ne .Badge "Printing") (ne .Badge "Paused") (ne .Badge "Sending")}} disabled{{end}}>Stop</button></form>{{end}}
 
 {{define "panel-fragment"}}<template id="panel-{{.ID}}">
 <div id="printer-panel-title">{{.Name}}</div>
@@ -28,13 +35,13 @@
 {{if .Temps}}<div id="panel-temps">{{range .Temps}}<div class="panel-temp">{{.}}</div>{{end}}</div>{{end}}
 {{if .JobName}}
 <div id="panel-job-name">{{.JobName}}</div>
-{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{template "job-preview" .}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
 {{if .Overlay}}<div id="panel-job-error">{{.Overlay}}</div>{{end}}
 {{end}}
-{{if .JobID}}{{template "job-actions" .}}{{else if ne .Status "running"}}{{template "printer-commands" .}}{{end}}
+{{if .JobID}}{{template "job-actions" .}}{{else if or .LocalPrint (ne .Status "running")}}{{template "printer-commands" .}}{{end}}
 {{template "chamber-light" .}}
 </template>{{end}}
 
@@ -68,11 +75,17 @@
     article.printer.status-unmatched::before { background: #ea580c; }
     article.printer.status-offline::before { background: #94a3b8; }
     article.printer.status-error::before { background: #dc2626; }
-    .printer-head { display: flex; align-items: center; gap: 8px; padding: 12px 36px 8px 12px; }
+    .printer-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 12px; }
+    .printer-head form { display: flex; align-items: center; margin: 0; }
+    .printer-head input[type="checkbox"] { margin: 0; }
+    .printer-head input[type="checkbox"]:disabled { opacity: 0.45; }
     .printer-name { flex: 1; min-width: 0; color: #0f172a; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .status-badge { flex-shrink: 0; }
-    article.printer input[type="checkbox"] { position: absolute; top: 16px; right: 12px; }
-    article.printer input[type="checkbox"]:disabled { opacity: 0.45; }
+    .status-badge {
+        flex-shrink: 0;
+        font-size: 12px; font-weight: 700; line-height: 1.2;
+        color: #1e293b; background: #f1f5f9;
+        border-radius: 999px; padding: 2px 8px;
+    }
     .job-thumbnail, .job-thumbnail-placeholder {
         display: block; width: 216px; height: 148px; margin: 4px 12px 0;
         background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; object-fit: contain;
@@ -80,6 +93,18 @@
     .thumbnail-wrap { position: relative; width: 216px; height: 148px; margin: 4px 12px 0; }
     .thumbnail-wrap .job-thumbnail,
     .thumbnail-wrap .job-thumbnail-placeholder { margin: 0; }
+    .next-label {
+        position: absolute; top: 6px; left: 6px;
+        background: rgba(15, 23, 42, 0.82); color: #fff;
+        font-size: 11px; font-weight: 700; line-height: 1.2;
+        padding: 2px 6px; border-radius: 4px; pointer-events: none;
+    }
+    .local-print-name {
+        display: flex; align-items: center; justify-content: center;
+        box-sizing: border-box; padding: 12px; text-align: center;
+        color: #0f172a; font-size: 14px; font-weight: 700; line-height: 1.3;
+        overflow: hidden; overflow-wrap: anywhere;
+    }
     .error-overlay {
         position: absolute; bottom: 0; left: 0; right: 0;
         display: -webkit-box; -webkit-box-orient: vertical;
@@ -124,6 +149,85 @@
         background: linear-gradient(#2563eb, #2563eb) left / var(--progress, 0%) 100% no-repeat, #e2e8f0;
     }
     .time-left { color: #475569; font-size: 12px; margin: 4px 12px 0; }
+    #printer-panel[hidden] { display: none; }
+    #printer-panel {
+        position: fixed; inset: 0; z-index: 40;
+        display: flex; align-items: center; justify-content: center;
+        padding: 24px;
+    }
+    #printer-panel-backdrop {
+        position: absolute; inset: 0;
+        background: rgba(15, 23, 42, 0.45);
+    }
+    #printer-panel [role="dialog"] {
+        position: relative;
+        width: min(420px, 100%);
+        max-height: calc(100vh - 48px);
+        overflow: auto;
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        box-shadow: 0 16px 40px rgba(15, 23, 42, 0.18);
+        padding: 16px 16px 20px;
+    }
+    #printer-panel-heading {
+        display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
+    }
+    #printer-panel-close {
+        margin-left: auto; flex-shrink: 0;
+    }
+    #printer-panel button {
+        font: inherit; font-size: 13px; font-weight: 700;
+        padding: 7px 12px; border-radius: 8px;
+        border: 1px solid #cbd5e1; background: #fff; color: #0f172a;
+        cursor: pointer;
+    }
+    #printer-panel button:disabled { opacity: 0.45; cursor: default; }
+    #printer-panel #stop-print {
+        color: #991b1b; border-color: #fecaca; background: #fef2f2;
+    }
+    #printer-panel-error {
+        background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
+        padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 14px;
+    }
+    #printer-panel-error:empty { display: none; }
+    #printer-panel-body {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 10px 8px;
+    }
+    #printer-panel-title {
+        flex: 0 1 auto; min-width: 0;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 18px; font-weight: 700; color: #0f172a;
+    }
+    #printer-panel-heading .status-badge,
+    #printer-panel-body .status-badge { flex: 0 0 auto; }
+    #panel-temps,
+    #panel-job-name,
+    #printer-panel-body .job-thumbnail,
+    #printer-panel-body .job-thumbnail-placeholder,
+    #printer-panel-body .material-list,
+    #printer-panel-body .progress,
+    #printer-panel-body .time-left,
+    #panel-job-error,
+    #printer-panel-body form[action="/printers/light"] { flex: 1 0 100%; }
+    #panel-temps { display: flex; flex-direction: column; gap: 2px; }
+    .panel-temp { font-size: 13px; color: #334155; }
+    #panel-job-name { font-size: 15px; font-weight: 700; color: #0f172a; }
+    #panel-job-error { color: #991b1b; font-size: 13px; font-weight: 600; }
+    #printer-panel-body .thumbnail-wrap { width: 100%; height: 180px; margin: 0; flex: 1 0 100%; }
+    #printer-panel-body .job-thumbnail,
+    #printer-panel-body .job-thumbnail-placeholder {
+        width: 100%; height: 180px; margin: 0;
+    }
+    #printer-panel-body .thumbnail-wrap .job-thumbnail,
+    #printer-panel-body .thumbnail-wrap .job-thumbnail-placeholder { width: 100%; height: 100%; }
+    #printer-panel-body .material-list { padding: 0; }
+    #printer-panel-body .progress,
+    #printer-panel-body .time-left { margin: 0; }
+    #printer-panel-body form[action="/printers/light"] label {
+        display: inline-flex; align-items: center; gap: 8px;
+        font-size: 14px; font-weight: 600;
+    }
 </style>
 
 <div class="page-head">
@@ -137,7 +241,7 @@
 <div id="printer-panel" hidden>
 <div id="printer-panel-backdrop"></div>
 <div role="dialog">
-<button type="button" id="printer-panel-close">Close</button>
+<div id="printer-panel-heading"><button type="button" id="printer-panel-close">Close</button></div>
 <div id="printer-panel-error"></div>
 <div id="printer-panel-body"></div>
 </div>
@@ -153,8 +257,7 @@
 {{if eq .Status "running"}}
 <article class="printer status-running" id="printer-{{.ID}}" data-status="running">
 {{template "printer-head" .}}
-{{template "ready-toggle" .}}
-{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder{{if .LocalPrint}} local-print-name{{end}}">{{if .LocalPrint}}{{.JobName}}{{end}}</div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
@@ -162,14 +265,12 @@
 {{else if eq .Status "ready"}}
 <article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
 {{template "printer-head" .}}
-{{template "ready-toggle" .}}
-{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
+{{template "job-preview" .}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{template "panel-fragment" .}}</article>
 {{else if eq .Status "error"}}
 <article class="printer status-error" id="printer-{{.ID}}" data-status="error">
 {{template "printer-head" .}}
-{{template "ready-toggle" .}}
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 <div class="error-overlay" title="{{.Overlay}}">{{.Overlay}}</div>
@@ -179,7 +280,6 @@
 {{else if or (eq .Status "unmatched") (eq .Status "offline")}}
 <article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
 {{template "printer-head" .}}
-{{template "ready-toggle" .}}
 {{template "panel-fragment" .}}</article>
 {{else}}
 <article class="printer" id="printer-{{.ID}}">{{template "printer-head" .}}{{template "panel-fragment" .}}</article>

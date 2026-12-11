@@ -29,7 +29,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	http.Redirect(w, r, "/queue", http.StatusFound)
+	http.Redirect(w, r, "/printers", http.StatusFound)
 }
 
 func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {

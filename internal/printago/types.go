@@ -1,6 +1,9 @@
 package printago
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strconv"
+)
 
 // Printer represents a printer entity from the Printago API.
 type Printer struct {
@@ -62,6 +65,17 @@ type PrintJob struct {
 	AssignedPrinterID   *string             `json:"assignedPrinterId"`
 	ErrorMessage        *string             `json:"errorMessage"`
 	PrintingStartedAt   *string             `json:"printingStartedAt"`
+	Extensions          *PrintJobExtensions `json:"extensions,omitempty"`
+}
+
+// PrintJobExtensions is the extensions object on a print job.
+type PrintJobExtensions struct {
+	ThreeMF *PrintJob3MF `json:"3mf,omitempty"`
+}
+
+// PrintJob3MF is the 3MF plate this job prints.
+type PrintJob3MF struct {
+	PlateID int `json:"plateId"`
 }
 
 // PreviewURI returns the image to show for this job. buildThumbnailUri is the
@@ -83,10 +97,54 @@ func uriString(uri *string) string {
 }
 
 // PartBuild is the build a print job was created from. SKU variant selections
-// are resolved onto its material assignments.
+// are resolved onto its material assignments. PartCopy carries the part
+// metadata, including which filaments each plate uses.
 type PartBuild struct {
 	ID                  string              `json:"id"`
 	MaterialAssignments MaterialAssignments `json:"materialAssignments"`
+	PartCopy            *PartCopy           `json:"partCopy,omitempty"`
+}
+
+// PartCopy is the part snapshot stored on a print job.
+type PartCopy struct {
+	Metadata *PartMetadata `json:"metadata,omitempty"`
+}
+
+// PartMetadata is the 3MF metadata on a part copy.
+type PartMetadata struct {
+	Plates []PartPlate `json:"plates,omitempty"`
+}
+
+// PartPlate is one plate in a 3MF. FilamentIDs are 1-based indexes into the
+// part's filament list. "1" is channel 0.
+type PartPlate struct {
+	ID          int      `json:"id"`
+	FilamentIDs []string `json:"filamentIds,omitempty"`
+}
+
+// PlateFilamentIndexes returns the 0-based filament channels this job's plate
+// uses. The second result is false when the job has no 3MF plate, or the part
+// metadata has no plate with that id.
+func (j PrintJob) PlateFilamentIndexes() (map[int]struct{}, bool) {
+	if j.Extensions == nil || j.Extensions.ThreeMF == nil || j.PartBuild == nil || j.PartBuild.PartCopy == nil || j.PartBuild.PartCopy.Metadata == nil {
+		return nil, false
+	}
+	plateID := j.Extensions.ThreeMF.PlateID
+	for _, plate := range j.PartBuild.PartCopy.Metadata.Plates {
+		if plate.ID != plateID {
+			continue
+		}
+		indexes := make(map[int]struct{}, len(plate.FilamentIDs))
+		for _, id := range plate.FilamentIDs {
+			n, err := strconv.Atoi(id)
+			if err != nil || n < 1 {
+				continue
+			}
+			indexes[n-1] = struct{}{}
+		}
+		return indexes, true
+	}
+	return nil, false
 }
 
 // MaterialSpec is one acceptable filament for a channel, in preference order.
@@ -143,9 +201,11 @@ type MaterialAssignment struct {
 
 // StoreSettings is the subset of GET /v1/settings/store that Buddy reads.
 // A missing plateMerging object or automaticMerging field is false.
+// ProcessLowPriorityJobs is false when the low-priority queue is not being run.
 type StoreSettings struct {
 	AutomaticQueueMatching bool         `json:"automaticQueueMatching"`
 	PlateMerging           PlateMerging `json:"plateMerging"`
+	ProcessLowPriorityJobs bool         `json:"processLowPriorityJobs"`
 }
 
 // PlateMerging is the plateMerging object on store settings.

@@ -200,6 +200,81 @@ func skuColorVariants() (map[string]printago.MaterialVariant, map[string]printag
 	return variants, materials
 }
 
+func plateJob(plateID int, filamentIDs ...string) printago.PrintJob {
+	return printago.PrintJob{
+		Extensions: &printago.PrintJobExtensions{ThreeMF: &printago.PrintJob3MF{PlateID: plateID}},
+		PartBuild: &printago.PartBuild{PartCopy: &printago.PartCopy{Metadata: &printago.PartMetadata{Plates: []printago.PartPlate{{
+			ID: plateID, FilamentIDs: filamentIDs,
+		}}}}},
+	}
+}
+
+func TestJobFilaments_plateUsesOneFilament(t *testing.T) {
+	variants, materials := skuColorVariants()
+	part := []printago.PartMaterialAssignment{
+		{Index: 0, VariantID: "sku-red", MaterialID: "mat-pla"},
+		{Index: 1, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+	job := plateJob(4, "1")
+
+	got := web.JobFilaments(job, part, variants, materials)
+	if len(got) != 1 || len(got[0].Colors) != 1 || got[0].Colors[0].Name != "Red" {
+		t.Fatalf("filaments = %+v, want Red only", got)
+	}
+}
+
+func TestJobFilaments_missingPlateKeepsEveryChannel(t *testing.T) {
+	variants, materials := skuColorVariants()
+	part := []printago.PartMaterialAssignment{
+		{Index: 0, VariantID: "sku-red", MaterialID: "mat-pla"},
+		{Index: 1, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+
+	got := web.JobFilaments(printago.PrintJob{}, part, variants, materials)
+	if len(got) != 2 {
+		t.Fatalf("got %d filaments, want both channels", len(got))
+	}
+}
+
+func TestJobFilaments_plateOmitsUnusedOverride(t *testing.T) {
+	variants, materials := skuColorVariants()
+	part := []printago.PartMaterialAssignment{
+		{Index: 0, VariantID: "default-white", MaterialID: "mat-pla"},
+		{Index: 1, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+	job := plateJob(4, "1")
+	job.MaterialAssignments = printago.MaterialAssignments{
+		"0": {{VariantID: "sku-red"}},
+		"1": {{VariantID: "sku-red"}},
+	}
+
+	got := web.JobFilaments(job, part, variants, materials)
+	if len(got) != 1 || got[0].Colors[0].Name != "Red" {
+		t.Fatalf("filaments = %+v, want the plate channel only", got)
+	}
+}
+
+func TestRankJobPrinters_plateDoesNotRequireUnusedChannel(t *testing.T) {
+	variants, materials := skuColorVariants()
+	part := []printago.PartMaterialAssignment{
+		{Index: 0, VariantID: "sku-red", MaterialID: "mat-pla"},
+		{Index: 1, VariantID: "default-white", MaterialID: "mat-pla"},
+	}
+	job := plateJob(4, "1")
+	printers := []printago.Printer{printer("p-red", "Red Printer")}
+	sbp := slotMap(slotFor("p-red", "sku-red", "mat-pla"))
+
+	got := web.RankJobPrinters(job, part, printers, sbp, variants, materials)
+	if len(got) != 1 || !got[0].IsFull() || got[0].Total != 1 {
+		t.Fatalf("candidate = %+v, want a full match on the plate filament", got)
+	}
+
+	all := web.RankJobPrinters(printago.PrintJob{}, part, printers, sbp, variants, materials)
+	if len(all) != 1 || all[0].IsFull() || all[0].Total != 2 {
+		t.Fatalf("without a plate, got %+v, want a partial match of both channels", all)
+	}
+}
+
 func TestJobFilaments_skuVariantReplacesPartColor(t *testing.T) {
 	variants, materials := skuColorVariants()
 	part := []printago.PartMaterialAssignment{

@@ -118,8 +118,10 @@ type Heater struct {
 }
 
 // PrinterStat is the latest printer-stats object for one printer.
-// PrintPercent and PrintMinutesLeft come from data.print. Time remaining is
-// minutes. A missing print section leaves those pointers nil.
+// PrintPercent, PrintMinutesLeft, and TaskName come from data.print.
+// Time remaining is minutes. TaskName is the file on the printer, including
+// a print that has no Printago job. A missing print section leaves the
+// pointers nil and TaskName empty.
 type PrinterStat struct {
 	PrinterID        string
 	State            string
@@ -127,6 +129,7 @@ type PrinterStat struct {
 	ReceivedAt       string
 	ExpiresAt        string
 	PrintJobID       string
+	TaskName         string
 	PrintPercent     *float64
 	PrintMinutesLeft *float64
 	Heaters          []Heater
@@ -492,6 +495,7 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 				Percent       *float64 `json:"percent"`
 				TimeRemaining *float64 `json:"timeRemaining"`
 				PrintJobID    string   `json:"printJobId"`
+				TaskName      string   `json:"taskName"`
 			} `json:"print"`
 		} `json:"data"`
 	}
@@ -505,6 +509,7 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 		ReceivedAt:       body.ReceivedAt,
 		ExpiresAt:        body.ExpiresAt,
 		PrintJobID:       body.Data.Print.PrintJobID,
+		TaskName:         body.Data.Print.TaskName,
 		PrintPercent:     copyFloat(body.Data.Print.Percent),
 		PrintMinutesLeft: copyFloat(body.Data.Print.TimeRemaining),
 		Heaters:          parseHeaters(body.Data.Temperatures, body.Data.Temps),

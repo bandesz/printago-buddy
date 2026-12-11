@@ -570,6 +570,7 @@ func richViewClient() *viewClient {
 type viewClient struct {
 	mu              sync.Mutex
 	calls           []string
+	settings        printago.StoreSettings
 	jobs            []printago.PrintJob
 	printers        []printago.Printer
 	slots           []printago.PrinterSlot
@@ -918,7 +919,9 @@ func (c *viewClient) SetPrintJobUserTags(context.Context, []string, []string, []
 
 func (c *viewClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
 	c.record("get-settings")
-	return printago.StoreSettings{}, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.settings, nil
 }
 
 func (c *viewClient) UpdateStoreSettings(context.Context, printago.StoreSettingsUpdate) error {

@@ -567,6 +567,21 @@ func floatPtr(v float64) *float64 {
 	return &v
 }
 
+func TestPrinterStatTaskName(t *testing.T) {
+	s := testSession()
+	payload := []byte(`{"printerId":"p1","state":"RUNNING","isOnline":true,"data":{"print":{"percent":35,"timeRemaining":163,"taskName":"Bottom_plate_2"}}}`)
+	if got := s.ClassifyMessage("stores/store-42/printer-stats/p1", payload); got == realtime.MessageDrop {
+		t.Fatal("printer stat with a task name was dropped")
+	}
+	stat := s.PrinterStats()["p1"]
+	if stat.TaskName != "Bottom_plate_2" {
+		t.Fatalf("TaskName = %q, want Bottom_plate_2", stat.TaskName)
+	}
+	if stat.PrintJobID != "" {
+		t.Fatalf("PrintJobID = %q, want empty when the print has no Printago job", stat.PrintJobID)
+	}
+}
+
 func TestPrinterStats(t *testing.T) {
 	s := testSession()
 	payload := []byte(`{"printerId":"p1","state":"printing","isOnline":true,"receivedAt":"t1","expiresAt":"t2"}`)

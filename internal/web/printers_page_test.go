@@ -723,6 +723,24 @@ func TestPrintersPageBadge(t *testing.T) {
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", buildURI, "")}
 		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
 		assertPrinterBadge(t, page, id, "Ready Yes", "Ready", "ready")
+		assertNextLabel(t, articleByID(t, page, "printer-"+id), false)
+	})
+
+	t.Run("waiting", func(t *testing.T) {
+		const id = "p-wait"
+		api := newAssignedClient(readyPrinter(id, "Wait", false))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-wait", buildURI, "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-wait", id))))
+		assertPrinterBadge(t, page, id, "Wait", "Waiting", "ready")
+		article := articleByID(t, page, "printer-"+id)
+		assertNextLabel(t, article, true)
+		assertNextLabel(t, panelTemplate(t, page, id), true)
+		rule := cssRule(t, page, ".next-label {")
+		for _, want := range []string{"position: absolute", "top: 6px", "left: 6px"} {
+			if !strings.Contains(rule, want) {
+				t.Fatalf(".next-label = %s, want %s", rule, want)
+			}
+		}
 	})
 
 	t.Run("unmatched", func(t *testing.T) {
@@ -777,6 +795,107 @@ func TestPrintersPageBadge(t *testing.T) {
 		if strings.Contains(running, "job-thumbnail") || strings.Contains(running, "Printing") {
 			t.Fatalf("degraded running card showed a job word or thumbnail:\n%s", running)
 		}
+	})
+}
+
+func TestPrintersPageLocalPrint(t *testing.T) {
+	const id = "p-local"
+	const buildURI = "https://cdn.example/next.png"
+
+	t.Run("running", func(t *testing.T) {
+		api := newAssignedClient(readyPrinter(id, "Bench", false))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-next", buildURI, "")}
+		srv := newPrintersPlanServer(t, api, assignedPlan(row("job-next", id)))
+		percent := 35.0
+		minutes := 163.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {State: "RUNNING", TaskName: "Bottom_plate_2", PrintPercent: &percent, PrintMinutesLeft: &minutes},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPrinterBadge(t, page, id, "Bench", "Printing", "running")
+		article := articleByID(t, page, "printer-"+id)
+		if strings.Contains(article, buildURI) {
+			t.Fatalf("local print showed the next Printago job:\n%s", article)
+		}
+		assertLocalPrintName(t, article, "Bottom_plate_2")
+		if !strings.Contains(article, "35%") || !strings.Contains(article, "2h 43m") {
+			t.Fatalf("progress missing:\n%s", article)
+		}
+		assertIdlePrinterCommands(t, page, id, true, false, true, false)
+		frag := panelTemplate(t, page, id)
+		assertPanelHeading(t, frag, "Bench", "Printing")
+		assertPanelJob(t, frag, "Bottom_plate_2", "", false)
+	})
+
+	t.Run("paused", func(t *testing.T) {
+		api := newAssignedClient(readyPrinter(id, "Bench", false))
+		srv := newPrintersServer(t, api)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {State: "PAUSE", TaskName: "base3_plate_2"},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPrinterBadge(t, page, id, "Bench", "Paused", "running")
+		assertLocalPrintName(t, articleByID(t, page, "printer-"+id), "base3_plate_2")
+		assertIdlePrinterCommands(t, page, id, false, true, true, false)
+		frag := panelTemplate(t, page, id)
+		assertPanelJob(t, frag, "base3_plate_2", "", false)
+	})
+
+	t.Run("unnamed", func(t *testing.T) {
+		api := newAssignedClient(readyPrinter(id, "Bench", true))
+		srv := newPrintersServer(t, api)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {State: "printing"},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPrinterBadge(t, page, id, "Bench", "Printing", "running")
+		assertLocalPrintName(t, articleByID(t, page, "printer-"+id), "Local print")
+		frag := panelTemplate(t, page, id)
+		assertPanelJob(t, frag, "Local print", "", false)
+	})
+
+	t.Run("finish stays idle", func(t *testing.T) {
+		api := newAssignedClient(readyPrinter(id, "Bench", false))
+		srv := newPrintersServer(t, api)
+		percent := 100.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				id: {State: "FINISH", TaskName: "base1", PrintPercent: &percent},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPrinterBadge(t, page, id, "Bench", "Unmatched", "unmatched")
+		article := articleByID(t, page, "printer-"+id)
+		if strings.Contains(article, "base1") || strings.Contains(article, "100%") {
+			t.Fatalf("finished local print still rendered:\n%s", article)
+		}
+	})
+
+	t.Run("printago job wins", func(t *testing.T) {
+		job := runningJob("printing", buildURI, "")
+		job.PartName = "Widget"
+		api := newRunningClient(job, nil)
+		srv := newPrintersServer(t, api)
+		percent := 35.0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p-run": {State: "RUNNING", TaskName: "Bottom_plate_2", PrintPercent: &percent},
+			}
+		})
+		page := renderPrinters(t, srv)
+		assertPrinterBadge(t, page, "p-run", "Runner", "Printing", "running")
+		frag := panelTemplate(t, page, "p-run")
+		assertPanelJob(t, frag, "Widget", buildURI, true)
+		if strings.Contains(frag, "Bottom_plate_2") || strings.Contains(frag, "35%") {
+			t.Fatalf("printer stat replaced the Printago job:\n%s", frag)
+		}
+		assertCurrentJobCommands(t, page, "p-run", "job-run", true, false, false)
 	})
 }
 
@@ -1093,14 +1212,22 @@ func TestPrintersPagePrinterControls(t *testing.T) {
 		api := newAssignedClient(readyPrinter(id, "Ready Yes", true))
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", "", "")}
 		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
-		assertIdlePrinterCommands(t, page, id, false)
+		assertIdlePrinterCommands(t, page, id, false, false, false, false)
+	})
+
+	t.Run("waiting", func(t *testing.T) {
+		const id = "p-wait"
+		api := newAssignedClient(readyPrinter(id, "Wait", false))
+		api.jobs = []printago.PrintJob{pendingPreviewJob("job-wait", "", "")}
+		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-wait", id))))
+		assertIdlePrinterCommands(t, page, id, false, false, false, false)
 	})
 
 	t.Run("unmatched", func(t *testing.T) {
 		const id = "p-idle"
 		api := newAssignedClient(readyPrinter(id, "Idle", true))
 		page := renderChamber(t, newPrintersServer(t, api), id, "off")
-		assertIdlePrinterCommands(t, page, id, false)
+		assertIdlePrinterCommands(t, page, id, false, false, false, false)
 	})
 
 	t.Run("offline", func(t *testing.T) {
@@ -1114,7 +1241,7 @@ func TestPrintersPagePrinterControls(t *testing.T) {
 		})
 		api.activeJobs = []printago.PrintJob{{ID: activeID, Status: "printing", PartName: "Secret"}}
 		page := renderChamber(t, newPrintersServer(t, api), id, "on")
-		assertIdlePrinterCommands(t, page, id, true)
+		assertIdlePrinterCommands(t, page, id, false, false, false, true)
 	})
 
 	t.Run("printing", func(t *testing.T) {
@@ -1161,8 +1288,8 @@ func TestPrintersPagePrinterControls(t *testing.T) {
 		}
 		assertNoJobActions(t, run)
 		assertChamberCheckbox(t, page, "p-run", true)
-		assertIdlePrinterCommands(t, page, "p-idle", false)
-		assertIdlePrinterCommands(t, page, "p-off", false)
+		assertIdlePrinterCommands(t, page, "p-idle", false, false, false, false)
+		assertIdlePrinterCommands(t, page, "p-off", false, false, false, false)
 	})
 }
 
@@ -1184,12 +1311,12 @@ func renderJobChamber(t *testing.T, status string, sample *printago.PrintTelemet
 	return renderChamber(t, newPrintersServer(t, api), "p-run", light)
 }
 
-func assertIdlePrinterCommands(t *testing.T, page, id string, chamberOn bool) {
+func assertIdlePrinterCommands(t *testing.T, page, id string, pauseOn, resumeOn, stopOn, chamberOn bool) {
 	t.Helper()
 	frag := panelTemplate(t, page, id)
-	assertPrinterCommand(t, frag, "pause-print", id, "pause", "")
-	assertPrinterCommand(t, frag, "resume-print", id, "resume", "")
-	assertPrinterCommand(t, frag, "stop-print", id, "stop", "return confirm('Stop the printer?')")
+	assertPrinterCommand(t, frag, "pause-print", id, "pause", "", pauseOn)
+	assertPrinterCommand(t, frag, "resume-print", id, "resume", "", resumeOn)
+	assertPrinterCommand(t, frag, "stop-print", id, "stop", "return confirm('Stop the printer?')", stopOn)
 	assertNoJobActions(t, frag)
 	assertNoPanelControls(t, page)
 	assertChamberCheckbox(t, page, id, chamberOn)
@@ -1206,9 +1333,9 @@ func assertCurrentJobCommands(t *testing.T, page, id, jobID string, pauseOn, res
 	assertChamberCheckbox(t, page, id, chamberOn)
 }
 
-func assertPrinterCommand(t *testing.T, frag, controlID, printerID, command, onsubmit string) {
+func assertPrinterCommand(t *testing.T, frag, controlID, printerID, command, onsubmit string, enabled bool) {
 	t.Helper()
-	assertJobAction(t, frag, controlID, "/printers/command", printerID, true, onsubmit)
+	assertJobAction(t, frag, controlID, "/printers/command", printerID, enabled, onsubmit)
 	if got := hiddenInput(t, formAroundID(t, frag, controlID), "command"); got != command {
 		t.Fatalf("#%s command = %s, want %s", controlID, got, command)
 	}
@@ -1294,18 +1421,47 @@ func assertPanelShell(t *testing.T, page string) {
 	}
 	dialog := strings.Index(panel, `role="dialog"`)
 	backdrop := exactIDIndex(panel, "printer-panel-backdrop")
+	heading := exactIDIndex(panel, "printer-panel-heading")
 	closeBtn := exactIDIndex(panel, "printer-panel-close")
 	errBox := exactIDIndex(panel, "printer-panel-error")
 	body := exactIDIndex(panel, "printer-panel-body")
-	if dialog < 0 || backdrop < 0 || closeBtn < 0 || errBox < 0 || body < 0 ||
-		backdrop >= dialog || dialog >= closeBtn || closeBtn >= errBox || errBox >= body {
-		t.Fatalf("#printer-panel = want backdrop, dialog, close, error, body:\n%s", panel)
+	if dialog < 0 || backdrop < 0 || heading < 0 || closeBtn < 0 || errBox < 0 || body < 0 ||
+		backdrop >= dialog || dialog >= heading || heading >= closeBtn || closeBtn >= errBox || errBox >= body {
+		t.Fatalf("#printer-panel = want backdrop, dialog, heading, close, error, body:\n%s", panel)
 	}
-	if !strings.Contains(panel, `<button type="button" id="printer-panel-close">Close</button>`) {
+	if !strings.Contains(panel, `<div id="printer-panel-heading"><button type="button" id="printer-panel-close">Close</button></div>`) {
 		t.Fatalf("close button missing:\n%s", panel)
 	}
 	if !strings.Contains(panel, `<div id="printer-panel-error"></div>`) || !strings.Contains(panel, `<div id="printer-panel-body"></div>`) {
 		t.Fatalf("#printer-panel-error or #printer-panel-body is not empty:\n%s", panel)
+	}
+	hiddenRule := cssRule(t, page, "#printer-panel[hidden] {")
+	if !strings.Contains(hiddenRule, "display: none") {
+		t.Fatalf("#printer-panel[hidden] = %s, want display: none", hiddenRule)
+	}
+	panelRule := cssRule(t, page, "#printer-panel {")
+	for _, want := range []string{"position: fixed", "inset: 0"} {
+		if !strings.Contains(panelRule, want) {
+			t.Fatalf("#printer-panel = %s, want %s", panelRule, want)
+		}
+	}
+	backdropRule := cssRule(t, page, "#printer-panel-backdrop {")
+	for _, want := range []string{"position: absolute", "inset: 0"} {
+		if !strings.Contains(backdropRule, want) {
+			t.Fatalf("#printer-panel-backdrop = %s, want %s", backdropRule, want)
+		}
+	}
+	dialogRule := cssRule(t, page, `#printer-panel [role="dialog"] {`)
+	if !strings.Contains(dialogRule, "background: #fff") {
+		t.Fatalf("dialog = %s, want a white card", dialogRule)
+	}
+	headingRule := cssRule(t, page, "#printer-panel-heading {")
+	if !strings.Contains(headingRule, "display: flex") || !strings.Contains(headingRule, "align-items: center") {
+		t.Fatalf("#printer-panel-heading = %s, want a centered row", headingRule)
+	}
+	closeRule := cssRule(t, page, "#printer-panel-close {")
+	if strings.Contains(closeRule, "position: absolute") || !strings.Contains(closeRule, "margin-left: auto") {
+		t.Fatalf("#printer-panel-close = %s, want it at the end of the title row", closeRule)
 	}
 }
 
@@ -1330,12 +1486,50 @@ func panelTemplate(t *testing.T, page, id string) string {
 	return rest[:end]
 }
 
+func assertNextLabel(t *testing.T, html string, want bool) {
+	t.Helper()
+	card := html
+	if at := strings.Index(html, "<template"); at >= 0 {
+		card = html[:at]
+	}
+	got := strings.Contains(card, `class="next-label">Next</div>`)
+	if got != want {
+		t.Fatalf("next label = %v, want %v:\n%s", got, want, card)
+	}
+}
+
 func assertPanelHeading(t *testing.T, frag, name, word string) {
 	t.Helper()
 	title := `<div id="printer-panel-title">` + html.EscapeString(name) + `</div>`
 	badge := `<span class="status-badge">` + html.EscapeString(word) + `</span>`
 	if !strings.Contains(frag, title) || !strings.Contains(frag, badge) {
 		t.Fatalf("panel heading = want %s %s\n%s", title, badge, frag)
+	}
+}
+
+func assertLocalPrintName(t *testing.T, article, name string) {
+	t.Helper()
+	at := strings.Index(article, "<template")
+	if at < 0 {
+		t.Fatalf("panel template missing:\n%s", article)
+	}
+	card := article[:at]
+	if strings.Contains(card, "card-job-name") {
+		t.Fatalf("name is outside the placeholder:\n%s", card)
+	}
+	const open = `<div class="job-thumbnail-placeholder local-print-name">`
+	i := strings.Index(card, open)
+	if i < 0 {
+		t.Fatalf("local print placeholder missing:\n%s", card)
+	}
+	rest := card[i+len(open):]
+	end := strings.Index(rest, "</div>")
+	if end < 0 || rest[:end] != name {
+		got := ""
+		if end >= 0 {
+			got = rest[:end]
+		}
+		t.Fatalf("placeholder text = %q, want %q", got, name)
 	}
 }
 
@@ -1432,13 +1626,11 @@ func assertNoPanelControls(t *testing.T, page string) {
 	}
 }
 
+// currentJobFragment is a panel that posts pause, resume, or cancel for a
+// Printago job. A printer that is printing outside Printago uses the same
+// badge words and posts printer commands instead.
 func currentJobFragment(frag string) bool {
-	for _, word := range []string{"Printing", "Paused", "Sending", "Error"} {
-		if strings.Contains(frag, `<span class="status-badge">`+word+`</span>`) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(frag, `action="/printers/jobs/`)
 }
 
 func exactIDIndex(page, id string) int {
@@ -1532,9 +1724,15 @@ func assertPrinterBadge(t *testing.T, pageHTML, id, name, word, status string) {
 	default:
 		t.Fatalf("status %q", status)
 	}
-	head := `<div class="printer-head"><div class="printer-name">` + html.EscapeString(name) + `</div><span class="status-badge">` + html.EscapeString(word) + `</span></div>`
-	if !strings.Contains(article, head) {
+	head := `<div class="printer-head"><div class="printer-name">` + html.EscapeString(name) + `</div><span class="status-badge">` + html.EscapeString(word) + `</span>`
+	at := strings.Index(article, head)
+	if at < 0 {
 		t.Fatalf("#printer-%s = %s, want %s", id, article, head)
+	}
+	rest := article[at+len(head):]
+	end := strings.Index(rest, "</div>")
+	if end < 0 || !strings.Contains(rest[:end], `id="ready-`+id+`"`) {
+		t.Fatalf("#printer-%s ready checkbox is outside the printer head:\n%s", id, article)
 	}
 	if strings.Index(article, `class="status-badge"`) > strings.Index(article, `id="ready-`+id+`"`) {
 		t.Fatalf("#printer-%s badge is not left of #ready-%s:\n%s", id, id, article)
@@ -1569,7 +1767,7 @@ func assertBadgeChrome(t *testing.T, pageHTML string) {
 		}
 	}
 	head := cssRule(t, pageHTML, ".printer-head {")
-	for _, want := range []string{"display: flex", "padding: 12px 36px 8px 12px"} {
+	for _, want := range []string{"display: flex", "align-items: center", "padding: 12px 12px 8px 12px"} {
 		if !strings.Contains(head, want) {
 			t.Fatalf(".printer-head = %s, want %s", head, want)
 		}
@@ -1578,9 +1776,13 @@ func assertBadgeChrome(t *testing.T, pageHTML string) {
 	if !strings.Contains(badge, "flex-shrink: 0") || strings.Contains(badge, "position: absolute") {
 		t.Fatalf(".status-badge = %s, want a flex item to the left of the checkbox", badge)
 	}
-	box := cssRule(t, pageHTML, `article.printer input[type="checkbox"] {`)
-	if !strings.Contains(box, "position: absolute") || !strings.Contains(box, "right: 12px") {
-		t.Fatalf("ready checkbox = %s, want absolute at the right", box)
+	box := cssRule(t, pageHTML, `.printer-head input[type="checkbox"] {`)
+	if strings.Contains(box, "position: absolute") || !strings.Contains(box, "margin: 0") {
+		t.Fatalf("ready checkbox = %s, want it centered with the status text", box)
+	}
+	form := cssRule(t, pageHTML, ".printer-head form {")
+	if !strings.Contains(form, "align-items: center") {
+		t.Fatalf("ready form = %s, want it centered with the status text", form)
 	}
 	bar := cssRule(t, pageHTML, "article.printer.status-running::before {")
 	if !strings.Contains(bar, "#2563eb") {
@@ -3156,6 +3358,19 @@ func assertNoPrinterControl(t *testing.T, api *viewClient) {
 	assertNoChamberLight(t, api)
 }
 
+func TestIndexOpensPrinters(t *testing.T) {
+	srv := newViewServer(t, &viewClient{}, nil)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusFound)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/printers" {
+		t.Fatalf("Location = %q, want /printers", loc)
+	}
+}
+
 func TestQueuePageNavListsPrintersFirst(t *testing.T) {
 	srv := newViewServer(t, &viewClient{}, nil)
 	page := renderQueue(t, srv)
@@ -3697,6 +3912,42 @@ func assertNoGroupMatching(t *testing.T, api *viewClient) {
 		if call == "group-matching" || call == "troubleshoot" {
 			t.Fatalf("calls = %v, want no group matching", api.callList())
 		}
+	}
+}
+
+func TestPrintersPageLowPriorityQueue(t *testing.T) {
+	const thumb = "https://cdn.example/hexagon.png"
+	api := newAssignedClient(readyPrinter("p-low", "Alpha", true))
+	gold := "#CEA629FF"
+	api.variants = append(api.variants, printago.MaterialVariant{
+		ID: "var-gold", MaterialID: "mat-pla", Name: "Classic Gold Sparkle", Color: &gold,
+	})
+	api.partAssignments = append(api.partAssignments, printago.PartMaterialAssignment{
+		ID: "a-gold", PartID: "part-next", MaterialID: "mat-pla", VariantID: "var-gold", Index: 1,
+	})
+	job := previewJob("job-low", thumb, 1000)
+	job.Priority = smartqueue.LowPriority
+	job.Extensions = &printago.PrintJobExtensions{ThreeMF: &printago.PrintJob3MF{PlateID: 4}}
+	job.PartBuild = &printago.PartBuild{PartCopy: &printago.PartCopy{Metadata: &printago.PartMetadata{
+		Plates: []printago.PartPlate{{ID: 4, FilamentIDs: []string{"1"}}},
+	}}}
+	api.jobs = []printago.PrintJob{job}
+	api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
+		matchedGroup("job-low", "p-low"),
+	}}
+
+	off := renderPrinters(t, newDisabledPlanServer(t, api))
+	article := articleByID(t, off, "printer-p-low")
+	assertNoJobPreview(t, article)
+	assertPrinterBadge(t, off, "p-low", "Alpha", "Unmatched", "unmatched")
+
+	api.settings.ProcessLowPriorityJobs = true
+	on := renderPrinters(t, newDisabledPlanServer(t, api))
+	shown := articleByID(t, on, "printer-p-low")
+	assertJobThumbnail(t, shown, thumb, "")
+	assertPrinterBadge(t, on, "p-low", "Alpha", "Ready", "ready")
+	if !strings.Contains(shown, "Crimson") || strings.Contains(shown, "Classic Gold Sparkle") {
+		t.Fatalf("plate filaments = %s, want Crimson only", shown)
 	}
 }
 

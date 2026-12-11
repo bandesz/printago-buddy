@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/realtime"
@@ -28,6 +29,20 @@ func Classify(online bool, current *printago.PrintJob, event *printago.Telemetry
 	return "unmatched"
 }
 
+// PrinterActivity reports printing or paused when the printer itself is in
+// that state. FINISH, IDLE, and any other state are empty. The match is
+// case-insensitive.
+func PrinterActivity(state string) string {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "RUNNING", "PRINTING":
+		return "printing"
+	case "PAUSE", "PAUSED":
+		return "paused"
+	default:
+		return ""
+	}
+}
+
 func runningStatus(status string) bool {
 	switch status {
 	case "printing", "paused", "sending-to-printer":
@@ -37,10 +52,11 @@ func runningStatus(status string) bool {
 	}
 }
 
-// BadgeText maps a floor status and the current job status to the badge word.
-// Running uses Printing, Paused, or Sending. Any other job status, including
-// none, is Running. Every other floor status ignores the job status.
-func BadgeText(status, jobStatus string) string {
+// BadgeText maps a floor status, the current job status, and the ready mark
+// to the badge word. Running uses Printing, Paused, or Sending. Any other job
+// status, including none, is Running. A ready printer that is not marked ready
+// is Waiting. Every other floor status ignores the job status and the ready mark.
+func BadgeText(status, jobStatus string, ready bool) string {
 	if status == "running" {
 		switch jobStatus {
 		case "printing":
@@ -59,6 +75,9 @@ func BadgeText(status, jobStatus string) string {
 	case "error":
 		return "Error"
 	case "ready":
+		if !ready {
+			return "Waiting"
+		}
 		return "Ready"
 	case "unmatched":
 		return "Unmatched"

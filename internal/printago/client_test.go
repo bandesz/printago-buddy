@@ -417,6 +417,35 @@ func TestGetPrintJobs_decodesStatusFields(t *testing.T) {
 
 // A full page is followed by the next offset. A shorter page ends the list,
 // and the result is page one followed by page two.
+func TestGetPrintJobs_decodesPlateFilaments(t *testing.T) {
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`[{
+			"id":"job-plate",
+			"extensions":{"3mf":{"plateId":4}},
+			"partBuild":{"partCopy":{"metadata":{"plates":[
+				{"id":1,"filamentIds":["1","2"]},
+				{"id":4,"filamentIds":["1"]}
+			]}}}
+		}]`))
+	}))
+
+	got, err := client.GetPrintJobs(context.Background())
+	if err != nil {
+		t.Fatalf("GetPrintJobs: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("jobs = %d, want 1", len(got))
+	}
+	indexes, ok := got[0].PlateFilamentIndexes()
+	if !ok {
+		t.Fatal("PlateFilamentIndexes() = missing, want plate 4")
+	}
+	if _, has := indexes[0]; !has || len(indexes) != 1 {
+		t.Fatalf("indexes = %v, want channel 0", indexes)
+	}
+}
+
 func TestGetPrintJobsPages(t *testing.T) {
 	const pageSize = 200
 

@@ -185,9 +185,14 @@ func JobFilaments(
 	overrides := effectiveMaterialAssignments(job)
 	overridden := make(map[int]struct{}, len(overrides))
 	lines := make([]JobMaterial, 0, len(overrides)+len(partAssignments))
+	plate, limited := job.PlateFilamentIndexes()
 	for _, key := range sortedChannelKeys(overrides) {
 		idx, err := strconv.Atoi(key)
 		if err != nil {
+			continue
+		}
+		if !channelUsed(idx, plate, limited) {
+			overridden[idx] = struct{}{}
 			continue
 		}
 		colors := colorsFromSpecs(overrides[key], variantsByID, materialsByID)
@@ -199,6 +204,9 @@ func JobFilaments(
 	}
 
 	for _, rows := range groupPartAssignments(partAssignments, overridden) {
+		if len(rows) == 0 || !channelUsed(rows[0].Index, plate, limited) {
+			continue
+		}
 		colors := make([]MatchedFilament, 0, len(rows))
 		for _, assignment := range rows {
 			colors = append(colors, buildMatchedFilament(assignment, variantsByID, materialsByID))
@@ -277,10 +285,15 @@ func effectiveMaterialAssignments(job printago.PrintJob) printago.MaterialAssign
 func requirementSlots(job printago.PrintJob, partAssignments []printago.PartMaterialAssignment) []reqSlot {
 	overrides := effectiveMaterialAssignments(job)
 	overridden := make(map[int]struct{}, len(overrides))
+	plate, limited := job.PlateFilamentIndexes()
 	slots := make([]reqSlot, 0, len(partAssignments)+len(overrides))
 	for _, key := range sortedChannelKeys(overrides) {
 		idx, err := strconv.Atoi(key)
 		if err != nil {
+			continue
+		}
+		if !channelUsed(idx, plate, limited) {
+			overridden[idx] = struct{}{}
 			continue
 		}
 		slot, ok := slotFromSpecs(overrides[key])
@@ -291,6 +304,9 @@ func requirementSlots(job printago.PrintJob, partAssignments []printago.PartMate
 		slots = append(slots, slot)
 	}
 	for _, options := range groupPartAssignments(partAssignments, overridden) {
+		if len(options) == 0 || !channelUsed(options[0].Index, plate, limited) {
+			continue
+		}
 		slots = append(slots, reqSlot{options: options})
 	}
 	return slots
@@ -322,6 +338,14 @@ func matchedOption(printerSlots []printago.PrinterSlot, options []printago.PartM
 		}
 	}
 	return printago.PartMaterialAssignment{}, false
+}
+
+func channelUsed(idx int, plate map[int]struct{}, limited bool) bool {
+	if !limited {
+		return true
+	}
+	_, ok := plate[idx]
+	return ok
 }
 
 func sortedChannelKeys(assignments printago.MaterialAssignments) []string {

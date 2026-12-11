@@ -366,6 +366,28 @@ func TestBuildPlanPrioritizedMemberKeepsItsMark(t *testing.T) {
 	}
 }
 
+func TestBuildPlanSkipsLowPriorityWhenLaneIsOff(t *testing.T) {
+	in := planInput(
+		[]smartqueue.PlanJob{job("low", 1000, ago(0))},
+		map[string]string{"p1": "Alpha"},
+		[]smartqueue.PlanGroup{matchedGroup("low", []string{"low"}, "p1")},
+	)
+	in.SkipLowPriority = true
+	plan := smartqueue.BuildPlan(in)
+	if plan.Rows["low"] != (smartqueue.Row{Status: "waiting"}) {
+		t.Errorf("skipped low = %+v, want waiting", plan.Rows["low"])
+	}
+
+	on := smartqueue.BuildPlan(planInput(
+		[]smartqueue.PlanJob{job("low", 1000, ago(0))},
+		map[string]string{"p1": "Alpha"},
+		[]smartqueue.PlanGroup{matchedGroup("low", []string{"low"}, "p1")},
+	))
+	if on.Rows["low"].Status != "assigned" || on.Rows["low"].PrinterID != "p1" {
+		t.Errorf("enabled low = %+v, want assigned to p1", on.Rows["low"])
+	}
+}
+
 func TestBuildPlanLowPriorityWaitsForNormal(t *testing.T) {
 	plan := smartqueue.BuildPlan(planInput(
 		[]smartqueue.PlanJob{

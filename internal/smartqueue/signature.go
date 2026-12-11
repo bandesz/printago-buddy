@@ -37,6 +37,8 @@ type SignatureInput struct {
 	Printers          []SignaturePrinter
 	PrioritizedJobIDs []string
 	HalfLife          time.Duration
+	// ProcessLowPriority is whether the low-priority queue is being run.
+	ProcessLowPriority bool
 }
 
 // AssignmentSignature digests the inputs that change job-to-printer pairs.
@@ -54,11 +56,12 @@ func DispatchSignature(in SignatureInput) string {
 }
 
 type digestDoc struct {
-	Jobs        []digestJob     `json:"jobs"`
-	Printers    []digestPrinter `json:"printers"`
-	Prioritized []string        `json:"prioritized,omitempty"`
-	Ready       []digestReady   `json:"ready,omitempty"`
-	HalfLife    int64           `json:"halfLife,omitempty"`
+	Jobs               []digestJob     `json:"jobs"`
+	Printers           []digestPrinter `json:"printers"`
+	Prioritized        []string        `json:"prioritized,omitempty"`
+	Ready              []digestReady   `json:"ready,omitempty"`
+	HalfLife           int64           `json:"halfLife,omitempty"`
+	ProcessLowPriority bool            `json:"processLowPriority"`
 }
 
 type digestJob struct {
@@ -105,6 +108,7 @@ func assignmentDoc(in SignatureInput) digestDoc {
 	if in.HalfLife > 0 {
 		doc.HalfLife = int64(in.HalfLife)
 	}
+	doc.ProcessLowPriority = in.ProcessLowPriority
 	return doc
 }
 

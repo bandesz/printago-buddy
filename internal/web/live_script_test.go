@@ -54,7 +54,7 @@ const livePrintersPanelHTML = `<body data-live-page="printers" data-live-root="p
 	`<div id="printer-panel" hidden>` +
 	`<div id="printer-panel-backdrop"></div>` +
 	`<div role="dialog">` +
-	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-heading"><button type="button" id="printer-panel-close">Close</button></div>` +
 	`<div id="printer-panel-error"></div>` +
 	`<div id="printer-panel-body"></div>` +
 	`</div></div></body>`
@@ -80,7 +80,7 @@ const livePrinterCommandPanelHTML = `<body data-live-page="printers" data-live-r
 	`<div id="printer-panel" hidden>` +
 	`<div id="printer-panel-backdrop"></div>` +
 	`<div role="dialog">` +
-	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-heading"><button type="button" id="printer-panel-close">Close</button></div>` +
 	`<div id="printer-panel-error"></div>` +
 	`<div id="printer-panel-body"></div>` +
 	`</div></div></body>`
@@ -105,7 +105,7 @@ const livePrintersJobPanelHTML = `<body data-live-page="printers" data-live-root
 	`<div id="printer-panel" hidden>` +
 	`<div id="printer-panel-backdrop"></div>` +
 	`<div role="dialog">` +
-	`<button type="button" id="printer-panel-close">Close</button>` +
+	`<div id="printer-panel-heading"><button type="button" id="printer-panel-close">Close</button></div>` +
 	`<div id="printer-panel-error"></div>` +
 	`<div id="printer-panel-body"></div>` +
 	`</div></div></body>`
@@ -1594,16 +1594,22 @@ function panelHidden() {
 }
 
 function panelTitle() {
+  var heading = document.getElementById('printer-panel-heading');
+  var title = heading && heading.getElementById ? heading.getElementById('printer-panel-title') : null;
+  if (title) return title.textContent;
   var body = document.getElementById('printer-panel-body');
   if (!body || !body.getElementById) return '';
-  var title = body.getElementById('printer-panel-title');
+  title = body.getElementById('printer-panel-title');
   return title ? title.textContent : '';
 }
 
 function panelBadge() {
+  var heading = document.getElementById('printer-panel-heading');
+  var badge = heading && heading.querySelector ? heading.querySelector('.status-badge') : null;
+  if (badge) return badge.textContent;
   var body = document.getElementById('printer-panel-body');
   if (!body || !body.querySelector) return '';
-  var badge = body.querySelector('.status-badge');
+  badge = body.querySelector('.status-badge');
   return badge ? badge.textContent : '';
 }
 

@@ -57,6 +57,12 @@ type Server struct {
 	// SetChamberLight does not run while chamberMu is held.
 	chamberMu   sync.Mutex
 	chamberHold map[string]chamberLightHold
+	// lowMu guards the processLowPriorityJobs cache. The printers page reads
+	// the store setting at most once per lowPriorityTTL.
+	lowMu    sync.Mutex
+	lowAt    time.Time
+	lowOn    bool
+	lowKnown bool
 }
 
 // chamberLightHold is one successful chamber post and the stat sequence then stored.

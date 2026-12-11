@@ -35,12 +35,14 @@ func CurrentJob(printer printago.Printer, active []printago.PrintJob) *printago.
 }
 
 // NextJobs returns the next pending job for each printer that receives one.
-func NextJobs(printers []printago.Printer, pending []printago.PrintJob, active []printago.PrintJob, plan *smartqueue.Plan, groups []smartqueue.PlanGroup) map[string]printago.PrintJob {
+// processLowPriority is false when the store is not running the low-priority
+// queue. Those jobs are left off the printer.
+func NextJobs(printers []printago.Printer, pending []printago.PrintJob, active []printago.PrintJob, plan *smartqueue.Plan, groups []smartqueue.PlanGroup, processLowPriority bool) map[string]printago.PrintJob {
 	idle := idleOnline(printers, active)
 	if plan != nil && plan.Enabled {
-		return assignedFromPlan(idle, pending, plan)
+		return assignedFromPlan(idle, pending, plan, processLowPriority)
 	}
-	return assignedFromPreview(idle, printers, pending, groups)
+	return assignedFromPreview(idle, printers, pending, groups, processLowPriority)
 }
 
 func printingJobID(printer printago.Printer) string {
@@ -107,7 +109,7 @@ func idleOnline(printers []printago.Printer, active []printago.PrintJob) map[str
 	return idle
 }
 
-func assignedFromPlan(idle map[string]printago.Printer, pending []printago.PrintJob, plan *smartqueue.Plan) map[string]printago.PrintJob {
+func assignedFromPlan(idle map[string]printago.Printer, pending []printago.PrintJob, plan *smartqueue.Plan, processLowPriority bool) map[string]printago.PrintJob {
 	byID := indexJobs(pending)
 	out := make(map[string]printago.PrintJob)
 	for jobID, row := range plan.Rows {
@@ -118,7 +120,7 @@ func assignedFromPlan(idle map[string]printago.Printer, pending []printago.Print
 			continue
 		}
 		job, ok := byID[jobID]
-		if !ok || parentSet(job) {
+		if !ok || !schedulable(job, processLowPriority) {
 			continue
 		}
 		current, taken := out[row.PrinterID]
@@ -136,13 +138,13 @@ func preferAssigned(job, current printago.PrintJob) bool {
 	return job.ID < current.ID
 }
 
-func assignedFromPreview(idle map[string]printago.Printer, printers []printago.Printer, pending []printago.PrintJob, groups []smartqueue.PlanGroup) map[string]printago.PrintJob {
+func assignedFromPreview(idle map[string]printago.Printer, printers []printago.Printer, pending []printago.PrintJob, groups []smartqueue.PlanGroup, processLowPriority bool) map[string]printago.PrintJob {
 	tags := make(map[string][]string, len(printers))
 	for _, printer := range printers {
 		tags[printer.ID] = printer.Tags
 	}
 	out := make(map[string]printago.PrintJob)
-	for _, job := range eligiblePending(pending) {
+	for _, job := range eligiblePending(pending, processLowPriority) {
 		group, ok := groupFor(groups, job.ID)
 		if !ok {
 			continue
@@ -168,10 +170,10 @@ func indexJobs(jobs []printago.PrintJob) map[string]printago.PrintJob {
 	return out
 }
 
-func eligiblePending(pending []printago.PrintJob) []printago.PrintJob {
+func eligiblePending(pending []printago.PrintJob, processLowPriority bool) []printago.PrintJob {
 	jobs := make([]printago.PrintJob, 0, len(pending))
 	for _, job := range pending {
-		if !parentSet(job) {
+		if schedulable(job, processLowPriority) {
 			jobs = append(jobs, job)
 		}
 	}
@@ -186,6 +188,13 @@ func eligiblePending(pending []printago.PrintJob) []printago.PrintJob {
 
 func parentSet(job printago.PrintJob) bool {
 	return job.ParentJobID != nil && *job.ParentJobID != ""
+}
+
+func schedulable(job printago.PrintJob, processLowPriority bool) bool {
+	if parentSet(job) {
+		return false
+	}
+	return processLowPriority || job.Priority != smartqueue.LowPriority
 }
 
 func groupFor(groups []smartqueue.PlanGroup, jobID string) (smartqueue.PlanGroup, bool) {

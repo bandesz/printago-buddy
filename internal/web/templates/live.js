@@ -148,6 +148,7 @@ function openPrinterPanel(card) {
     var body = document.getElementById("printer-panel-body");
     if (!template || !panel || !body) return;
     body.innerHTML = template.innerHTML;
+    placePrinterPanelHeading();
     panel.removeAttribute("hidden");
     panelPrinterID = id;
 }
@@ -162,9 +163,33 @@ function refreshPrinterPanel() {
         document.getElementById("printer-panel-error").textContent = "";
         panel.setAttribute("hidden", "");
         panelPrinterID = "";
+        clearPrinterPanelHeading();
         return;
     }
     body.innerHTML = template.innerHTML;
+    placePrinterPanelHeading();
+}
+
+function clearPrinterPanelHeading() {
+    var heading = document.getElementById("printer-panel-heading");
+    var closeBtn = document.getElementById("printer-panel-close");
+    if (!heading || !closeBtn) return;
+    var children = heading.children;
+    for (var i = children.length - 1; i >= 0; i--) {
+        if (children[i] !== closeBtn) children[i].remove();
+    }
+}
+
+function placePrinterPanelHeading() {
+    var body = document.getElementById("printer-panel-body");
+    var closeBtn = document.getElementById("printer-panel-close");
+    var heading = document.getElementById("printer-panel-heading");
+    if (!heading || !body || !closeBtn) return;
+    clearPrinterPanelHeading();
+    var title = body.querySelector("#printer-panel-title");
+    var badge = body.querySelector(".status-badge");
+    if (badge) heading.prepend(badge);
+    if (title) heading.prepend(title);
 }
 
 document.onclick = function (ev) {

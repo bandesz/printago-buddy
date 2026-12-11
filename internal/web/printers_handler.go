@@ -48,6 +48,7 @@ type printerCard struct {
 	JobName         string
 	JobID           string
 	Temps           []string
+	LocalPrint      bool
 }
 
 // readyConfirmKey marks the refresh started by a successful ready post.
@@ -413,7 +414,7 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 			banner = plan.Err
 		}
 	}
-	nextByPrinter := NextJobs(printers, pending, active, nextPlan, groups)
+	nextByPrinter := NextJobs(printers, pending, active, nextPlan, groups, s.processLowPriority(matchCtx))
 
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
@@ -429,6 +430,38 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	}
 	s.storeArticles(cards)
 	return commitPrinters(view)
+}
+
+// lowPriorityTTL is how long a printers view reuses processLowPriorityJobs.
+const lowPriorityTTL = 15 * time.Second
+
+// processLowPriority reports whether the store is running the low-priority queue.
+// A failed read keeps the last value. The first failed read leaves the queue on.
+func (s *Server) processLowPriority(ctx context.Context) bool {
+	s.lowMu.Lock()
+	if s.lowKnown && time.Since(s.lowAt) < lowPriorityTTL {
+		on := s.lowOn
+		s.lowMu.Unlock()
+		return on
+	}
+	s.lowMu.Unlock()
+
+	settings, err := s.client.GetStoreSettings(ctx)
+	if err != nil {
+		slog.Warn("web: failed to fetch store settings", "error", err)
+		s.lowMu.Lock()
+		defer s.lowMu.Unlock()
+		if s.lowKnown {
+			return s.lowOn
+		}
+		return true
+	}
+	s.lowMu.Lock()
+	defer s.lowMu.Unlock()
+	s.lowKnown = true
+	s.lowAt = time.Now()
+	s.lowOn = settings.ProcessLowPriorityJobs
+	return s.lowOn
 }
 
 func (s *Server) printersBanner(banner string) printersView {
@@ -538,7 +571,7 @@ func degradedPrinterCards(printers []printago.Printer) []printerCard {
 			ID:           printer.ID,
 			Name:         printer.Name,
 			Status:       status,
-			Badge:        BadgeText(status, ""),
+			Badge:        BadgeText(status, "", printer.ConfirmedReady),
 			ReadyChecked: printer.ConfirmedReady,
 		})
 	}
@@ -564,26 +597,41 @@ func (s *Server) printerCard(
 		}
 	}
 	card.Status = Classify(printer.IsOnline, current, sample.Event, next)
+	stat := s.printerStat(printer.ID)
+	activity := ""
+	if current == nil {
+		activity = PrinterActivity(stat.State)
+	}
+	if activity != "" && (card.Status == "ready" || card.Status == "unmatched") {
+		card.Status = "running"
+		card.LocalPrint = true
+	}
 	jobStatus := ""
 	if current != nil {
 		jobStatus = current.Status
+	} else if card.LocalPrint {
+		jobStatus = activity
 	}
-	card.Badge = BadgeText(card.Status, jobStatus)
-	switch card.Status {
-	case "running":
+	card.Badge = BadgeText(card.Status, jobStatus, card.ReadyChecked)
+	switch {
+	case card.LocalPrint:
+		card.JobName = localJobName(stat.TaskName)
+		card.ShowPlaceholder = true
+		card.Progress, card.TimeLeft = runningProgress(printago.PrintTelemetry{}, stat)
+	case card.Status == "running":
 		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		card.Progress, card.TimeLeft = runningProgress(sample, s.printStat(printer.ID, current.ID))
-	case "error":
+	case card.Status == "error":
 		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
 		card.Overlay = ErrorOverlay(current, sample.Event)
-	case "ready":
+	case card.Status == "ready":
 		card.JobName = panelJobName(next)
 		card.Thumbnail = next.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)
@@ -611,16 +659,31 @@ func (s *Server) heaterLines(printerID string) []string {
 	return FormatHeaters(s.printerStats()[printerID].Heaters)
 }
 
-// printStat returns the live printer-stats sample when it belongs to this job.
-func (s *Server) printStat(printerID, jobID string) realtime.PrinterStat {
-	if s.printerStats == nil || jobID == "" {
+// printerStat returns the latest printer-stats sample for this printer.
+func (s *Server) printerStat(printerID string) realtime.PrinterStat {
+	if s.printerStats == nil {
 		return realtime.PrinterStat{}
 	}
-	stat := s.printerStats()[printerID]
+	return s.printerStats()[printerID]
+}
+
+// printStat returns the live printer-stats sample when it belongs to this job.
+func (s *Server) printStat(printerID, jobID string) realtime.PrinterStat {
+	if jobID == "" {
+		return realtime.PrinterStat{}
+	}
+	stat := s.printerStat(printerID)
 	if stat.PrintJobID != jobID {
 		return realtime.PrinterStat{}
 	}
 	return stat
+}
+
+func localJobName(task string) string {
+	if task != "" {
+		return task
+	}
+	return "Local print"
 }
 
 // runningProgress prefers the live printer-stat percent. timeRemaining on that

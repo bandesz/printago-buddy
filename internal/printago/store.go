@@ -424,12 +424,55 @@ func copyPrintJob(job PrintJob) PrintJob {
 	job.PrintingStartedAt = copyStringPtr(job.PrintingStartedAt)
 	job.RequiredPrinterTags = copyStringMap(job.RequiredPrinterTags)
 	job.MaterialAssignments = copyMaterialAssignments(job.MaterialAssignments)
-	if job.PartBuild != nil {
-		build := *job.PartBuild
-		build.MaterialAssignments = copyMaterialAssignments(job.PartBuild.MaterialAssignments)
-		job.PartBuild = &build
-	}
+	job.Extensions = copyExtensions(job.Extensions)
+	job.PartBuild = copyPartBuild(job.PartBuild)
 	return job
+}
+
+func copyPartBuild(in *PartBuild) *PartBuild {
+	if in == nil {
+		return nil
+	}
+	build := *in
+	build.MaterialAssignments = copyMaterialAssignments(in.MaterialAssignments)
+	build.PartCopy = copyPartCopy(in.PartCopy)
+	return &build
+}
+
+func copyPartCopy(in *PartCopy) *PartCopy {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Metadata = copyPartMetadata(in.Metadata)
+	return &out
+}
+
+func copyPartMetadata(in *PartMetadata) *PartMetadata {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Plates != nil {
+		out.Plates = make([]PartPlate, len(in.Plates))
+		for i, plate := range in.Plates {
+			plate.FilamentIDs = append([]string(nil), plate.FilamentIDs...)
+			out.Plates[i] = plate
+		}
+	}
+	return &out
+}
+
+func copyExtensions(in *PrintJobExtensions) *PrintJobExtensions {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.ThreeMF != nil {
+		plate := *in.ThreeMF
+		out.ThreeMF = &plate
+	}
+	return &out
 }
 
 func copyStringPtr(in *string) *string {
@@ -1856,12 +1899,15 @@ func decodePrintJob(id string, raw json.RawMessage) (map[string]json.RawMessage,
 	return keys, job, nil
 }
 
-// keepAbsentPrintJobFields copies partBuild and the thumbnail URIs from prev
-// when present does not contain that key. A present key, including null, stays
-// as it was decoded.
+// keepAbsentPrintJobFields copies partBuild, extensions, and the thumbnail
+// URIs from prev when present does not contain that key. A present key,
+// including null, stays as it was decoded.
 func keepAbsentPrintJobFields(job *PrintJob, present map[string]json.RawMessage, prev *PrintJob) {
 	if _, ok := present["partBuild"]; !ok {
 		job.PartBuild = prev.PartBuild
+	}
+	if _, ok := present["extensions"]; !ok {
+		job.Extensions = prev.Extensions
 	}
 	if _, ok := present["buildThumbnailUri"]; !ok {
 		job.BuildThumbnailURI = prev.BuildThumbnailURI

@@ -137,10 +137,34 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestPrinterActivity(t *testing.T) {
+	tests := []struct {
+		state string
+		want  string
+	}{
+		{state: "RUNNING", want: "printing"},
+		{state: "printing", want: "printing"},
+		{state: "PAUSE", want: "paused"},
+		{state: "paused", want: "paused"},
+		{state: "FINISH", want: ""},
+		{state: "IDLE", want: ""},
+		{state: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.state, func(t *testing.T) {
+			got := web.PrinterActivity(tt.state)
+			if got != tt.want {
+				t.Errorf("PrinterActivity(%q) = %q, want %q", tt.state, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestBadgeText(t *testing.T) {
 	tests := []struct {
 		status    string
 		jobStatus string
+		ready     bool
 		want      string
 	}{
 		{status: "offline", jobStatus: "", want: "Offline"},
@@ -149,15 +173,16 @@ func TestBadgeText(t *testing.T) {
 		{status: "running", jobStatus: "paused", want: "Paused"},
 		{status: "running", jobStatus: "sending-to-printer", want: "Sending"},
 		{status: "running", jobStatus: "", want: "Running"},
-		{status: "ready", jobStatus: "", want: "Ready"},
-		{status: "unmatched", jobStatus: "", want: "Unmatched"},
+		{status: "ready", jobStatus: "", ready: true, want: "Ready"},
+		{status: "ready", jobStatus: "", ready: false, want: "Waiting"},
+		{status: "unmatched", jobStatus: "", ready: false, want: "Unmatched"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
-			got := web.BadgeText(tt.status, tt.jobStatus)
+			got := web.BadgeText(tt.status, tt.jobStatus, tt.ready)
 			if got != tt.want {
-				t.Errorf("BadgeText(%q, %q) = %q, want %q", tt.status, tt.jobStatus, got, tt.want)
+				t.Errorf("BadgeText(%q, %q, %v) = %q, want %q", tt.status, tt.jobStatus, tt.ready, got, tt.want)
 			}
 		})
 	}
