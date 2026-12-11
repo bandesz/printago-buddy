@@ -14,6 +14,8 @@
 
 {{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><input id="ready-{{.ID}}" type="checkbox"{{if eq .Status "running"}} disabled{{else}} onchange="this.form.submit()"{{end}}{{if .ReadyChecked}} checked{{end}}></form>{{end}}
 
+{{define "chamber-light"}}<form method="POST" action="/printers/light"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="light" value="chamber"><input type="hidden" name="state" value="{{if .ChamberOn}}off{{else}}on{{end}}"><label>Chamber<input id="light-chamber" type="checkbox" onchange="this.form.submit()"{{if .ChamberOn}} checked{{end}}></label></form>{{end}}
+
 {{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span></div>{{end}}
 
 {{define "job-actions"}}<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="stop-print">Stop</button></form>{{end}}
@@ -31,6 +33,7 @@
 {{if .Overlay}}<div id="panel-job-error">{{.Overlay}}</div>{{end}}
 {{end}}
 {{if .JobID}}{{template "job-actions" .}}{{end}}
+{{template "chamber-light" .}}
 </template>{{end}}
 
 {{define "content"}}

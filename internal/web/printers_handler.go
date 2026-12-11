@@ -37,6 +37,7 @@ type printerCard struct {
 	Name            string
 	Status          string
 	ReadyChecked    bool
+	ChamberOn       bool
 	ShowPlaceholder bool
 	Thumbnail       string
 	Materials       []JobMaterial
@@ -236,7 +237,42 @@ func (s *Server) handlePrinterLight(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	err := s.client.SetChamberLight(ctx, id, on)
+	if err == nil {
+		state := "off"
+		if on {
+			state = "on"
+		}
+		s.setChamberHold(id, state)
+	}
 	s.finishPrinterPost(w, r, id, "Failed to set chamber light: ", "web: failed to set chamber light", err)
+}
+
+func (s *Server) setChamberHold(id, state string) {
+	s.chamberMu.Lock()
+	defer s.chamberMu.Unlock()
+	if s.chamberHold == nil {
+		s.chamberHold = map[string]string{}
+	}
+	s.chamberHold[id] = state
+}
+
+// chamberOn is the chamber checkbox. A hold wins until the stat echoes it.
+// printerStats is read before chamberMu is taken.
+func (s *Server) chamberOn(printerID string) bool {
+	stat := ""
+	if s.printerStats != nil {
+		stat = s.printerStats()[printerID].ChamberLight
+	}
+	s.chamberMu.Lock()
+	defer s.chamberMu.Unlock()
+	hold, ok := s.chamberHold[printerID]
+	if !ok {
+		return stat == "on"
+	}
+	if stat == hold {
+		delete(s.chamberHold, printerID)
+	}
+	return hold == "on"
 }
 
 // readPrinterPost accepts a POST form of at most 1024 bytes with a printer id.
@@ -395,6 +431,9 @@ func (s *Server) printersBanner(banner string) printersView {
 }
 
 func (s *Server) renderPrinterCards(banner string, cards []printerCard) printersView {
+	for i := range cards {
+		cards[i].ChamberOn = s.chamberOn(cards[i].ID)
+	}
 	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
 		Banner:   banner,
 		Printers: cards,

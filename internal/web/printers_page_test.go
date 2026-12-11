@@ -1287,8 +1287,11 @@ func assertNoPanelProgress(t *testing.T, frag string) {
 
 func assertNoPanelControls(t *testing.T, page string) {
 	t.Helper()
-	if strings.Contains(page, `id="light-chamber"`) {
-		t.Fatalf("#light-chamber is present:\n%s", page)
+	if strings.Contains(page, `action="/printers/command"`) {
+		t.Fatalf("printer command control is present:\n%s", page)
+	}
+	if strings.Contains(page, ">Work<") {
+		t.Fatalf("a control labeled Work is present:\n%s", page)
 	}
 }
 
@@ -2726,6 +2729,122 @@ func TestPrintersChamberLight(t *testing.T) {
 	t.Run("transport", func(t *testing.T) {
 		testPrinterPostTransport(t, "/printers/light")
 	})
+}
+
+func TestPrintersChamberLightHold(t *testing.T) {
+	t.Run("echo", func(t *testing.T) {
+		_, srv := newPanelPrinterServer(t)
+		setChamberStat(srv, "off")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+
+		rec := postChamberLight(t, srv, panelJobID, "on")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		setChamberStat(srv, "")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+		setChamberStat(srv, "bright")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+		setChamberStat(srv, "off")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		setChamberStat(srv, "on")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+		setChamberStat(srv, "off")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+		setChamberStat(srv, "bright")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+		setChamberStat(srv, "on")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		api, srv := newPanelPrinterServer(t)
+		setChamberStat(srv, "off")
+		api.lightErr = errors.New("disk full")
+		rec := postChamberLight(t, srv, panelJobID, "on")
+		assertUnprocessable(t, rec, "Failed to set chamber light: disk full")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+
+		api.lightErr = nil
+		rec = postChamberLight(t, srv, panelJobID, "on")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		api.lightErr = errors.New("disk full")
+		rec = postChamberLight(t, srv, panelJobID, "off")
+		assertUnprocessable(t, rec, "Failed to set chamber light: disk full")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+	})
+
+	t.Run("replaces", func(t *testing.T) {
+		_, srv := newPanelPrinterServer(t)
+		setChamberStat(srv, "off")
+		rec := postChamberLight(t, srv, panelJobID, "on")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+
+		setChamberStat(srv, "on")
+		rec = postChamberLight(t, srv, panelJobID, "off")
+		assertNoContent(t, rec)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+
+		setChamberStat(srv, "off")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, false)
+		setChamberStat(srv, "on")
+		assertChamberCheckbox(t, renderPrinters(t, srv), panelJobID, true)
+	})
+}
+
+func setChamberStat(srv *Server, light string) {
+	srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+		return map[string]realtime.PrinterStat{
+			panelJobID: {ChamberLight: light},
+		}
+	})
+}
+
+func postChamberLight(t *testing.T, srv *Server, id, state string) *httptest.ResponseRecorder {
+	t.Helper()
+	return postPrinterAction(t, srv, "/printers/light", url.Values{
+		"id":    {id},
+		"light": {"chamber"},
+		"state": {state},
+	}, true, nil)
+}
+
+func assertChamberCheckbox(t *testing.T, page, id string, checked bool) {
+	t.Helper()
+	frag := panelTemplate(t, page, id)
+	form := formAroundID(t, frag, "light-chamber")
+	open := form[:strings.Index(form, ">")+1]
+	if !strings.Contains(open, `method="POST"`) || !strings.Contains(open, `action="/printers/light"`) {
+		t.Fatalf("#light-chamber form = %s, want POST /printers/light", open)
+	}
+	if got := hiddenInput(t, form, "id"); got != id {
+		t.Fatalf("#light-chamber id = %s, want %s", got, id)
+	}
+	if got := hiddenInput(t, form, "light"); got != "chamber" {
+		t.Fatalf("#light-chamber light = %s, want chamber", got)
+	}
+	wantState := "on"
+	if checked {
+		wantState = "off"
+	}
+	if got := hiddenInput(t, form, "state"); got != wantState {
+		t.Fatalf("#light-chamber state = %s, want %s", got, wantState)
+	}
+	if !strings.Contains(form, ">Chamber<input") {
+		t.Fatalf("#light-chamber is not labeled Chamber:\n%s", form)
+	}
+	tag := openTagAtID(t, form, "light-chamber")
+	if !strings.Contains(tag, `type="checkbox"`) {
+		t.Fatalf("#light-chamber = %s, want a checkbox", tag)
+	}
+	if strings.Contains(tag, "checked") != checked {
+		t.Fatalf("#light-chamber checked = %v, want %v: %s", strings.Contains(tag, "checked"), checked, tag)
+	}
 }
 
 func testChamberLight(t *testing.T, state string, on bool) {
