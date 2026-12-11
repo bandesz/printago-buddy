@@ -295,6 +295,14 @@ func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
 	return nil
 }
 
+func (s *Store) PausePrintJob(ctx context.Context, jobID string) error {
+	return s.inner.PausePrintJob(ctx, jobID)
+}
+
+func (s *Store) ResumePrintJob(ctx context.Context, jobID string) error {
+	return s.inner.ResumePrintJob(ctx, jobID)
+}
+
 func (s *Store) PrioritizePrintJob(ctx context.Context, jobID string) error {
 	return s.inner.PrioritizePrintJob(ctx, jobID)
 }

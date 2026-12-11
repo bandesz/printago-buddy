@@ -1845,6 +1845,10 @@ func (a *enableAPI) GetPartMaterialAssignments(context.Context, string) ([]print
 
 func (a *enableAPI) CancelPrintJob(context.Context, string) error { return nil }
 
+func (a *enableAPI) PausePrintJob(context.Context, string) error { return nil }
+
+func (a *enableAPI) ResumePrintJob(context.Context, string) error { return nil }
+
 func (a *enableAPI) PrioritizePrintJob(_ context.Context, id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

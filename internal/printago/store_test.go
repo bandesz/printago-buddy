@@ -5430,6 +5430,16 @@ func (c *snapshotClient) CancelPrintJob(_ context.Context, jobID string) error {
 	return errors.New("unexpected CancelPrintJob")
 }
 
+func (c *snapshotClient) PausePrintJob(context.Context, string) error {
+	c.record("PausePrintJob", "")
+	return errors.New("unexpected PausePrintJob")
+}
+
+func (c *snapshotClient) ResumePrintJob(context.Context, string) error {
+	c.record("ResumePrintJob", "")
+	return errors.New("unexpected ResumePrintJob")
+}
+
 func (c *snapshotClient) PrioritizePrintJob(context.Context, string) error {
 	c.record("PrioritizePrintJob", "")
 	return errors.New("unexpected PrioritizePrintJob")

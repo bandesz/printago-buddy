@@ -772,6 +772,10 @@ func (c *viewClient) CancelPrintJob(context.Context, string) error {
 	return nil
 }
 
+func (c *viewClient) PausePrintJob(context.Context, string) error { return nil }
+
+func (c *viewClient) ResumePrintJob(context.Context, string) error { return nil }
+
 func (c *viewClient) PrioritizePrintJob(context.Context, string) error {
 	c.record("prioritize")
 	return nil

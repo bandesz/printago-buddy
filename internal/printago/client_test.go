@@ -956,6 +956,64 @@ func TestStoreSettingsUpdate(t *testing.T) {
 	}
 }
 
+func TestClientPausePrintJob(t *testing.T) {
+	var gotMethod, gotPath string
+	var body []byte
+	_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	if err := client.PausePrintJob(context.Background(), "job-a"); err != nil {
+		t.Fatalf("PausePrintJob: %v", err)
+	}
+	if body == nil {
+		t.Fatal("PATCH /v1/print-jobs/pause was not called")
+	}
+	if gotMethod != http.MethodPatch {
+		t.Errorf("method = %q, want PATCH", gotMethod)
+	}
+	if gotPath != "/v1/print-jobs/pause" {
+		t.Errorf("path = %q, want /v1/print-jobs/pause", gotPath)
+	}
+	assertJSON(t, body, `{"printJobIds":["job-a"]}`)
+}
+
+func TestClientResumePrintJob(t *testing.T) {
+	var gotMethod, gotPath string
+	var body []byte
+	_, client := newTestServer(t, authHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	if err := client.ResumePrintJob(context.Background(), "job-a"); err != nil {
+		t.Fatalf("ResumePrintJob: %v", err)
+	}
+	if body == nil {
+		t.Fatal("PATCH /v1/print-jobs/resume was not called")
+	}
+	if gotMethod != http.MethodPatch {
+		t.Errorf("method = %q, want PATCH", gotMethod)
+	}
+	if gotPath != "/v1/print-jobs/resume" {
+		t.Errorf("path = %q, want /v1/print-jobs/resume", gotPath)
+	}
+	assertJSON(t, body, `{"printJobIds":["job-a"]}`)
+}
+
 func TestUpdatePrintJobTags(t *testing.T) {
 	cases := []struct {
 		name string

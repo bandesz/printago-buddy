@@ -1192,6 +1192,10 @@ func (c *recordingClient) GetPartMaterialAssignments(context.Context, string) ([
 	return nil, nil
 }
 
+func (c *recordingClient) PausePrintJob(context.Context, string) error { return nil }
+
+func (c *recordingClient) ResumePrintJob(context.Context, string) error { return nil }
+
 func (c *recordingClient) CancelPrintJob(_ context.Context, id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

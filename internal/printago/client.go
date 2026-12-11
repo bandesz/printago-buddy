@@ -47,6 +47,8 @@ type ClientInterface interface {
 	GetPrintJobTelemetry(ctx context.Context, id string) (PrintTelemetry, error)
 	GetPartMaterialAssignments(ctx context.Context, partID string) ([]PartMaterialAssignment, error)
 	CancelPrintJob(ctx context.Context, jobID string) error
+	PausePrintJob(ctx context.Context, jobID string) error
+	ResumePrintJob(ctx context.Context, jobID string) error
 	PrioritizePrintJob(ctx context.Context, jobID string) error
 	UpdatePrintJobTags(ctx context.Context, jobID string, tags map[string]string) error
 	SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remove []string) error
@@ -323,6 +325,18 @@ func (c *Client) GetActivePrintJobs(ctx context.Context) ([]PrintJob, error) {
 func (c *Client) CancelPrintJob(ctx context.Context, jobID string) error {
 	body := map[string]any{"printJobIds": []string{jobID}}
 	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/cancel", body, nil)
+}
+
+// PausePrintJob pauses a single print job.
+func (c *Client) PausePrintJob(ctx context.Context, jobID string) error {
+	body := map[string]any{"printJobIds": []string{jobID}}
+	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/pause", body, nil)
+}
+
+// ResumePrintJob resumes a single print job.
+func (c *Client) ResumePrintJob(ctx context.Context, jobID string) error {
+	body := map[string]any{"printJobIds": []string{jobID}}
+	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/resume", body, nil)
 }
 
 // PrioritizePrintJob moves a single print job to the front of the queue.

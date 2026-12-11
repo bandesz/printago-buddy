@@ -119,6 +119,8 @@ func (c *passClient) GetPartMaterialAssignments(context.Context, string) ([]prin
 	return nil, nil
 }
 func (c *passClient) CancelPrintJob(context.Context, string) error     { return nil }
+func (c *passClient) PausePrintJob(context.Context, string) error      { return nil }
+func (c *passClient) ResumePrintJob(context.Context, string) error     { return nil }
 func (c *passClient) PrioritizePrintJob(context.Context, string) error { return nil }
 func (c *passClient) UpdatePrintJobTags(context.Context, string, map[string]string) error {
 	return nil

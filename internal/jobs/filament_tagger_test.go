@@ -57,6 +57,8 @@ func (m *mockClient) GetPartMaterialAssignments(_ context.Context, _ string) ([]
 	return nil, nil
 }
 func (m *mockClient) CancelPrintJob(_ context.Context, _ string) error     { return nil }
+func (m *mockClient) PausePrintJob(_ context.Context, _ string) error      { return nil }
+func (m *mockClient) ResumePrintJob(_ context.Context, _ string) error     { return nil }
 func (m *mockClient) PrioritizePrintJob(_ context.Context, _ string) error { return nil }
 func (m *mockClient) GetStoreSettings(_ context.Context) (printago.StoreSettings, error) {
 	return printago.StoreSettings{}, nil
