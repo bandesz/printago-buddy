@@ -158,7 +158,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: toggle hold, button markup
 
 ### Task 4.3: Chamber light hold
-**Status:** in progress
+**Status:** done — `a2c238c`
 - Files: Modify `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`
 - TDD: yes
 - UI flow: Flow 8 steps 3–4
@@ -167,7 +167,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: checkbox revert in the script
 
 ### Task 4.4: Printer buttons and the chamber toggle
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/templates/live.js`, Test `internal/web/printers_page_test.go`, `internal/web/live_script_test.go`
 - TDD: no (UI flow)
 - UI flow: Flow 7, Flow 8
