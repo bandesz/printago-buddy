@@ -109,7 +109,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: status hold, HTTP routes
 
 ### Task 3.2: Job status hold
-**Status:** in progress
+**Status:** done — `ebc54e7`
 - Files: Modify `internal/printago/store.go`, Test `internal/printago/store_test.go`
 - TDD: yes
 - UI flow: Flow 4 step 3, Flow 5 step 3
@@ -118,7 +118,7 @@ UI and its flow tests ship in the same batch. There is no browser runner. HTTP t
 - Out of scope: panel HTML
 
 ### Task 3.3: Job post routes
-**Status:** pending
+**Status:** in progress
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, Test `internal/web/printers_page_test.go`, `AGENTS.md`
 - TDD: no (UI flow)
 - UI flow: Flow 4, Flow 5, Flow 6 error paths for the HTTP result
