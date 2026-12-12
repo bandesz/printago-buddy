@@ -120,20 +120,16 @@ func (s *Session) Set(ctx context.Context, entityID string, on bool) error {
 	if s.Status() != statusUp {
 		return ErrUnreachable
 	}
-	s.mu.Lock()
-	item, ok := s.cache[entityID]
-	s.mu.Unlock()
-	if !ok {
-		return ErrNotFound
-	}
-	if item.state != "on" && item.state != "off" {
-		return ErrUnavailable
+	seen, err := s.cachedToggle(entityID)
+	if err != nil {
+		return err
 	}
 	done := make(chan error, 1)
 	if err := s.enqueue(setCommand{
 		ctx:      ctx,
 		entityID: entityID,
 		on:       on,
+		seen:     seen,
 		done:     done,
 	}); err != nil {
 		return err
@@ -264,30 +260,44 @@ func (s *Session) attempt(ctx context.Context) (resetDelay bool, err error) {
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
-	if err := expectType(ctx, conn, "auth_required"); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return expectType(step, conn, "auth_required")
+	}); err != nil {
 		return false, err
 	}
-	if err := writeJSON(ctx, conn, struct {
-		Type        string `json:"type"`
-		AccessToken string `json:"access_token"`
-	}{Type: "auth", AccessToken: s.token}); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return writeJSON(step, conn, struct {
+			Type        string `json:"type"`
+			AccessToken string `json:"access_token"`
+		}{Type: "auth", AccessToken: s.token})
+	}); err != nil {
 		return false, err
 	}
-	if err := readAuthResult(ctx, conn); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return readAuthResult(step, conn)
+	}); err != nil {
 		return false, err
 	}
-	if err := writeJSON(ctx, conn, clientCommand{ID: 1, Type: "get_states"}); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return writeJSON(step, conn, clientCommand{ID: 1, Type: "get_states"})
+	}); err != nil {
 		return true, err
 	}
 	var states []entityState
-	if err := readResult(ctx, conn, 1, &states); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return readResult(step, conn, 1, &states)
+	}); err != nil {
 		return true, err
 	}
 	s.replaceCache(cacheFromStates(states))
-	if err := writeJSON(ctx, conn, clientCommand{ID: 2, Type: "subscribe_events", EventType: "state_changed"}); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return writeJSON(step, conn, clientCommand{ID: 2, Type: "subscribe_events", EventType: "state_changed"})
+	}); err != nil {
 		return true, err
 	}
-	if err := readResult(ctx, conn, 2, nil); err != nil {
+	if err := withinDialTimeout(ctx, func(step context.Context) error {
+		return readResult(step, conn, 2, nil)
+	}); err != nil {
 		return true, err
 	}
 	s.openCommands()
@@ -296,6 +306,12 @@ func (s *Session) attempt(ctx context.Context) (resetDelay bool, err error) {
 	slog.Info("homeassistant: connected")
 	s.notify()
 	return true, s.readForever(ctx, conn)
+}
+
+func withinDialTimeout(ctx context.Context, fn func(context.Context) error) error {
+	step, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	return fn(step)
 }
 
 func (s *Session) open(ctx context.Context) (*websocket.Conn, error) {
@@ -379,7 +395,21 @@ type setCommand struct {
 	ctx      context.Context
 	entityID string
 	on       bool
+	seen     time.Time
 	done     chan error
+}
+
+func (s *Session) cachedToggle(entityID string) (time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.cache[entityID]
+	if !ok {
+		return time.Time{}, ErrNotFound
+	}
+	if item.state != "on" && item.state != "off" {
+		return time.Time{}, ErrUnavailable
+	}
+	return item.lastUpdated, nil
 }
 
 func replyCommand(cmd setCommand, err error) {
@@ -529,6 +559,10 @@ func (s *Session) execSet(ctx context.Context, conn *websocket.Conn, incoming <-
 		replyCommand(cmd, err)
 		return nil
 	}
+	if _, err := s.cachedToggle(cmd.entityID); err != nil {
+		replyCommand(cmd, err)
+		return nil
+	}
 	service := "turn_off"
 	if cmd.on {
 		service = "turn_on"
@@ -596,18 +630,34 @@ func (s *Session) takeServiceResult(data []byte, id int, cmd setCommand) bool {
 		replyCommand(cmd, errors.New(msg.Error.Message))
 		return true
 	}
+	changed, err := s.storeServiceSuccess(cmd)
+	if changed {
+		s.notify()
+	}
+	replyCommand(cmd, err)
+	return true
+}
+
+func (s *Session) storeServiceSuccess(cmd setCommand) (bool, error) {
 	state := "off"
 	if cmd.on {
 		state = "on"
 	}
 	s.mu.Lock()
-	item := s.cache[cmd.entityID]
+	defer s.mu.Unlock()
+	item, ok := s.cache[cmd.entityID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if item.state != "on" && item.state != "off" {
+		return false, ErrUnavailable
+	}
+	if !item.lastUpdated.Equal(cmd.seen) {
+		return false, nil
+	}
 	item.state = state
 	s.cache[cmd.entityID] = item
-	s.mu.Unlock()
-	s.notify()
-	replyCommand(cmd, nil)
-	return true
+	return true, nil
 }
 
 func readSocket(ctx context.Context, conn *websocket.Conn, incoming chan<- wsMessage, done chan struct{}) {

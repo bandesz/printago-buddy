@@ -877,6 +877,72 @@ func TestSessionReconnect(t *testing.T) {
 		}
 		assertRunning(t, errCh)
 	})
+
+	t.Run("silent handshake retries", func(t *testing.T) {
+		srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+			<-ctx.Done()
+		})
+		s := New(srv.URL, haAccess)
+		s.mu.Lock()
+		s.cache["switch.a01_p1s_plug"] = cachedEntity{state: "on", lastUpdated: mustHATime(t, haT0)}
+		s.mu.Unlock()
+		s.SetReconnectDelays([]time.Duration{time.Millisecond})
+
+		var changes atomic.Int32
+		s.SetOnChange(func() { changes.Add(1) })
+
+		var dials atomic.Int32
+		var started atomic.Int64
+		type retrySnap struct {
+			status string
+			cached int
+		}
+		second := make(chan retrySnap, 1)
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			n := dials.Add(1)
+			if n == 1 {
+				conn, resp, err := websocket.Dial(ctx, url, nil)
+				started.Store(time.Now().UnixNano())
+				return conn, resp, err
+			}
+			s.mu.Lock()
+			cached := len(s.cache)
+			s.mu.Unlock()
+			second <- retrySnap{status: s.Status(), cached: cached}
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+
+		errCh := startSession(t, s)
+		var snap retrySnap
+		select {
+		case snap = <-second:
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for the second dial")
+		}
+		gap := time.Duration(time.Now().UnixNano() - started.Load())
+		if gap < 9*time.Second || gap > 15*time.Second {
+			t.Fatalf("second dial after %s, want the 10s handshake deadline", gap)
+		}
+		if snap.status != "down" {
+			t.Fatalf("Status() at second dial = %q, want down", snap.status)
+		}
+		if snap.cached != 0 {
+			t.Fatalf("cache len at second dial = %d, want 0", snap.cached)
+		}
+		if got := s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		waitFor(t, 2*time.Second, func() bool { return changes.Load() >= 1 })
+		time.Sleep(100 * time.Millisecond)
+		if got := changes.Load(); got != 1 {
+			t.Fatalf("OnChange calls = %d, want 1", got)
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2", got)
+		}
+		assertRunning(t, errCh)
+	})
 }
 
 func TestSessionSet(t *testing.T) {
@@ -1183,6 +1249,202 @@ func TestSessionSet(t *testing.T) {
 			t.Fatalf("State(%s) = %q, want off", plug, got)
 		}
 	})
+
+	t.Run("success leaves a removed plug out", func(t *testing.T) {
+		p := startSetSession(t, []haEntity{{
+			EntityID: plug, State: "off", LastUpdated: haT0,
+		}}, true, false)
+		errCh := make(chan error, 1)
+		go func() { errCh <- p.s.Set(context.Background(), plug, true) }()
+
+		msg := recvWithin(t, p.msgs, 2*time.Second)
+		want := wantService(3, "turn_on", plug)
+		if string(msg) != want {
+			t.Fatalf("call = %s, want %s", msg, want)
+		}
+		p.send(t, stateChangedEvent(plug, "null"))
+		waitFor(t, 2*time.Second, func() bool {
+			_, ok := cachedAt(p.s, plug)
+			return !ok
+		})
+		p.send(t, `{"id":3,"type":"result","success":true}`)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Set = %v, want not found", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Set")
+		}
+		if got := p.state(plug); got != "" {
+			t.Fatalf("State(%s) = %q, want empty", plug, got)
+		}
+		if _, ok := cachedAt(p.s, plug); ok {
+			t.Fatal("removed plug is still in the cache")
+		}
+	})
+
+	t.Run("success leaves a newer sample", func(t *testing.T) {
+		p := startSetSession(t, []haEntity{{
+			EntityID: plug, State: "off", LastUpdated: haT0,
+		}}, true, false)
+		errCh := make(chan error, 1)
+		go func() { errCh <- p.s.Set(context.Background(), plug, true) }()
+
+		msg := recvWithin(t, p.msgs, 2*time.Second)
+		want := wantService(3, "turn_on", plug)
+		if string(msg) != want {
+			t.Fatalf("call = %s, want %s", msg, want)
+		}
+		p.send(t, stateChangedEvent(plug, newStateJSON("off", haT1)))
+		wantUpdated := mustHATime(t, haT1)
+		waitFor(t, 2*time.Second, func() bool {
+			got, ok := p.updated(plug)
+			return ok && got.Equal(wantUpdated)
+		})
+		p.send(t, `{"id":3,"type":"result","success":true}`)
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("Set = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Set")
+		}
+		if got := p.state(plug); got != "off" {
+			t.Fatalf("State(%s) = %q, want off", plug, got)
+		}
+		after, ok := p.updated(plug)
+		if !ok || !after.Equal(wantUpdated) {
+			t.Fatalf("last_updated = %s, want %s", after, wantUpdated)
+		}
+	})
+
+	t.Run("success leaves an unavailable plug", func(t *testing.T) {
+		p := startSetSession(t, []haEntity{{
+			EntityID: plug, State: "off", LastUpdated: haT0,
+		}}, true, false)
+		errCh := make(chan error, 1)
+		go func() { errCh <- p.s.Set(context.Background(), plug, true) }()
+
+		msg := recvWithin(t, p.msgs, 2*time.Second)
+		want := wantService(3, "turn_on", plug)
+		if string(msg) != want {
+			t.Fatalf("call = %s, want %s", msg, want)
+		}
+		p.send(t, stateChangedEvent(plug, newStateJSON("unavailable", haT1)))
+		waitFor(t, 2*time.Second, func() bool { return p.state(plug) == "" && cacheState(p.s, plug) == "unavailable" })
+		p.send(t, `{"id":3,"type":"result","success":true}`)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("Set = %v, want unavailable", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Set")
+		}
+		if got := p.state(plug); got != "" {
+			t.Fatalf("State(%s) = %q, want empty", plug, got)
+		}
+		if got := cacheState(p.s, plug); got != "unavailable" {
+			t.Fatalf("stored state = %q, want unavailable", got)
+		}
+		after, ok := p.updated(plug)
+		wantUpdated := mustHATime(t, haT1)
+		if !ok || !after.Equal(wantUpdated) {
+			t.Fatalf("last_updated = %s, want %s", after, wantUpdated)
+		}
+	})
+
+	t.Run("gone before call_service", func(t *testing.T) {
+		assertExecSetSkips(t, plug, func(s *Session) {
+			s.mu.Lock()
+			delete(s.cache, plug)
+			s.mu.Unlock()
+		}, ErrNotFound)
+	})
+
+	t.Run("unavailable before call_service", func(t *testing.T) {
+		assertExecSetSkips(t, plug, func(s *Session) {
+			s.mu.Lock()
+			s.cache[plug] = cachedEntity{state: "unavailable", lastUpdated: mustHATime(t, haT0)}
+			s.mu.Unlock()
+		}, ErrUnavailable)
+	})
+}
+
+func assertExecSetSkips(t *testing.T, entityID string, prepare func(*Session), want error) {
+	t.Helper()
+	seen := make(chan []byte, 4)
+	conn := dialClient(t, func(conn *websocket.Conn, ctx context.Context) {
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case seen <- append([]byte(nil), data...):
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	s := New("http://ha.local", haAccess)
+	s.mu.Lock()
+	s.cache[entityID] = cachedEntity{state: "off", lastUpdated: mustHATime(t, haT0)}
+	s.mu.Unlock()
+	prepare(s)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() {
+		_ = s.execSet(ctx, conn, make(chan wsMessage), 3, setCommand{
+			ctx:      ctx,
+			entityID: entityID,
+			on:       true,
+			done:     done,
+		})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, want) {
+			t.Fatalf("Set = %v, want %v", err, want)
+		}
+	case msg := <-seen:
+		t.Fatalf("sent %s", msg)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Set")
+	}
+	select {
+	case msg := <-seen:
+		t.Fatalf("sent %s", msg)
+	default:
+	}
+}
+
+func dialClient(t *testing.T, fn func(*websocket.Conn, context.Context)) *websocket.Conn {
+	t.Helper()
+	srv := startHAServer(t, fn)
+	socketURL, err := WebSocketURL(srv.URL)
+	if err != nil {
+		t.Fatalf("WebSocketURL: %v", err)
+	}
+	conn, _, err := websocket.Dial(context.Background(), socketURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "") })
+	return conn
+}
+
+func cacheState(s *Session, entityID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cache[entityID].state
 }
 
 func startSession(t *testing.T, s *Session) <-chan error {
