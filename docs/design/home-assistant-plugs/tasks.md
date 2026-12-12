@@ -187,7 +187,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.3: Toast and confirm in the live script
 
-**Status:** in progress
+**Status:** done — `1b2e5a9`
 
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
@@ -211,7 +211,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.4: Start the session from main
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Create `cmd/printago-buddy/homeassistant.go`, `cmd/printago-buddy/homeassistant_test.go`, Modify `cmd/printago-buddy/main.go`
 - TDD: yes
