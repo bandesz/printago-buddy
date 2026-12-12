@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,8 @@ type Config struct {
 	WebPort             int
 	QueuePollInterval   time.Duration
 	SmartQueueStateFile string
+	HomeAssistantURL    string
+	HomeAssistantToken  string
 }
 
 // Load reads configuration from environment variables and validates that all
@@ -44,6 +47,8 @@ func Load() (*Config, error) {
 		StoreID:             os.Getenv("PRINTAGO_STORE_ID"),
 		WebPort:             webPort,
 		SmartQueueStateFile: stateFile,
+		HomeAssistantURL:    strings.TrimSpace(os.Getenv("HOME_ASSISTANT_URL")),
+		HomeAssistantToken:  strings.TrimSpace(os.Getenv("HOME_ASSISTANT_TOKEN")),
 	}
 
 	if cfg.APIKey == "" {

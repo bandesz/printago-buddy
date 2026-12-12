@@ -35,6 +35,86 @@ func TestLoad_success(t *testing.T) {
 	}
 }
 
+func TestLoad_homeAssistantUnset(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("HOME_ASSISTANT_URL", "")
+	t.Setenv("HOME_ASSISTANT_TOKEN", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.HomeAssistantURL != "" {
+		t.Errorf("HomeAssistantURL = %q, want empty", cfg.HomeAssistantURL)
+	}
+	if cfg.HomeAssistantToken != "" {
+		t.Errorf("HomeAssistantToken = %q, want empty", cfg.HomeAssistantToken)
+	}
+}
+
+func TestLoad_homeAssistantTrims(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("HOME_ASSISTANT_URL", " http://ha.local:8123 ")
+	t.Setenv("HOME_ASSISTANT_TOKEN", " abc ")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.HomeAssistantURL != "http://ha.local:8123" {
+		t.Errorf("HomeAssistantURL = %q, want %q", cfg.HomeAssistantURL, "http://ha.local:8123")
+	}
+	if cfg.HomeAssistantToken != "abc" {
+		t.Errorf("HomeAssistantToken = %q, want %q", cfg.HomeAssistantToken, "abc")
+	}
+}
+
+func TestLoad_homeAssistantURLOnly(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("HOME_ASSISTANT_URL", "http://ha.local:8123")
+	t.Setenv("HOME_ASSISTANT_TOKEN", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.HomeAssistantURL != "http://ha.local:8123" {
+		t.Errorf("HomeAssistantURL = %q, want %q", cfg.HomeAssistantURL, "http://ha.local:8123")
+	}
+	if cfg.HomeAssistantToken != "" {
+		t.Errorf("HomeAssistantToken = %q, want empty", cfg.HomeAssistantToken)
+	}
+}
+
+func TestLoad_homeAssistantTokenOnly(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("HOME_ASSISTANT_URL", "")
+	t.Setenv("HOME_ASSISTANT_TOKEN", "abc")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.HomeAssistantURL != "" {
+		t.Errorf("HomeAssistantURL = %q, want empty", cfg.HomeAssistantURL)
+	}
+	if cfg.HomeAssistantToken != "abc" {
+		t.Errorf("HomeAssistantToken = %q, want %q", cfg.HomeAssistantToken, "abc")
+	}
+}
+
+func TestLoad_homeAssistantMissingAPIKey(t *testing.T) {
+	t.Setenv("PRINTAGO_API_KEY", "")
+	t.Setenv("PRINTAGO_STORE_ID", "test-store")
+	t.Setenv("HOME_ASSISTANT_URL", "http://ha.local:8123")
+	t.Setenv("HOME_ASSISTANT_TOKEN", "abc")
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("expected error when API key is missing, got nil")
+	}
+}
+
 func TestLoad_missingAPIKey(t *testing.T) {
 	t.Setenv("PRINTAGO_API_KEY", "")
 	t.Setenv("PRINTAGO_STORE_ID", "test-store")
