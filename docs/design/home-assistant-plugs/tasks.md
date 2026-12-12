@@ -8,9 +8,12 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ## Batch 1: Home Assistant connection
 
+**Status:** in progress
 **Scope:** Config, entity ids, and the WebSocket session. Excludes: printer markup, `POST /printers/power`, `live.js`, `main`.
 
 ### Task 1.1: Optional Home Assistant env
+
+**Status:** in progress
 
 - Files: Modify `internal/config/config.go`, `internal/config/config_test.go`
 - TDD: yes
@@ -24,6 +27,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Out of scope: Dialing, URL scheme checks
 
 ### Task 1.2: Entity id and socket URL
+
+**Status:** pending
 
 - Files: Create `internal/homeassistant/entity.go`, `internal/homeassistant/entity_test.go`
 - TDD: yes
@@ -42,6 +47,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.3: Connect, authenticate, and load plugs
 
+**Status:** pending
+
 - Files: Create `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -51,7 +58,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
   - A fake server that completes `auth_required`, `auth`, `get_states`, and `subscribe_events` makes `Status()` `up`
   - The auth message is `{"type":"auth","access_token":"<token>"}` and the test token is not written to the log
   - From states `switch.a01_p1s_plug=on`, `switch.other=off`, and `light.lamp=on`, `State("switch.a01_p1s_plug")` is `on` and `State("switch.other")` and `State("light.lamp")` are `""`
-  - A state of `unavailable` is stored so `Set` can tell it from a missing id; `State` still returns `""` for it
+  - A Home Assistant state of `unavailable` makes `State` return `""`, the same as an id that was not in the result. Task 1.7 is what distinguishes them
   - The 257th matching entity in `get_states` is not stored
   - `OnChange` runs after status becomes `up`, and a dial that has not finished does not call `OnChange`
   - Canceling the `Run` context makes `Run` return nil
@@ -59,6 +66,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Out of scope: `state_changed`, ping, reconnect delays, `call_service`
 
 ### Task 1.4: Apply state_changed
+
+**Status:** pending
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -75,6 +84,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.5: Ping timeout clears the cache
 
+**Status:** pending
+
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
 - UI flow: Flow 4
@@ -88,6 +99,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.6: Reconnect without exiting
 
+**Status:** pending
+
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
 - UI flow: Flow 4 step 4
@@ -100,6 +113,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Out of scope: Printer markup
 
 ### Task 1.7: turn_on and turn_off
+
+**Status:** pending
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -120,9 +135,12 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ## Batch 2: Printer page
 
+**Status:** pending
 **Scope:** Plug buttons, the power route, the toast, process wiring, and operator docs. Excludes: smart queue behaviour.
 
 ### Task 2.1: Render the plug button
+
+**Status:** pending
 
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, `internal/web/live_hub.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
@@ -146,6 +164,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.2: POST /printers/power
 
+**Status:** pending
+
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: yes
 - UI flow: Flow 2, Flow 3, Flow 4 direct post, Flow 5, Flow 6 direct post
@@ -166,6 +186,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Error paths: Flow 5's HTTP bodies and Flow 4's direct post ship here. The toast ships in task 2.3
 
 ### Task 2.3: Toast and confirm in the live script
+
+**Status:** pending
 
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
@@ -189,6 +211,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.4: Start the session from main
 
+**Status:** pending
+
 - Files: Create `cmd/printago-buddy/homeassistant.go`, `cmd/printago-buddy/homeassistant_test.go`, Modify `cmd/printago-buddy/main.go`
 - TDD: yes
 - UI flow: N/A
@@ -200,6 +224,8 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Out of scope: README text
 
 ### Task 2.5: Document the operator settings
+
+**Status:** pending
 
 - Files: Modify `README.md`, `.env.example`, `AGENTS.md`
 - TDD: no
