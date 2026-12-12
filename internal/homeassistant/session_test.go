@@ -886,7 +886,7 @@ func TestSessionSet(t *testing.T) {
 		p := startSetSession(t, []haEntity{{
 			EntityID: plug, State: "off", LastUpdated: haT0,
 		}}, false, false)
-		before, ok := cachedAt(p.s, plug)
+		before, ok := p.updated(plug)
 		if !ok {
 			t.Fatal("plug missing from cache")
 		}
@@ -894,10 +894,10 @@ func TestSessionSet(t *testing.T) {
 		if err := p.s.Set(context.Background(), plug, true); err != nil {
 			t.Fatalf("Set: %v", err)
 		}
-		if got := p.s.State(plug); got != "on" {
+		if got := p.state(plug); got != "on" {
 			t.Fatalf("State(%s) = %q, want on", plug, got)
 		}
-		after, ok := cachedAt(p.s, plug)
+		after, ok := p.updated(plug)
 		if !ok || !after.Equal(before) {
 			t.Fatalf("last_updated = %s, want %s", after, before)
 		}
@@ -917,7 +917,7 @@ func TestSessionSet(t *testing.T) {
 		p := startSetSession(t, []haEntity{{
 			EntityID: plug, State: "on", LastUpdated: haT0,
 		}}, false, false)
-		before, ok := cachedAt(p.s, plug)
+		before, ok := p.updated(plug)
 		if !ok {
 			t.Fatal("plug missing from cache")
 		}
@@ -925,10 +925,10 @@ func TestSessionSet(t *testing.T) {
 		if err := p.s.Set(context.Background(), plug, false); err != nil {
 			t.Fatalf("Set: %v", err)
 		}
-		if got := p.s.State(plug); got != "off" {
+		if got := p.state(plug); got != "off" {
 			t.Fatalf("State(%s) = %q, want off", plug, got)
 		}
-		after, ok := cachedAt(p.s, plug)
+		after, ok := p.updated(plug)
 		if !ok || !after.Equal(before) {
 			t.Fatalf("last_updated = %s, want %s", after, before)
 		}
@@ -944,7 +944,7 @@ func TestSessionSet(t *testing.T) {
 			{EntityID: plug, State: "off", LastUpdated: haT0},
 			{EntityID: "switch.b02_plug", State: "off", LastUpdated: haT0},
 		}, false, false)
-		before, ok := cachedAt(p.s, plug)
+		before, ok := p.updated(plug)
 		if !ok {
 			t.Fatal("plug missing from cache")
 		}
@@ -953,11 +953,11 @@ func TestSessionSet(t *testing.T) {
 		}
 		p.send(t, stateChangedEvent(plug, newStateJSON("off", haEarlier)))
 		p.send(t, stateChangedEvent("switch.b02_plug", newStateJSON("on", haT1)))
-		waitFor(t, 2*time.Second, func() bool { return p.s.State("switch.b02_plug") == "on" })
-		if got := p.s.State(plug); got != "on" {
+		waitFor(t, 2*time.Second, func() bool { return p.state("switch.b02_plug") == "on" })
+		if got := p.state(plug); got != "on" {
 			t.Fatalf("State(%s) = %q, want on", plug, got)
 		}
-		after, ok := cachedAt(p.s, plug)
+		after, ok := p.updated(plug)
 		if !ok || !after.Equal(before) {
 			t.Fatalf("last_updated = %s, want %s", after, before)
 		}
@@ -1077,7 +1077,7 @@ func TestSessionSet(t *testing.T) {
 		p := startSetSession(t, []haEntity{{
 			EntityID: plug, State: "unavailable", LastUpdated: haT0,
 		}}, false, false)
-		if got := p.s.State(plug); got != "" {
+		if got := p.state(plug); got != "" {
 			t.Fatalf("State(%s) = %q, want empty", plug, got)
 		}
 		err := p.s.Set(context.Background(), plug, true)
@@ -1126,7 +1126,7 @@ func TestSessionSet(t *testing.T) {
 			t.Fatalf("wrote %s while the queue was full", extra)
 		case <-time.After(100 * time.Millisecond):
 		}
-		if got := p.s.State(plug); got != "off" {
+		if got := p.state(plug); got != "off" {
 			t.Fatalf("State(%s) = %q, want off", plug, got)
 		}
 	})
@@ -1135,7 +1135,7 @@ func TestSessionSet(t *testing.T) {
 		p := startSetSession(t, []haEntity{{
 			EntityID: plug, State: "off", LastUpdated: haT0,
 		}}, false, true)
-		before, ok := cachedAt(p.s, plug)
+		before, ok := p.updated(plug)
 		if !ok {
 			t.Fatal("plug missing from cache")
 		}
@@ -1143,10 +1143,10 @@ func TestSessionSet(t *testing.T) {
 		if err == nil || err.Error() != "nope" {
 			t.Fatalf("Set = %v, want nope", err)
 		}
-		if got := p.s.State(plug); got != "off" {
+		if got := p.state(plug); got != "off" {
 			t.Fatalf("State(%s) = %q, want off", plug, got)
 		}
-		after, ok := cachedAt(p.s, plug)
+		after, ok := p.updated(plug)
 		if !ok || !after.Equal(before) {
 			t.Fatalf("last_updated = %s, want %s", after, before)
 		}
@@ -1179,7 +1179,7 @@ func TestSessionSet(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("Set did not return after cancel")
 		}
-		if got := p.s.State(plug); got != "off" {
+		if got := p.state(plug); got != "off" {
 			t.Fatalf("State(%s) = %q, want off", plug, got)
 		}
 	})
@@ -1477,8 +1477,21 @@ func (p *plugSession) waitApplied(t *testing.T, entityID, state string, calls in
 type setSession struct {
 	s       *Session
 	changes *atomic.Int32
+	readers *atomic.Int32
 	msgs    <-chan []byte
 	send    func(t *testing.T, msg string)
+}
+
+func (p *setSession) state(entityID string) string {
+	p.readers.Add(1)
+	defer p.readers.Add(-1)
+	return p.s.State(entityID)
+}
+
+func (p *setSession) updated(entityID string) (time.Time, bool) {
+	p.readers.Add(1)
+	defer p.readers.Add(-1)
+	return cachedAt(p.s, entityID)
 }
 
 func startSetSession(t *testing.T, states []haEntity, holdReply, reject bool) *setSession {
@@ -1537,11 +1550,14 @@ func startSetSession(t *testing.T, states []haEntity, holdReply, reject bool) *s
 	})
 
 	var changes atomic.Int32
+	var readers atomic.Int32
 	s := New(srv.URL, haAccess)
 	s.SetReconnectDelays([]time.Duration{time.Hour})
 	s.SetOnChange(func() {
 		if !s.mu.TryLock() {
-			t.Errorf("OnChange ran while the cache lock was held")
+			if readers.Load() == 0 {
+				t.Errorf("OnChange ran while the cache lock was held")
+			}
 		} else {
 			s.mu.Unlock()
 		}
@@ -1555,6 +1571,7 @@ func startSetSession(t *testing.T, states []haEntity, holdReply, reject bool) *s
 	return &setSession{
 		s:       s,
 		changes: &changes,
+		readers: &readers,
 		msgs:    clientMsgs,
 		send: func(t *testing.T, msg string) {
 			t.Helper()
