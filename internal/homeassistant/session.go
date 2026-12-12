@@ -372,6 +372,10 @@ func (s *Session) applyStateChanged(entityID string, raw json.RawMessage) {
 		s.mu.Unlock()
 		return
 	}
+	if !exists && len(s.cache) >= maxPlugs {
+		s.mu.Unlock()
+		return
+	}
 	s.cache[entityID] = cachedEntity{state: storedState(*body.State), lastUpdated: updated}
 	s.mu.Unlock()
 	s.notify()

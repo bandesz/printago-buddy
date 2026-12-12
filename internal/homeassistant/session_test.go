@@ -516,6 +516,30 @@ func TestSessionStateChanged(t *testing.T) {
 			t.Fatalf("last_updated = %s, want %s", item.lastUpdated, haT1)
 		}
 	})
+
+	t.Run("full cache ignores a new id", func(t *testing.T) {
+		states := make([]haEntity, 0, maxPlugs)
+		states = append(states, haEntity{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0})
+		for i := 0; i < maxPlugs-1; i++ {
+			states = append(states, haEntity{EntityID: fmt.Sprintf("switch.e%03d_plug", i), State: "off", LastUpdated: haT0})
+		}
+		p := dialPlugSession(t, states, nil, nil)
+		p.send(t, stateChangedEvent("switch.overflow_plug", newStateJSON("on", haT1)))
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("off", haT1)))
+		p.waitApplied(t, "switch.a01_p1s_plug", "off", 2)
+		if got, ok := cachedAt(p.s, "switch.a01_p1s_plug"); !ok || !got.Equal(mustHATime(t, haT1)) {
+			t.Fatalf("last_updated = %s, want %s", got, haT1)
+		}
+		if _, ok := cachedAt(p.s, "switch.overflow_plug"); ok {
+			t.Fatal("switch.overflow_plug entered a full cache")
+		}
+		p.s.mu.Lock()
+		n := len(p.s.cache)
+		p.s.mu.Unlock()
+		if n != maxPlugs {
+			t.Fatalf("cache len = %d, want %d", n, maxPlugs)
+		}
+	})
 }
 
 type plugSession struct {
