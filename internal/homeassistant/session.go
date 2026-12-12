@@ -20,6 +20,7 @@ const (
 	statusDown       = "down"
 	maxPlugs         = 256
 	dialTimeout      = 10 * time.Second
+	readLimit        = 8 << 20
 )
 
 // Plugs is the page's view of Home Assistant plug switches.
@@ -173,6 +174,7 @@ func (s *Session) open(ctx context.Context) (*websocket.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	conn.SetReadLimit(readLimit)
 	return conn, nil
 }
 
@@ -205,7 +207,11 @@ func cacheFromStates(states []entityState) map[string]cachedEntity {
 			break
 		}
 		n++
-		item := cachedEntity{state: st.State}
+		state := st.State
+		if state != "on" && state != "off" {
+			state = "unavailable"
+		}
+		item := cachedEntity{state: state}
 		if st.LastUpdated != "" {
 			if ts, err := time.Parse(time.RFC3339Nano, st.LastUpdated); err == nil {
 				item.lastUpdated = ts

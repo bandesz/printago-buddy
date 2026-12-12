@@ -29,6 +29,10 @@ func TestSessionConnect(t *testing.T) {
 			{EntityID: "switch.gone_plug", State: "unavailable", LastUpdated: "2026-12-12T12:00:00.000000+00:00"},
 		}
 		for i := 0; i < 254; i++ {
+			if i == 1 {
+				states = append(states, haEntity{EntityID: "switch.unknown_plug", State: "unknown"})
+				continue
+			}
 			states = append(states, haEntity{EntityID: fmt.Sprintf("switch.e%03d_plug", i), State: "off"})
 		}
 		states = append(states, haEntity{EntityID: "switch.overflow_plug", State: "on"})
@@ -131,6 +135,9 @@ func TestSessionConnect(t *testing.T) {
 		if got := s.State("switch.gone_plug"); got != "" {
 			t.Fatalf("State(switch.gone_plug) = %q, want empty", got)
 		}
+		if got := s.State("switch.unknown_plug"); got != "" {
+			t.Fatalf("State(switch.unknown_plug) = %q, want empty", got)
+		}
 		if got := s.State("switch.missing_plug"); got != "" {
 			t.Fatalf("State(switch.missing_plug) = %q, want empty", got)
 		}
@@ -146,6 +153,7 @@ func TestSessionConnect(t *testing.T) {
 
 		s.mu.Lock()
 		gone, goneOK := s.cache["switch.gone_plug"]
+		unknown, unknownOK := s.cache["switch.unknown_plug"]
 		_, missingOK := s.cache["switch.missing_plug"]
 		_, otherOK := s.cache["switch.other"]
 		_, lampOK := s.cache["light.lamp"]
@@ -154,6 +162,9 @@ func TestSessionConnect(t *testing.T) {
 		s.mu.Unlock()
 		if !goneOK || gone.state != "unavailable" {
 			t.Fatalf("unavailable entity stored = (%+v, %v), want state unavailable", gone, goneOK)
+		}
+		if !unknownOK || unknown.state != "unavailable" {
+			t.Fatalf("unknown entity stored = (%+v, %v), want state unavailable", unknown, unknownOK)
 		}
 		if missingOK || otherOK || lampOK || overflowOK {
 			t.Fatalf("unexpected cache entries missing=%v other=%v lamp=%v overflow=%v", missingOK, otherOK, lampOK, overflowOK)
@@ -316,6 +327,58 @@ func TestSessionConnect(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Run did not return after cancel")
 		}
+	})
+
+	t.Run("large get_states", func(t *testing.T) {
+		pad := strings.Repeat("a", 40_000)
+		msg := `{"id":1,"type":"result","success":true,"result":[{"entity_id":"switch.a01_p1s_plug","state":"on","attributes":{"pad":"` + pad + `"}}]}`
+		if len(msg) <= 32768 {
+			t.Fatalf("get_states length = %d, want > 32768", len(msg))
+		}
+		srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+			mustWrite(t, ctx, conn, `{"type":"auth_required","ha_version":"2026.12.0"}`)
+			mustRead(t, ctx, conn)
+			mustWrite(t, ctx, conn, `{"type":"auth_ok","ha_version":"2026.12.0"}`)
+			mustRead(t, ctx, conn)
+			mustWrite(t, ctx, conn, msg)
+			mustRead(t, ctx, conn)
+			mustWrite(t, ctx, conn, `{"id":2,"type":"result","success":true}`)
+			for {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+		})
+
+		s := New(srv.URL, haAccess)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- s.Run(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			switch s.Status() {
+			case "up":
+				if got := s.State("switch.a01_p1s_plug"); got != "on" {
+					t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+				}
+				cancel()
+				select {
+				case err := <-errCh:
+					if err != nil {
+						t.Fatalf("Run returned %v, want nil", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Run did not return after cancel")
+				}
+				return
+			case "down":
+				t.Fatalf("Status() = down after get_states of %d bytes, want up", len(msg))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("Status() = %q, want up", s.Status())
 	})
 }
 
