@@ -58,8 +58,9 @@ type Session struct {
 	onChange func()
 	dial     dialFunc
 
-	pingInterval time.Duration
-	pingTimeout  time.Duration
+	pingInterval    time.Duration
+	pingTimeout     time.Duration
+	reconnectDelays []time.Duration
 }
 
 // New starts a session in the connecting status.
@@ -71,6 +72,14 @@ func New(url, token string) *Session {
 		cache:        map[string]cachedEntity{},
 		pingInterval: defaultPingInterval,
 		pingTimeout:  defaultPingTimeout,
+		reconnectDelays: []time.Duration{
+			time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+			30 * time.Second,
+		},
 	}
 }
 
@@ -123,15 +132,49 @@ func (s *Session) SetPingTimeout(d time.Duration) {
 	s.pingTimeout = d
 }
 
-// Run dials once and reads until ctx is canceled.
-// A failed attempt sets down, clears the cache, calls OnChange, and waits for cancel.
+// SetReconnectDelays replaces the delays between connection attempts.
+func (s *Session) SetReconnectDelays(delays []time.Duration) {
+	s.reconnectDelays = delays
+}
+
+// Run keeps dialing until ctx is canceled.
+// A finished failure sets down, clears the cache, calls OnChange, and dials again after the reconnect delay.
 func (s *Session) Run(ctx context.Context) error {
-	if err := s.attempt(ctx); err != nil && ctx.Err() == nil {
-		slog.Error("homeassistant: connection failed", "error", err)
-		s.fail()
-		<-ctx.Done()
+	delayIdx := 0
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		reset, err := s.attempt(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			slog.Error("homeassistant: connection failed", "error", err)
+			s.fail()
+		}
+		if reset {
+			delayIdx = 0
+		}
+		if err := s.waitReconnect(ctx, delayIdx); err != nil {
+			return nil
+		}
+		if delayIdx < len(s.reconnectDelays)-1 {
+			delayIdx++
+		}
 	}
-	return nil
+}
+
+func (s *Session) waitReconnect(ctx context.Context, idx int) error {
+	delay := s.reconnectDelays[idx]
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *Session) fail() {
@@ -142,53 +185,57 @@ func (s *Session) fail() {
 	s.notify()
 }
 
-func (s *Session) attempt(ctx context.Context) error {
+func (s *Session) attempt(ctx context.Context) (resetDelay bool, err error) {
 	conn, err := s.open(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
 	if err := expectType(ctx, conn, "auth_required"); err != nil {
-		return err
+		return false, err
 	}
 	if err := writeJSON(ctx, conn, struct {
 		Type        string `json:"type"`
 		AccessToken string `json:"access_token"`
 	}{Type: "auth", AccessToken: s.token}); err != nil {
-		return err
+		return false, err
 	}
 	if err := readAuthResult(ctx, conn); err != nil {
-		return err
+		return false, err
 	}
 	if err := writeJSON(ctx, conn, clientCommand{ID: 1, Type: "get_states"}); err != nil {
-		return err
+		return true, err
 	}
 	var states []entityState
 	if err := readResult(ctx, conn, 1, &states); err != nil {
-		return err
+		return true, err
 	}
 	s.replaceCache(cacheFromStates(states))
 	if err := writeJSON(ctx, conn, clientCommand{ID: 2, Type: "subscribe_events", EventType: "state_changed"}); err != nil {
-		return err
+		return true, err
 	}
 	if err := readResult(ctx, conn, 2, nil); err != nil {
-		return err
+		return true, err
 	}
 	s.setStatus(statusUp)
 	slog.Info("homeassistant: connected")
 	s.notify()
-	return s.readForever(ctx, conn)
+	return true, s.readForever(ctx, conn)
 }
 
 func (s *Session) open(ctx context.Context) (*websocket.Conn, error) {
+	socketURL, err := WebSocketURL(s.url)
+	if err != nil {
+		return nil, err
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	dial := s.dial
 	if dial == nil {
 		dial = defaultDial
 	}
-	conn, _, err := dial(dialCtx, s.url)
+	conn, _, err := dial(dialCtx, socketURL)
 	if err != nil {
 		return nil, err
 	}
@@ -333,18 +380,12 @@ type wsMessage struct {
 
 func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
 	incoming := make(chan wsMessage, 1)
-	go func() {
-		for {
-			_, data, err := conn.Read(ctx)
-			select {
-			case incoming <- wsMessage{data: data, err: err}:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
+	readCtx, cancelRead := context.WithCancel(ctx)
+	readerDone := make(chan struct{})
+	go readSocket(readCtx, conn, incoming, readerDone)
+	defer func() {
+		cancelRead()
+		<-readerDone
 	}()
 
 	interval := s.pingInterval
@@ -369,6 +410,21 @@ func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
 		}
 		if err := s.waitForPing(ctx, incoming, id, timeout); err != nil {
 			return err
+		}
+	}
+}
+
+func readSocket(ctx context.Context, conn *websocket.Conn, incoming chan<- wsMessage, done chan struct{}) {
+	defer close(done)
+	for {
+		_, data, err := conn.Read(ctx)
+		select {
+		case incoming <- wsMessage{data: data, err: err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
 		}
 	}
 }

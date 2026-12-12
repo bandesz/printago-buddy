@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,9 +75,13 @@ func TestSessionConnect(t *testing.T) {
 			close(onChangeEntered)
 			<-releaseOnChange
 		})
+		wantURL, urlErr := WebSocketURL(srv.URL)
+		if urlErr != nil {
+			t.Fatalf("WebSocketURL(%q): %v", srv.URL, urlErr)
+		}
 		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
-			if url != srv.URL {
-				t.Errorf("dial url = %q, want %q", url, srv.URL)
+			if url != wantURL {
+				t.Errorf("dial url = %q, want %q", url, wantURL)
 			}
 			deadline, hasDeadline = ctx.Deadline()
 			close(entered)
@@ -216,7 +222,7 @@ func TestSessionConnect(t *testing.T) {
 	t.Run("cancel during dial", func(t *testing.T) {
 		entered := make(chan struct{})
 		changed := make(chan struct{}, 1)
-		s := New("ws://ha.example/api/websocket", haAccess)
+		s := New("http://ha.example", haAccess)
 		s.SetOnChange(func() { changed <- struct{}{} })
 		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
 			close(entered)
@@ -253,7 +259,7 @@ func TestSessionConnect(t *testing.T) {
 	t.Run("dial failure waits without retry", func(t *testing.T) {
 		logs := captureLogs(t)
 		var dials atomic.Int32
-		s := New("ws://ha.example/api/websocket", haAccess)
+		s := New("http://ha.example", haAccess)
 		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
 			dials.Add(1)
 			return nil, nil, errors.New("dial failed")
@@ -628,6 +634,304 @@ func TestSessionPing(t *testing.T) {
 			t.Fatalf("ping %s after the result, want at least 420ms", elapsed)
 		}
 	})
+}
+
+func TestSessionReconnect(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		s := New("http://ha.local:8123", haAccess)
+		want := []time.Duration{
+			time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			16 * time.Second,
+			30 * time.Second,
+		}
+		if len(s.reconnectDelays) != len(want) {
+			t.Fatalf("reconnect delays = %v, want %v", s.reconnectDelays, want)
+		}
+		for i := range want {
+			if s.reconnectDelays[i] != want[i] {
+				t.Fatalf("reconnect delays = %v, want %v", s.reconnectDelays, want)
+			}
+		}
+	})
+
+	t.Run("auth invalid", func(t *testing.T) {
+		logs := captureLogs(t)
+		srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+			rejectAuth(t, ctx, conn)
+		})
+		s := New(srv.URL, haAccess)
+		s.mu.Lock()
+		s.cache["switch.a01_p1s_plug"] = cachedEntity{state: "on", lastUpdated: mustHATime(t, haT0)}
+		s.mu.Unlock()
+		s.SetReconnectDelays([]time.Duration{time.Millisecond})
+
+		var dials atomic.Int32
+		secondStatus := make(chan string, 1)
+		var firstDone atomic.Int64
+		var secondStart atomic.Int64
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			n := dials.Add(1)
+			if n == 1 {
+				conn, resp, err := websocket.Dial(ctx, url, nil)
+				firstDone.Store(time.Now().UnixNano())
+				return conn, resp, err
+			}
+			secondStart.Store(time.Now().UnixNano())
+			secondStatus <- s.Status()
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+
+		errCh := startSession(t, s)
+		waitFor(t, 2*time.Second, func() bool { return s.Status() == "down" })
+		if got := s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		s.mu.Lock()
+		n := len(s.cache)
+		s.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("cache len = %d, want 0", n)
+		}
+		assertRunning(t, errCh)
+
+		var status string
+		select {
+		case status = <-secondStatus:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for the second dial")
+		}
+		if status != "down" {
+			t.Fatalf("Status() at second dial = %q, want down", status)
+		}
+		gap := time.Duration(secondStart.Load() - firstDone.Load())
+		if gap < time.Millisecond {
+			t.Fatalf("second dial after %s, want at least 1ms", gap)
+		}
+		if gap > 500*time.Millisecond {
+			t.Fatalf("second dial after %s, want the 1ms delay", gap)
+		}
+		if strings.Contains(logs.String(), haAccess) {
+			t.Fatal("log contains the access token")
+		}
+		assertRunning(t, errCh)
+	})
+
+	t.Run("backs off and stays at the last delay", func(t *testing.T) {
+		short := 40 * time.Millisecond
+		last := 250 * time.Millisecond
+		s := New("http://ha.example", haAccess)
+		s.SetReconnectDelays([]time.Duration{short, short, last})
+
+		var mu sync.Mutex
+		var times []time.Time
+		var statuses []string
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			mu.Lock()
+			times = append(times, time.Now())
+			statuses = append(statuses, s.Status())
+			mu.Unlock()
+			return nil, nil, errors.New("dial failed")
+		})
+
+		startSession(t, s)
+		waitFor(t, 2*time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(times) >= 5
+		})
+		mu.Lock()
+		gotTimes := append([]time.Time(nil), times[:5]...)
+		gotStatus := append([]string(nil), statuses[:5]...)
+		mu.Unlock()
+
+		if gotStatus[0] != "connecting" {
+			t.Fatalf("status at first dial = %q, want connecting", gotStatus[0])
+		}
+		for i := 1; i < len(gotStatus); i++ {
+			if gotStatus[i] != "down" {
+				t.Fatalf("status at dial %d = %q, want down", i+1, gotStatus[i])
+			}
+		}
+		gaps := []time.Duration{
+			gotTimes[1].Sub(gotTimes[0]),
+			gotTimes[2].Sub(gotTimes[1]),
+			gotTimes[3].Sub(gotTimes[2]),
+			gotTimes[4].Sub(gotTimes[3]),
+		}
+		want := []time.Duration{short, short, last, last}
+		for i, gap := range gaps {
+			if gap < want[i] {
+				t.Fatalf("gap %d = %s, want at least %s", i+1, gap, want[i])
+			}
+			ceiling := want[i] + 150*time.Millisecond
+			if gap > ceiling {
+				t.Fatalf("gap %d = %s, want at most %s", i+1, gap, ceiling)
+			}
+		}
+	})
+
+	t.Run("success resets the delay", func(t *testing.T) {
+		first := 50 * time.Millisecond
+		later := 350 * time.Millisecond
+		release := make(chan struct{})
+		var closeRelease sync.Once
+		finish := func() { closeRelease.Do(func() { close(release) }) }
+		t.Cleanup(finish)
+
+		srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+			completeHandshake(t, ctx, conn, "on")
+			<-release
+		})
+		s := New(srv.URL, haAccess)
+		s.SetReconnectDelays([]time.Duration{first, later})
+
+		var dials atomic.Int32
+		var firstDial atomic.Int64
+		var secondDial atomic.Int64
+		type redial struct {
+			status  string
+			readers int
+		}
+		thirdDial := make(chan redial, 1)
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			n := dials.Add(1)
+			switch n {
+			case 1:
+				firstDial.Store(time.Now().UnixNano())
+				return nil, nil, errors.New("dial failed")
+			case 2:
+				secondDial.Store(time.Now().UnixNano())
+				return websocket.Dial(ctx, url, nil)
+			default:
+				thirdDial <- redial{status: s.Status(), readers: socketReaders()}
+				<-ctx.Done()
+				return nil, nil, ctx.Err()
+			}
+		})
+
+		errCh := startSession(t, s)
+		waitFor(t, 2*time.Second, func() bool { return s.Status() == "up" })
+		if got := s.State("switch.a01_p1s_plug"); got != "on" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+		}
+		if gap := time.Duration(secondDial.Load() - firstDial.Load()); gap < first || gap > first+200*time.Millisecond {
+			t.Fatalf("retry after the first failure took %s, want about %s", gap, first)
+		}
+		dropped := time.Now()
+		finish()
+		var snap redial
+		select {
+		case snap = <-thirdDial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for the dial after the drop")
+		}
+		gap := time.Duration(time.Since(dropped))
+		if gap < first {
+			t.Fatalf("dial after a recovered session took %s, want at least %s", gap, first)
+		}
+		if gap >= later {
+			t.Fatalf("dial after a recovered session took %s, want the first delay %s again", gap, first)
+		}
+		if snap.status != "down" {
+			t.Fatalf("Status() at the dial after the drop = %q, want down", snap.status)
+		}
+		if got := s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State after the drop = %q, want empty", got)
+		}
+		if snap.readers != 0 {
+			t.Fatalf("read goroutines at the next dial = %d, want 0", snap.readers)
+		}
+		assertRunning(t, errCh)
+	})
+
+	t.Run("rejected url", func(t *testing.T) {
+		logs := captureLogs(t)
+		s := New("ftp://ha.local", haAccess)
+		s.SetReconnectDelays([]time.Duration{40 * time.Millisecond})
+		var dials atomic.Int32
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			dials.Add(1)
+			return nil, nil, errors.New("dialed a rejected url")
+		})
+		var changes atomic.Int32
+		s.SetOnChange(func() { changes.Add(1) })
+
+		errCh := startSession(t, s)
+		waitFor(t, 2*time.Second, func() bool { return changes.Load() >= 2 && s.Status() == "down" })
+		time.Sleep(50 * time.Millisecond)
+		if got := changes.Load(); got > 6 {
+			t.Fatalf("OnChange calls = %d, want a delayed retry", got)
+		}
+		if got := dials.Load(); got != 0 {
+			t.Fatalf("dials = %d, want 0", got)
+		}
+		if got := s.Status(); got != "down" {
+			t.Fatalf("Status() = %q, want down", got)
+		}
+		if strings.Contains(logs.String(), haAccess) {
+			t.Fatal("log contains the access token")
+		}
+		assertRunning(t, errCh)
+	})
+}
+
+func startSession(t *testing.T, s *Session) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("Run returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Run did not return after cancel")
+		}
+	})
+	return errCh
+}
+
+func assertRunning(t *testing.T, errCh <-chan error) {
+	t.Helper()
+	select {
+	case err := <-errCh:
+		t.Fatalf("Run returned before cancel: %v", err)
+	default:
+	}
+}
+
+func socketReaders() int {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	return strings.Count(string(buf[:n]), "readSocket(")
+}
+
+func rejectAuth(t *testing.T, ctx context.Context, conn *websocket.Conn) {
+	t.Helper()
+	mustWrite(t, ctx, conn, `{"type":"auth_required","ha_version":"2026.12.0"}`)
+	mustRead(t, ctx, conn)
+	mustWrite(t, ctx, conn, `{"type":"auth_invalid","message":"invalid_token"}`)
+	_, _, _ = conn.Read(ctx)
+}
+
+func completeHandshake(t *testing.T, ctx context.Context, conn *websocket.Conn, state string) {
+	t.Helper()
+	mustWrite(t, ctx, conn, `{"type":"auth_required","ha_version":"2026.12.0"}`)
+	mustRead(t, ctx, conn)
+	mustWrite(t, ctx, conn, `{"type":"auth_ok","ha_version":"2026.12.0"}`)
+	mustRead(t, ctx, conn)
+	mustWrite(t, ctx, conn, statesResult(t, []haEntity{{
+		EntityID: "switch.a01_p1s_plug", State: state, LastUpdated: haT0,
+	}}))
+	mustRead(t, ctx, conn)
+	mustWrite(t, ctx, conn, `{"id":2,"type":"result","success":true}`)
 }
 
 type pingRig struct {
