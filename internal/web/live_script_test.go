@@ -339,6 +339,18 @@ func TestLiveScript(t *testing.T) {
 	})
 }
 
+func TestLiveScriptNextPrinter(t *testing.T) {
+	vm := newLiveVM(t, "http:", "buddy.local", `<div id="next-printer">next printer available in 4 minutes</div>`+liveQueueHTML)
+	jsEqual(t, vm, "nextPrinterText()", "next printer available in 4 minutes")
+
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'next-printer', text: 'next printer available in 2 minutes'})})`)
+	jsEqual(t, vm, "nextPrinterText()", "next printer available in 2 minutes")
+	jsEqual(t, vm, "dataStatusText()", "")
+
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'next-printer', text: ''})})`)
+	jsEqual(t, vm, "nextPrinterText()", "")
+}
+
 func TestLiveScriptDataStatus(t *testing.T) {
 	vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
 	jsEqual(t, vm, "dataStatusText()", "")
@@ -1547,6 +1559,7 @@ function errorText() {
 function halfLifeValue() { return document.getElementById('half-life-input').value; }
 function statusText() { return document.getElementById('live-status').textContent; }
 function dataStatusText() { return document.getElementById('data-status').textContent; }
+function nextPrinterText() { return document.getElementById('next-printer').textContent; }
 function queueText() { return document.getElementById('queue-live').textContent; }
 function hasJob(id) { return document.getElementById('job-' + id) ? 'yes' : 'no'; }
 

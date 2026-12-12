@@ -78,7 +78,7 @@ func TestBuildQueueView(t *testing.T) {
 		if strings.Contains(view.SnapshotHTML, "No pending print jobs.") {
 			t.Fatalf("empty copy shown with jobs:\n%s", view.SnapshotHTML)
 		}
-		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants", "get-part-assignments")
+		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants", "get-part-assignments", "get-active-jobs")
 	})
 
 	t.Run("smart queue on hides best match", func(t *testing.T) {
@@ -120,7 +120,7 @@ func TestBuildQueueView(t *testing.T) {
 		if !strings.Contains(view.SnapshotHTML, "No pending print jobs.") || strings.Contains(view.SnapshotHTML, "<table>") {
 			t.Fatalf("empty queue = %s", view.SnapshotHTML)
 		}
-		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants")
+		assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants", "get-active-jobs")
 	})
 
 	t.Run("plan error", func(t *testing.T) {

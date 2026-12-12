@@ -286,6 +286,24 @@ func TestLiveMessageJSON(t *testing.T) {
 	}
 }
 
+func TestLiveMessageNextPrinter(t *testing.T) {
+	empty, err := json.Marshal(LiveMessage{Type: "next-printer", Text: ""})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if string(empty) != `{"type":"next-printer","text":""}` {
+		t.Fatalf("empty JSON = %s, want %s", empty, `{"type":"next-printer","text":""}`)
+	}
+
+	busy, err := json.Marshal(LiveMessage{Type: "next-printer", Text: "next printer available in 4 minutes"})
+	if err != nil {
+		t.Fatalf("marshal busy: %v", err)
+	}
+	if string(busy) != `{"type":"next-printer","text":"next printer available in 4 minutes"}` {
+		t.Fatalf("busy JSON = %s, want the badge text", busy)
+	}
+}
+
 func TestLiveMessageDataStatus(t *testing.T) {
 	empty, err := json.Marshal(LiveMessage{Type: "data-status", Text: ""})
 	if err != nil {

@@ -36,13 +36,15 @@ type Hub struct {
 	printersSucceeded bool
 	// seq is the next read's start order. queueApplied and printersApplied are
 	// the newest start orders whose queue view and printers view were committed.
-	// A queue-only commit does not advance printersApplied. dataStatus is the
-	// text last queued for the existing clients. Opening a socket does not move
-	// it. All of these are guarded by mu.
-	seq             uint64
-	queueApplied    uint64
-	printersApplied uint64
-	dataStatus      string
+	// A queue-only commit does not advance printersApplied. dataStatus and
+	// nextPrinter are the texts last queued for the existing clients. Opening a
+	// socket does not move them. All of these are guarded by mu.
+	seq              uint64
+	queueApplied     uint64
+	printersApplied  uint64
+	dataStatus       string
+	nextPrinter      string
+	nextPrinterKnown bool
 }
 
 type liveConn struct {
@@ -123,12 +125,16 @@ func (h *Hub) Refresh(ctx context.Context) {
 	queueOK := ctx.Err() == nil
 
 	var nextPrinters *printersLiveView
+	printersBadge := ""
+	printersBadgeKnown := false
 	printersOK := false
 	if ctx.Err() == nil {
 		built := h.server.BuildPrintersView(ctx)
 		if built.commit {
 			nextPrinters = parsePrintersLive(built.HTML)
 			printersOK = true
+			printersBadge = built.NextPrinter
+			printersBadgeKnown = built.NextPrinterKnown
 		}
 	}
 	if !queueOK && !printersOK {
@@ -162,8 +168,15 @@ func (h *Hub) Refresh(ctx context.Context) {
 	text := h.server.dataStatusText()
 	var status []LiveMessage
 	if text != h.dataStatus {
-		status = []LiveMessage{{Type: "data-status", Text: text}}
+		status = append(status, LiveMessage{Type: "data-status", Text: text})
 		h.dataStatus = text
+	}
+	if badge, known := nextPrinterFrame(commitPrinters, printersBadgeKnown, printersBadge, commitQueue, next); known {
+		if !h.nextPrinterKnown || badge != h.nextPrinter {
+			status = append(status, LiveMessage{Type: "next-printer", Text: badge})
+			h.nextPrinter = badge
+			h.nextPrinterKnown = true
+		}
 	}
 	timeout := h.writeTimeout
 	starters := h.enqueuePages(h.clientSlice(), queueMsgs, printerMsgs, status)
@@ -174,6 +187,19 @@ func (h *Hub) Refresh(ctx context.Context) {
 		broadcastCtx = context.WithoutCancel(ctx)
 	}
 	h.drop(h.writeClients(broadcastCtx, starters, timeout))
+}
+
+// nextPrinterFrame chooses the badge from the printers build when that build
+// committed a known value, otherwise from the queue build. A build that did
+// not commit, or that did not read the printers, leaves the previous badge.
+func nextPrinterFrame(commitPrinters, printersKnown bool, printersBadge string, commitQueue bool, queue *QueueView) (string, bool) {
+	if commitPrinters && printersKnown {
+		return printersBadge, true
+	}
+	if commitQueue && queue != nil && queue.NextPrinterKnown {
+		return queue.NextPrinter, true
+	}
+	return "", false
 }
 
 // PlanListener is installed on the scheduler. It wakes the hub and does not read REST.

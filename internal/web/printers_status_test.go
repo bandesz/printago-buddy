@@ -211,6 +211,212 @@ func TestFormatPercent(t *testing.T) {
 	}
 }
 
+func TestNextPrinterAvailable(t *testing.T) {
+	jobID := "job-1"
+	otherID := "job-other"
+	printing := printago.PrintJob{ID: jobID, Status: "printing", AssignedPrinterID: ptr("p1")}
+	sending := printago.PrintJob{ID: jobID, Status: "sending-to-printer", AssignedPrinterID: ptr("p1")}
+	paused := printago.PrintJob{ID: jobID, Status: "paused", AssignedPrinterID: ptr("p1")}
+	failed := printago.PrintJob{ID: jobID, Status: "failed", AssignedPrinterID: ptr("p1")}
+
+	tests := []struct {
+		name     string
+		printers []printago.Printer
+		active   []printago.PrintJob
+		stats    map[string]realtime.PrinterStat
+		want     string
+	}{
+		{
+			name: "no printers",
+			want: "",
+		},
+		{
+			name:     "turned on and idle",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
+			want:     "next printer available in 0 minutes",
+		},
+		{
+			name: "turned off printer is ignored",
+			printers: []printago.Printer{{
+				ID: "p1", IsOnline: false, PrintingJobID: &jobID,
+			}},
+			active: []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(3), State: "RUNNING"},
+			},
+			want: "",
+		},
+		{
+			name: "idle printer beats a turned off printer",
+			printers: []printago.Printer{
+				{ID: "off", IsOnline: false, PrintingJobID: &jobID},
+				{ID: "idle", IsOnline: true},
+			},
+			want: "next printer available in 0 minutes",
+		},
+		{
+			name:     "whole minutes",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(12), State: "RUNNING"},
+			},
+			want: "next printer available in 12 minutes",
+		},
+		{
+			name:     "rounds up a fraction",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(12.1), State: "RUNNING"},
+			},
+			want: "next printer available in 13 minutes",
+		},
+		{
+			name:     "a short remainder is one minute",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(0.2), State: "RUNNING"},
+			},
+			want: "next printer available in 1 minutes",
+		},
+		{
+			name:     "zero remaining while still printing is one minute",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(0), State: "RUNNING"},
+			},
+			want: "next printer available in 1 minutes",
+		},
+		{
+			name: "soonest of two busy printers",
+			printers: []printago.Printer{
+				{ID: "slow", IsOnline: true, PrintingJobID: ptr("slow-job")},
+				{ID: "soon", IsOnline: true, PrintingJobID: ptr("soon-job")},
+			},
+			active: []printago.PrintJob{
+				{ID: "slow-job", Status: "printing", AssignedPrinterID: ptr("slow")},
+				{ID: "soon-job", Status: "printing", AssignedPrinterID: ptr("soon")},
+			},
+			stats: map[string]realtime.PrinterStat{
+				"slow": {PrintJobID: "slow-job", PrintMinutesLeft: floatPtr(20), State: "RUNNING"},
+				"soon": {PrintJobID: "soon-job", PrintMinutesLeft: floatPtr(4.1), State: "RUNNING"},
+			},
+			want: "next printer available in 5 minutes",
+		},
+		{
+			name: "a free printer is sooner than a busy one",
+			printers: []printago.Printer{
+				{ID: "p1", IsOnline: true, PrintingJobID: &jobID},
+				{ID: "idle", IsOnline: true},
+			},
+			active: []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(5), State: "RUNNING"},
+			},
+			want: "next printer available in 0 minutes",
+		},
+		{
+			name: "paused printer is not a countdown",
+			printers: []printago.Printer{
+				{ID: "held", IsOnline: true, PrintingJobID: &jobID},
+				{ID: "run", IsOnline: true, PrintingJobID: ptr("run-job")},
+			},
+			active: []printago.PrintJob{
+				paused,
+				{ID: "run-job", Status: "printing", AssignedPrinterID: ptr("run")},
+			},
+			stats: map[string]realtime.PrinterStat{
+				"held": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(1), State: "PAUSE"},
+				"run":  {PrintJobID: "run-job", PrintMinutesLeft: floatPtr(8), State: "RUNNING"},
+			},
+			want: "next printer available in 8 minutes",
+		},
+		{
+			name:     "only a paused printer",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{paused},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(3), State: "PAUSE"},
+			},
+			want: "",
+		},
+		{
+			name:     "failed printer is not free",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{failed},
+			want:     "",
+		},
+		{
+			name:     "printing without a remaining time",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, State: "RUNNING"},
+			},
+			want: "",
+		},
+		{
+			name: "unknown remaining does not hide a free printer",
+			printers: []printago.Printer{
+				{ID: "p1", IsOnline: true, PrintingJobID: &jobID},
+				{ID: "idle", IsOnline: true},
+			},
+			active: []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, State: "RUNNING"},
+			},
+			want: "next printer available in 0 minutes",
+		},
+		{
+			name:     "local print uses the printer stat",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {State: "RUNNING", PrintMinutesLeft: floatPtr(3.2)},
+			},
+			want: "next printer available in 4 minutes",
+		},
+		{
+			name:     "minutes from a different job are ignored",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: otherID, PrintMinutesLeft: floatPtr(2), State: "RUNNING"},
+			},
+			want: "",
+		},
+		{
+			name:     "sending to the printer",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{sending},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(2), State: "RUNNING"},
+			},
+			want: "next printer available in 2 minutes",
+		},
+		{
+			name:     "negative remaining while printing is one minute",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{printing},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(-4), State: "RUNNING"},
+			},
+			want: "next printer available in 1 minutes",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := web.NextPrinterAvailable(tt.printers, tt.active, tt.stats)
+			if got != tt.want {
+				t.Errorf("NextPrinterAvailable() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFormatTimeLeft(t *testing.T) {
 	tests := []struct {
 		seconds float64

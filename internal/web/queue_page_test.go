@@ -20,8 +20,50 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
+
+func TestQueuePageNextPrinter(t *testing.T) {
+	jobID := "job-run"
+	printerID := "p1"
+	minutes := 8.0
+
+	t.Run("idle printer", func(t *testing.T) {
+		api := &recordingClient{printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true}}}
+		srv, _ := newQueuePage(t, api)
+		page := renderQueue(t, srv)
+		assertNextPrinter(t, page, "next printer available in 0 minutes")
+		if strings.Contains(outerElementByID(t, page, "queue-live"), `id="next-printer"`) {
+			t.Fatalf("badge is inside #queue-live:\n%s", page)
+		}
+	})
+
+	t.Run("soonest remaining time", func(t *testing.T) {
+		api := &recordingClient{
+			printers: []printago.Printer{
+				{ID: "off", Name: "Down", IsOnline: false},
+				{ID: "p1", Name: "Runner", IsOnline: true, PrintingJobID: &jobID},
+			},
+			activeJobs: []printago.PrintJob{{
+				ID: jobID, Status: "printing", AssignedPrinterID: &printerID,
+			}},
+		}
+		srv, _ := newQueuePage(t, api)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: &minutes, State: "RUNNING"},
+			}
+		})
+		assertNextPrinter(t, renderQueue(t, srv), "next printer available in 8 minutes")
+	})
+
+	t.Run("turned off only", func(t *testing.T) {
+		api := &recordingClient{printers: []printago.Printer{{ID: "off", Name: "Down", IsOnline: false}}}
+		srv, _ := newQueuePage(t, api)
+		assertNextPrinter(t, renderQueue(t, srv), "")
+	})
+}
 
 func TestQueuePageGoesLive(t *testing.T) {
 	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy("copy-old", time.Hour)}}
@@ -1094,6 +1136,7 @@ type recordingClient struct {
 	materials   []printago.Material
 	variants    []printago.MaterialVariant
 	groups      printago.GroupMatchingResult
+	activeJobs  []printago.PrintJob
 }
 
 func (c *recordingClient) record(name string) {
@@ -1180,7 +1223,7 @@ func (c *recordingClient) GetPrintJobsByStatus(context.Context, string) ([]print
 }
 
 func (c *recordingClient) GetActivePrintJobs(context.Context) ([]printago.PrintJob, error) {
-	return nil, nil
+	return c.activeJobs, nil
 }
 
 func (c *recordingClient) GetPrintJobTelemetry(context.Context, string) (printago.PrintTelemetry, error) {

@@ -4,12 +4,14 @@ import "encoding/json"
 
 // QueueView is one rendered queue fragment, ready to compare.
 type QueueView struct {
-	Banner       string
-	SmartQueueOn bool
-	Divider      bool
-	TableAbsent  bool
-	SnapshotHTML string
-	Rows         []QueueRow
+	Banner           string
+	SmartQueueOn     bool
+	Divider          bool
+	TableAbsent      bool
+	SnapshotHTML     string
+	Rows             []QueueRow
+	NextPrinter      string
+	NextPrinterKnown bool
 }
 
 // QueueRow is one ordered job row. HTML is already the row markup.
@@ -19,8 +21,9 @@ type QueueRow struct {
 	HTML    string
 }
 
-// LiveMessage is one socket frame produced by Diff, or a data-status frame.
-// The wire object uses type, and html, id, section, before, or text when that frame has them.
+// LiveMessage is one socket frame produced by Diff, a data-status frame, or a
+// next-printer frame. The wire object uses type, and html, id, section, before,
+// or text when that frame has them.
 type LiveMessage struct {
 	Type    string `json:"type"`
 	ID      string `json:"id,omitempty"`
@@ -33,6 +36,7 @@ type LiveMessage struct {
 // MarshalJSON writes the fields for this frame. An upsert always includes before,
 // including when it is empty, because empty means the row is last in its section.
 // A data-status frame always includes text, including when it is empty.
+// A next-printer frame always includes text, including when it is empty.
 func (m LiveMessage) MarshalJSON() ([]byte, error) {
 	switch m.Type {
 	case "upsert":
@@ -48,7 +52,7 @@ func (m LiveMessage) MarshalJSON() ([]byte, error) {
 			Type string `json:"type"`
 			ID   string `json:"id"`
 		}{m.Type, m.ID})
-	case "data-status":
+	case "data-status", "next-printer":
 		return json.Marshal(struct {
 			Type string `json:"type"`
 			Text string `json:"text"`

@@ -60,6 +60,63 @@ func TestPrintersPageEmpty(t *testing.T) {
 	}
 }
 
+func TestPrintersPageNextPrinter(t *testing.T) {
+	jobID := "job-run"
+	printerID := "p1"
+	minutes := 12.1
+
+	t.Run("idle printer", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true}}}
+		page := renderPrinters(t, newPrintersServer(t, api))
+		assertNextPrinter(t, page, "next printer available in 0 minutes")
+		if strings.Contains(outerElementByID(t, page, "printers-live"), `id="next-printer"`) {
+			t.Fatalf("badge is inside #printers-live:\n%s", page)
+		}
+	})
+
+	t.Run("soonest remaining time", func(t *testing.T) {
+		api := &viewClient{
+			printers: []printago.Printer{
+				{ID: "off", Name: "Down", IsOnline: false, PrintingJobID: &jobID},
+				{ID: "p1", Name: "Runner", IsOnline: true, PrintingJobID: &jobID},
+			},
+			activeJobs: []printago.PrintJob{{
+				ID: jobID, Status: "printing", AssignedPrinterID: &printerID,
+			}},
+		}
+		srv := newPrintersServer(t, api)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"off": {PrintJobID: jobID, PrintMinutesLeft: float64Ptr(1), State: "RUNNING"},
+				"p1":  {PrintJobID: jobID, PrintMinutesLeft: &minutes, State: "RUNNING"},
+			}
+		})
+		assertNextPrinter(t, renderPrinters(t, srv), "next printer available in 13 minutes")
+	})
+
+	t.Run("turned off only", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{{ID: "off", Name: "Down", IsOnline: false}}}
+		assertNextPrinter(t, renderPrinters(t, newPrintersServer(t, api)), "")
+	})
+
+	t.Run("printer load error", func(t *testing.T) {
+		api := &viewClient{printersErr: errors.New("disk full")}
+		assertNextPrinter(t, renderPrinters(t, newPrintersServer(t, api)), "")
+	})
+}
+
+func assertNextPrinter(t *testing.T, pageHTML, text string) {
+	t.Helper()
+	nav := navSection(t, pageHTML)
+	want := `<div id="next-printer">` + text + `</div>`
+	if !strings.Contains(nav, want) {
+		t.Fatalf("nav missing %s:\n%s", want, nav)
+	}
+	if !strings.Contains(nav, "Printago Buddy") || strings.Index(nav, "Printago Buddy") > strings.Index(nav, `id="next-printer"`) {
+		t.Fatalf("badge is not under the Printago Buddy title:\n%s", nav)
+	}
+}
+
 func TestPrintersPageDataStatusStale(t *testing.T) {
 	api := &viewClient{printers: []printago.Printer{{ID: "alpha", Name: "Alpha", IsOnline: true}}}
 	cs := newCountedStore(t, api)

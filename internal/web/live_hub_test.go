@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
@@ -327,8 +328,9 @@ func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 		fx.hub.Refresh(context.Background())
 		lines := awaitRawFrames(t, frames)
 		msgs := decodeLive(t, lines)
-		if len(msgs) != 1 || msgs[0].Type != "upsert" || msgs[0].ID != "alpha" || msgs[0].Before != "charlie" {
-			t.Fatalf("frames = %#v, want an alpha upsert before charlie", msgs)
+		text, saw, rest := splitBadge(t, msgs)
+		if !saw || text != "next printer available in 0 minutes" || len(rest) != 1 || rest[0].Type != "upsert" || rest[0].ID != "alpha" || rest[0].Before != "charlie" {
+			t.Fatalf("frames = %#v, want an alpha upsert before charlie and the badge", msgs)
 		}
 		if !strings.Contains(lines[0], `"before":"charlie"`) || !strings.Contains(msgs[0].HTML, `id="printer-alpha"`) {
 			t.Fatalf("frame = %s, want before charlie and the alpha article", lines[0])
@@ -341,7 +343,7 @@ func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 		fx.hub.Refresh(context.Background())
 		lines = awaitRawFrames(t, frames)
 		msgs = decodeLive(t, lines)
-		if len(msgs) != 1 || msgs[0].Type != "upsert" || msgs[0].ID != "charlie" || msgs[0].Before != "" {
+		if _, saw, rest := splitBadge(t, msgs); saw || len(rest) != 1 || rest[0].Type != "upsert" || rest[0].ID != "charlie" || rest[0].Before != "" {
 			t.Fatalf("frames = %#v, want a charlie upsert last", msgs)
 		}
 		if !strings.Contains(lines[0], `"before":""`) || !strings.Contains(msgs[0].HTML, `id="printer-charlie"`) {
@@ -502,6 +504,95 @@ func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 	})
 }
 
+func TestLiveNextPrinter(t *testing.T) {
+	jobID := "job-1"
+	printerID := "p1"
+	minutes := 10.0
+	api := &viewClient{
+		printers: []printago.Printer{{
+			ID: printerID, Name: "Alpha", IsOnline: true, PrintingJobID: &jobID,
+		}},
+		activeJobs: []printago.PrintJob{{
+			ID: jobID, Status: "printing", AssignedPrinterID: &printerID,
+		}},
+	}
+	fx := newLiveFixture(t, api, nil)
+	fx.hub.server.SetPrinterStats(func() map[string]realtime.PrinterStat {
+		return map[string]realtime.PrinterStat{
+			printerID: {PrintJobID: jobID, PrintMinutesLeft: &minutes, State: "RUNNING"},
+		}
+	})
+	printerFrames := dialLivePageRaw(t, fx, "printers")
+	queueFrames := dialLivePageRaw(t, fx, "queue")
+	awaitRawFrames(t, printerFrames)
+	awaitRawFrames(t, queueFrames)
+
+	minutes = 4
+	fx.hub.Refresh(context.Background())
+	want := `{"type":"next-printer","text":"next printer available in 4 minutes"}`
+	if !rawFrameHas(awaitRawFrames(t, printerFrames), want) {
+		t.Fatal("printers socket missing", want)
+	}
+	got := awaitRawFrames(t, queueFrames)
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("queue frames = %q, want only the badge", got)
+	}
+
+	fx.hub.Refresh(context.Background())
+	expectRawQuiet(t, printerFrames)
+	expectRawQuiet(t, queueFrames)
+
+	api.mu.Lock()
+	api.printers[0].IsOnline = false
+	api.mu.Unlock()
+	fx.hub.Refresh(context.Background())
+	cleared := `{"type":"next-printer","text":""}`
+	if !rawFrameHas(awaitRawFrames(t, printerFrames), cleared) {
+		t.Fatal("printers socket did not clear the badge")
+	}
+	got = awaitRawFrames(t, queueFrames)
+	if len(got) != 1 || got[0] != cleared {
+		t.Fatalf("queue frames = %q, want the badge cleared", got)
+	}
+}
+
+func splitBadge(t *testing.T, msgs []LiveMessage) (string, bool, []LiveMessage) {
+	t.Helper()
+	var rest []LiveMessage
+	var text string
+	var saw bool
+	for _, msg := range msgs {
+		if msg.Type != "next-printer" {
+			rest = append(rest, msg)
+			continue
+		}
+		if saw {
+			t.Fatalf("frames = %#v, want one badge", msgs)
+		}
+		saw = true
+		text = msg.Text
+	}
+	return text, saw, rest
+}
+
+func snapshotAndBadge(t *testing.T, frames []LiveMessage) (LiveMessage, string, bool) {
+	t.Helper()
+	text, saw, rest := splitBadge(t, frames)
+	if len(rest) != 1 || rest[0].Type != "snapshot" {
+		t.Fatalf("frames = %#v, want one snapshot", frames)
+	}
+	return rest[0], text, saw
+}
+
+func rawFrameHas(frames []string, want string) bool {
+	for _, frame := range frames {
+		if frame == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestPrintersLiveDataStatus(t *testing.T) {
 	t.Run("opening", func(t *testing.T) {
 		fx := newLiveFixture(t, &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}, nil)
@@ -557,7 +648,7 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 		api.printers = []printago.Printer{livePrinter("alpha", "Alpha", true)}
 		fx.hub.Refresh(context.Background())
 		got := awaitFrames(t, frames)
-		var status, upsert int
+		var status, upsert, badge int
 		for _, msg := range got {
 			switch msg.Type {
 			case "data-status":
@@ -570,12 +661,17 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 					t.Fatalf("upsert = %+v, want alpha", msg)
 				}
 				upsert++
+			case "next-printer":
+				badge++
+				if msg.Text != "next printer available in 0 minutes" {
+					t.Fatalf("next-printer = %+v", msg)
+				}
 			default:
-				t.Fatalf("frame type %q in %#v, want the article and one data-status", msg.Type, got)
+				t.Fatalf("frame type %q in %#v, want the article, one data-status, and the badge", msg.Type, got)
 			}
 		}
-		if status != 1 || upsert != 1 {
-			t.Fatalf("frames = %#v, want one upsert and one data-status", got)
+		if status != 1 || upsert != 1 || badge != 1 {
+			t.Fatalf("frames = %#v, want one upsert, one data-status, and the badge", got)
 		}
 	})
 
@@ -1180,10 +1276,11 @@ func TestPrintersLiveLoadErrorThenRecovery(t *testing.T) {
 		fx.hub.Refresh(context.Background())
 
 		got := awaitFrames(t, frames)
-		if len(got) != 1 || got[0].Type != "snapshot" {
-			t.Fatalf("frames = %#v, want one snapshot", got)
+		snap, badge, saw := snapshotAndBadge(t, got)
+		if !saw || badge != "" {
+			t.Fatalf("frames = %#v, want the badge cleared for a turned-off printer", got)
 		}
-		html := got[0].HTML
+		html := snap.HTML
 		if !strings.Contains(html, `id="printers-live"`) ||
 			!strings.Contains(html, `id="printer-alpha"`) ||
 			strings.Contains(html, "Failed to load printers: disk full") {
@@ -1227,10 +1324,11 @@ func TestPrintersLiveLoadErrorThenRecovery(t *testing.T) {
 		fx.hub.Refresh(context.Background())
 
 		got := awaitFrames(t, frames)
-		if len(got) != 1 || got[0].Type != "snapshot" {
-			t.Fatalf("frames = %#v, want one snapshot", got)
+		snap, badge, saw := snapshotAndBadge(t, got)
+		if !saw || badge != "next printer available in 0 minutes" {
+			t.Fatalf("frames = %#v, want the idle printer in the badge", got)
 		}
-		html := got[0].HTML
+		html := snap.HTML
 		if strings.Contains(html, "Failed to load print jobs:") {
 			t.Fatalf("recovery snapshot kept the job-load banner:\n%s", html)
 		}
@@ -1257,11 +1355,12 @@ func TestLiveHubLoadErrorThenRecovery(t *testing.T) {
 	fx.hub.Refresh(context.Background())
 
 	got := awaitFrames(t, frames)
-	if len(got) != 1 || got[0].Type != "snapshot" {
-		t.Fatalf("frames = %#v, want one snapshot", got)
+	snap, badge, saw := snapshotAndBadge(t, got)
+	if !saw || badge != "" {
+		t.Fatalf("frames = %#v, want an empty badge when no printer is turned on", got)
 	}
-	if !strings.Contains(got[0].HTML, `id="job-job-back"`) || strings.Contains(got[0].HTML, `class="error"`) {
-		t.Fatalf("recovery snapshot = %s", got[0].HTML)
+	if !strings.Contains(snap.HTML, `id="job-job-back"`) || strings.Contains(snap.HTML, `class="error"`) {
+		t.Fatalf("recovery snapshot = %s", snap.HTML)
 	}
 }
 

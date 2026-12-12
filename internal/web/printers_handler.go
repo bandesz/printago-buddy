@@ -22,6 +22,7 @@ import (
 type printersPageData struct {
 	Page         string
 	DataStatus   string
+	NextPrinter  string
 	PrintersLive template.HTML
 }
 
@@ -59,6 +60,10 @@ type printersView struct {
 	HTML string
 	// commit is set when this view may replace the hub's printers view.
 	commit bool
+	// NextPrinter is the sidebar badge. NextPrinterKnown is false when this
+	// build did not read printers and active jobs, so a previous badge stays.
+	NextPrinter      string
+	NextPrinterKnown bool
 }
 
 func (s *Server) handlePrinters(w http.ResponseWriter, r *http.Request) {
@@ -69,8 +74,16 @@ func (s *Server) handlePrinters(w http.ResponseWriter, r *http.Request) {
 	s.render(w, s.printersTmpl, printersPageData{
 		Page:         "printers",
 		DataStatus:   s.dataStatusText(),
+		NextPrinter:  knownNextPrinter(view.NextPrinter, view.NextPrinterKnown),
 		PrintersLive: renderedHTML(applyPrintersQueryError(view.HTML, r.URL.Query().Get("error"))),
 	})
+}
+
+func knownNextPrinter(text string, known bool) string {
+	if !known {
+		return ""
+	}
+	return text
 }
 
 // applyPrintersQueryError shows a non-empty error query in .error on this response.
@@ -425,6 +438,8 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 		cards = append(cards, s.printerCard(ctx, printer, active, next, variantsByID, materialsByID))
 	}
 	view := s.renderPrinterCards(banner, cards)
+	view.NextPrinter = NextPrinterAvailable(printers, active, s.printerStatMap())
+	view.NextPrinterKnown = true
 	if !s.keepSnapshot(ctx, observed, detached) {
 		return view
 	}
@@ -657,6 +672,13 @@ func (s *Server) heaterLines(printerID string) []string {
 		return nil
 	}
 	return FormatHeaters(s.printerStats()[printerID].Heaters)
+}
+
+func (s *Server) printerStatMap() map[string]realtime.PrinterStat {
+	if s.printerStats == nil {
+		return nil
+	}
+	return s.printerStats()
 }
 
 // printerStat returns the latest printer-stats sample for this printer.
