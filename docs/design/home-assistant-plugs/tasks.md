@@ -211,7 +211,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.4: Start the session from main
 
-**Status:** in progress
+**Status:** done — `b2e922d`
 
 - Files: Create `cmd/printago-buddy/homeassistant.go`, `cmd/printago-buddy/homeassistant_test.go`, Modify `cmd/printago-buddy/main.go`
 - TDD: yes
@@ -225,7 +225,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.5: Document the operator settings
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `README.md`, `.env.example`, `AGENTS.md`
 - TDD: no
