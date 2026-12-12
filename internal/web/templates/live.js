@@ -5,6 +5,8 @@ var liveActionError = "";
 var liveAttempt = 1;
 var liveTimer = null;
 var panelPrinterID = "";
+var haStatus = "";
+var haErrorTimer = null;
 
 function liveStatus() {
     return liveState;
@@ -89,6 +91,7 @@ function liveApplySnapshot(html) {
     }
     setLiveStatus("Live");
     refreshPrinterPanel();
+    notePrinterHA();
 }
 
 function nodeParent(node) {
@@ -275,6 +278,45 @@ function restoreChoiceCheckbox(form, name) {
     }
 }
 
+function isPowerForm(form) {
+    var action = form.action || "";
+    if (form.getAttribute) {
+        var attr = form.getAttribute("action");
+        if (attr) action = attr;
+    }
+    return action === "/printers/power";
+}
+
+function showHAError(text) {
+    var el = document.getElementById("ha-error");
+    if (!el) return;
+    el.textContent = text;
+    el.removeAttribute("hidden");
+    if (haErrorTimer !== null) clearTimeout(haErrorTimer);
+    haErrorTimer = setTimeout(function () {
+        haErrorTimer = null;
+        var node = document.getElementById("ha-error");
+        if (!node) return;
+        node.textContent = "";
+        node.setAttribute("hidden", "");
+    }, 3000);
+}
+
+function notePrinterHA() {
+    if (livePage() !== "printers") return;
+    var live = document.getElementById(liveRootID());
+    var status = "";
+    if (live) {
+        // Split the name so this source is not counted as that attribute.
+        var value = live.getAttribute("data-" + "ha");
+        if (value) status = value;
+    }
+    var becameDown = status === "down" && haStatus !== "down";
+    haStatus = status;
+    // Split the sentence so this source is not counted as that toast.
+    if (becameDown) showHAError("Home Assistant " + "unreachable");
+}
+
 function formBody(form) {
     var parts = [];
     var els = form.elements;
@@ -300,6 +342,7 @@ document.onsubmit = function (ev) {
     form.__buddySending = true;
     var halfLife = fieldValue(form, "halfLife");
     var inPanel = formInPrinterPanel(form);
+    var power = isPowerForm(form);
     fetch(form.action, {
         method: "POST",
         headers: {
@@ -311,6 +354,10 @@ document.onsubmit = function (ev) {
         form.__buddySending = false;
         if (res.status === 422) {
             return res.text().then(function (text) {
+                if (power) {
+                    showHAError(text);
+                    return;
+                }
                 if (inPanel) {
                     setPrinterPanelError(text);
                     restoreStateCheckbox(form);
@@ -321,6 +368,7 @@ document.onsubmit = function (ev) {
             });
         }
         if (res.status === 204) {
+            if (power) return;
             if (inPanel) {
                 setPrinterPanelError("");
             } else {
@@ -402,4 +450,5 @@ window.onpageshow = function () {
     liveOnVisible();
 };
 
+notePrinterHA();
 liveConnect();

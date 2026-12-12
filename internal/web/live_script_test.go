@@ -956,6 +956,178 @@ func TestPrintersPanelScript(t *testing.T) {
 	})
 }
 
+func livePrinterPowerPage(ha string) string {
+	attr := ""
+	if ha != "" {
+		attr = ` data-ha="` + ha + `"`
+	}
+	return `<body data-live-page="printers" data-live-root="printers-live">` +
+		`<span id="live-status">Connecting…</span>` +
+		`<span id="data-status"></span>` +
+		`<span id="ha-error" hidden></span>` +
+		`<div id="printers-live"` + attr + `><div id="printers">` +
+		`<article class="printer" id="printer-aaa">` +
+		`<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off A01-P1S?')"><input type="hidden" name="id" value="aaa"><input type="hidden" name="state" value="off"><button type="submit" id="plug-aaa">off</button></form>` +
+		`<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on A01-P1S?')"><input type="hidden" name="id" value="aaa"><input type="hidden" name="state" value="on"><button type="submit" id="plug-on">on</button></form>` +
+		`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on"><input id="ready-aaa" type="checkbox"></form>` +
+		`</article></div></div></body>`
+}
+
+func printersSnapshotJS(ha string) string {
+	return `liveApplySnapshot('<div id="printers-live" data-ha="` + ha + `"><div id="printers"><article id="printer-aaa">Alpha</article></div></div>')`
+}
+
+func TestLiveScriptPrinterPower(t *testing.T) {
+	t.Run("confirm", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("up"))
+		jsRun(t, vm, `setConfirm(false)`)
+		jsRun(t, vm, `document.getElementById('plug-aaa').parentElement.submit()`)
+		jsEqual(t, vm, "fetchCount()", "0")
+		jsEqual(t, vm, "confirmText()", "Turn off A01-P1S?")
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `document.getElementById('plug-aaa').parentElement.submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "fetchURL()", "/printers/power")
+		jsEqual(t, vm, "fetchMethod()", "POST")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&state=off")
+		jsEqual(t, vm, "confirmText()", "Turn off A01-P1S?")
+
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsRun(t, vm, `setConfirm(false)`)
+		jsRun(t, vm, `document.getElementById('plug-on').parentElement.submit()`)
+		jsEqual(t, vm, "fetchCount()", "1")
+		jsEqual(t, vm, "confirmText()", "Turn on A01-P1S?")
+
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `document.getElementById('plug-on').parentElement.submit()`)
+		jsEqual(t, vm, "fetchCount()", "2")
+		jsEqual(t, vm, "fetchURL()", "/printers/power")
+		jsEqual(t, vm, "fetchMethod()", "POST")
+		jsEqual(t, vm, "inlineHeader()", "1")
+		jsEqual(t, vm, "fetchBody()", "id=aaa&state=on")
+	})
+
+	t.Run("power error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("up"))
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `document.getElementById('plug-aaa').parentElement.submit()`)
+		jsRun(t, vm, `resolveFetch(422, 'Failed to set printer power: nope')`)
+		jsEqual(t, vm, "haErrorText()", "Failed to set printer power: nope")
+		jsEqual(t, vm, "haErrorHidden()", "no")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error') ? 'yes' : 'no'", "no")
+		jsEqual(t, vm, "errorText()", "")
+		jsEqual(t, vm, "pendingDelay()", "3000")
+		jsEqual(t, vm, "pendingTimerID()", "1")
+
+		jsRun(t, vm, `document.getElementById('plug-aaa').parentElement.submit()`)
+		jsRun(t, vm, `resolveFetch(422, 'Failed to set printer power: busy')`)
+		jsEqual(t, vm, "haErrorText()", "Failed to set printer power: busy")
+		jsEqual(t, vm, "haErrorHidden()", "no")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error') ? 'yes' : 'no'", "no")
+		jsEqual(t, vm, "pendingDelay()", "3000")
+		jsEqual(t, vm, "pendingTimerID()", "2")
+
+		jsEqual(t, vm, "fireNextTimer()", "3000")
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+		jsEqual(t, vm, "haErrorText()", "")
+		jsEqual(t, vm, "pendingDelay()", "")
+	})
+
+	t.Run("power success leaves ready error", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("up"))
+		jsRun(t, vm, `document.getElementById('ready-aaa').parentElement.submit()`)
+		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error').textContent", "Failed to update printer ready: rejected")
+
+		jsRun(t, vm, `setConfirm(true)`)
+		jsRun(t, vm, `document.getElementById('plug-aaa').parentElement.submit()`)
+		jsEqual(t, vm, "fetchURL()", "/printers/power")
+		jsRun(t, vm, `resolveFetch(204, '')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error').textContent", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+		jsEqual(t, vm, "haErrorText()", "")
+	})
+
+	t.Run("ready error stays off the toast", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("up"))
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+		jsEqual(t, vm, "haErrorText()", "")
+		jsRun(t, vm, `document.getElementById('ready-aaa').parentElement.submit()`)
+		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
+		jsEqual(t, vm, "errorText()", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "document.getElementById('printers-live').querySelector('.error').textContent", "Failed to update printer ready: rejected")
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+		jsEqual(t, vm, "haErrorText()", "")
+	})
+
+	t.Run("startup down", func(t *testing.T) {
+		vm := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("down"))
+		jsEqual(t, vm, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, vm, "haErrorHidden()", "no")
+		jsEqual(t, vm, "pendingDelay()", "3000")
+		jsEqual(t, vm, "pendingTimerID()", "1")
+
+		jsRun(t, vm, printersSnapshotJS("down"))
+		jsEqual(t, vm, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, vm, "haErrorHidden()", "no")
+		jsEqual(t, vm, "pendingDelay()", "3000")
+		jsEqual(t, vm, "pendingTimerID()", "1")
+
+		jsEqual(t, vm, "fireNextTimer()", "3000")
+		jsEqual(t, vm, "haErrorHidden()", "yes")
+		jsEqual(t, vm, "haErrorText()", "")
+	})
+
+	t.Run("snapshot down", func(t *testing.T) {
+		up := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("up"))
+		jsEqual(t, up, "haErrorHidden()", "yes")
+		jsEqual(t, up, "haErrorText()", "")
+		jsRun(t, up, printersSnapshotJS("up"))
+		jsEqual(t, up, "haErrorHidden()", "yes")
+		jsEqual(t, up, "haErrorText()", "")
+		jsEqual(t, up, "pendingDelay()", "")
+
+		jsRun(t, up, printersSnapshotJS("down"))
+		jsEqual(t, up, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, up, "haErrorHidden()", "no")
+		jsEqual(t, up, "pendingDelay()", "3000")
+		jsEqual(t, up, "pendingTimerID()", "1")
+
+		jsRun(t, up, printersSnapshotJS("down"))
+		jsEqual(t, up, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, up, "pendingDelay()", "3000")
+		jsEqual(t, up, "pendingTimerID()", "1")
+
+		jsRun(t, up, printersSnapshotJS("up"))
+		jsEqual(t, up, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, up, "pendingTimerID()", "1")
+
+		jsRun(t, up, printersSnapshotJS("down"))
+		jsEqual(t, up, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, up, "haErrorHidden()", "no")
+		jsEqual(t, up, "pendingDelay()", "3000")
+		jsEqual(t, up, "pendingTimerID()", "2")
+
+		connecting := newLiveVM(t, "http:", "buddy.local", livePrinterPowerPage("connecting"))
+		jsEqual(t, connecting, "haErrorHidden()", "yes")
+		jsEqual(t, connecting, "haErrorText()", "")
+		jsRun(t, connecting, printersSnapshotJS("connecting"))
+		jsEqual(t, connecting, "haErrorHidden()", "yes")
+		jsEqual(t, connecting, "haErrorText()", "")
+		jsEqual(t, connecting, "pendingDelay()", "")
+
+		jsRun(t, connecting, printersSnapshotJS("down"))
+		jsEqual(t, connecting, "haErrorText()", "Home Assistant unreachable")
+		jsEqual(t, connecting, "haErrorHidden()", "no")
+		jsEqual(t, connecting, "pendingDelay()", "3000")
+	})
+}
+
 func newLiveVM(t *testing.T, protocol, host, html string) *goja.Runtime {
 	t.Helper()
 	vm := goja.New()
@@ -1663,5 +1835,23 @@ function panelControlForm(id) {
   var node = el;
   while (node && node.tag !== 'form') node = node.parentElement;
   return node;
+}
+
+function haErrorText() {
+  var el = document.getElementById('ha-error');
+  return el ? el.textContent : '';
+}
+
+function haErrorHidden() {
+  var el = document.getElementById('ha-error');
+  if (!el) return 'missing';
+  return el.getAttribute('hidden') !== null ? 'yes' : 'no';
+}
+
+function pendingTimerID() {
+  for (var i = 0; i < timers.length; i++) {
+    if (!timers[i].cleared && !timers[i].fired) return String(timers[i].id);
+  }
+  return '';
 }
 `
