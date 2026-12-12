@@ -50,6 +50,11 @@ func main() {
 	client.SetOnChange(func() {
 		hub.Refresh(schedCtx)
 	})
+	if ha := startHomeAssistant(cfg.HomeAssistantURL, cfg.HomeAssistantToken, webSrv.SetPlugs, func() { hub.Refresh(schedCtx) }); ha != nil {
+		go func() {
+			_ = ha.Run(schedCtx)
+		}()
+	}
 
 	go hub.Start(schedCtx)
 	go client.Run(schedCtx)
