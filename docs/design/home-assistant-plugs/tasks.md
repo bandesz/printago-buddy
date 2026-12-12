@@ -135,7 +135,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ## Batch 2: Printer page
 
-**Status:** in progress
+**Status:** done
 **Scope:** Plug buttons, the power route, the toast, process wiring, and operator docs. Excludes: smart queue behaviour.
 
 ### Task 2.1: Render the plug button
@@ -225,7 +225,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.5: Document the operator settings
 
-**Status:** in progress
+**Status:** done — `032fb1f`
 
 - Files: Modify `README.md`, `.env.example`, `AGENTS.md`
 - TDD: no
