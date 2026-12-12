@@ -84,7 +84,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.5: Ping timeout clears the cache
 
-**Status:** in progress
+**Status:** done — `b621179`
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -99,7 +99,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.6: Reconnect without exiting
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
