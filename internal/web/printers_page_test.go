@@ -355,18 +355,290 @@ func assertPlugColors(t *testing.T, page string) {
 }
 
 type fakePlugs struct {
+	mu     sync.Mutex
 	status string
 	states map[string]string
 	sets   int
+	setErr error
+	calls  []plugSetCall
+}
+
+type plugSetCall struct {
+	entityID string
+	on       bool
+	limit    time.Duration
+	limited  bool
 }
 
 func (f *fakePlugs) Status() string { return f.status }
 
-func (f *fakePlugs) State(entityID string) string { return f.states[entityID] }
+func (f *fakePlugs) State(entityID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.states[entityID]
+}
 
-func (f *fakePlugs) Set(context.Context, string, bool) error {
+func (f *fakePlugs) Set(ctx context.Context, entityID string, on bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sets++
+	call := plugSetCall{entityID: entityID, on: on}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.limit = time.Until(deadline)
+		call.limited = true
+	}
+	f.calls = append(f.calls, call)
+	if f.setErr != nil {
+		return f.setErr
+	}
+	if f.states == nil {
+		f.states = map[string]string{}
+	}
+	f.states[entityID] = "off"
+	if on {
+		f.states[entityID] = "on"
+	}
 	return nil
+}
+
+func (f *fakePlugs) setCalls() []plugSetCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]plugSetCall(nil), f.calls...)
+}
+
+const (
+	powerPrinterName = "A01-P1S"
+	powerPlugEntity  = "switch.a01_p1s_plug"
+)
+
+func TestPrinterPowerPost(t *testing.T) {
+	t.Run("on", func(t *testing.T) {
+		plugs := powerPlugs("off")
+		api, srv := newPowerServer(t, plugs, powerPrinter())
+		assertPlugColour(t, renderPrinters(t, srv), panelJobID, "plug-off", "off")
+		assertPrinterPostRefreshes(t, srv, api, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"on"},
+		}, true, func(rec *httptest.ResponseRecorder) {
+			assertNoContent(t, rec)
+		})
+		assertPlugSet(t, plugs, powerPlugEntity, true)
+		waitHubPlug(t, srv, panelJobID, "plug-on", "on")
+	})
+
+	t.Run("off", func(t *testing.T) {
+		plugs := powerPlugs("on")
+		api, srv := printingPowerServer(t, plugs)
+		page := renderPrinters(t, srv)
+		article := articleByID(t, page, "printer-"+panelJobID)
+		if !strings.Contains(article, ">Printing<") {
+			t.Fatalf("printing badge missing:\n%s", article)
+		}
+		assertPlugColour(t, page, panelJobID, "plug-on", "on")
+		assertPrinterPostRefreshes(t, srv, api, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"off"},
+		}, true, func(rec *httptest.ResponseRecorder) {
+			assertNoContent(t, rec)
+		})
+		assertPlugSet(t, plugs, powerPlugEntity, false)
+		html := waitHubPlug(t, srv, panelJobID, "plug-off", "off")
+		if !strings.Contains(html, ">Printing<") {
+			t.Fatalf("refreshed printers view lost the Printing badge:\n%s", html)
+		}
+	})
+
+	t.Run("invalid state", func(t *testing.T) {
+		plugs := powerPlugs("off")
+		api, srv := newPowerServer(t, plugs, powerPrinter())
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"maybe"},
+		}, true, obs)
+		assertUnprocessable(t, rec, "invalid power state")
+		obs.assertQuiet(t)
+		assertNoPlugSet(t, plugs)
+	})
+
+	t.Run("invalid id", func(t *testing.T) {
+		testRejectedPrinterPost(t, "/printers/power", url.Values{
+			"id":    {"nope"},
+			"state": {"on"},
+		}, "invalid printer id")
+	})
+
+	t.Run("unknown printer", func(t *testing.T) {
+		plugs := powerPlugs("off")
+		api, srv := newPowerServer(t, plugs, powerPrinter())
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+			"id":    {"bbbbbbbbbbbbbbbbbbbbbbbb"},
+			"state": {"on"},
+		}, true, obs)
+		assertUnprocessable(t, rec, "Failed to set printer power: printer not found")
+		obs.assertQuiet(t)
+		assertNoPlugSet(t, plugs)
+	})
+
+	t.Run("not configured", func(t *testing.T) {
+		api, srv := newPowerServer(t, nil, powerPrinter())
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"on"},
+		}, true, obs)
+		assertUnprocessable(t, rec, "Home Assistant is not configured")
+		obs.assertQuiet(t)
+	})
+
+	t.Run("set errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			body string
+		}{
+			{name: "unreachable", err: homeassistant.ErrUnreachable, body: "Home Assistant unreachable"},
+			{name: "not found", err: homeassistant.ErrNotFound, body: "Failed to set printer power: plug not found"},
+			{name: "unavailable", err: homeassistant.ErrUnavailable, body: "Failed to set printer power: plug unavailable"},
+			{name: "busy", err: errors.New("busy"), body: "Failed to set printer power: busy"},
+			{name: "nope", err: errors.New("nope"), body: "Failed to set printer power: nope"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				plugs := powerPlugs("off")
+				plugs.setErr = tc.err
+				api, srv := newPowerServer(t, plugs, powerPrinter())
+				before := openTagAtID(t, renderPrinters(t, srv), "plug-"+panelJobID)
+				obs := armReadyRefresh(api, srv, false)
+				rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+					"id":    {panelJobID},
+					"state": {"on"},
+				}, true, obs)
+				assertUnprocessable(t, rec, tc.body)
+				obs.assertQuiet(t)
+				assertPlugSet(t, plugs, powerPlugEntity, true)
+				after := openTagAtID(t, renderPrinters(t, srv), "plug-"+panelJobID)
+				if before != after {
+					t.Fatalf("plug button changed from %s to %s", before, after)
+				}
+			})
+		}
+	})
+
+	t.Run("empty slug", func(t *testing.T) {
+		plugs := &fakePlugs{status: "up"}
+		api, srv := newPowerServer(t, plugs, printago.Printer{
+			ID: panelJobID, Name: "---", IsOnline: true,
+		})
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"on"},
+		}, true, obs)
+		assertUnprocessable(t, rec, "Failed to set printer power: plug not found")
+		obs.assertQuiet(t)
+		assertNoPlugSet(t, plugs)
+	})
+
+	t.Run("full page invalid state", func(t *testing.T) {
+		api, srv := newPowerServer(t, nil, powerPrinter())
+		obs := armReadyRefresh(api, srv, false)
+		rec := postPrinterAction(t, srv, "/printers/power", url.Values{
+			"id":    {panelJobID},
+			"state": {"maybe"},
+		}, false, obs)
+		assertSeeOther(t, rec, "/printers?error=invalid%20power%20state")
+		obs.assertQuiet(t)
+	})
+
+	t.Run("method", func(t *testing.T) {
+		testPrinterPostTransport(t, "/printers/power")
+	})
+}
+
+func powerPlugs(state string) *fakePlugs {
+	return &fakePlugs{status: "up", states: map[string]string{powerPlugEntity: state}}
+}
+
+func powerPrinter() printago.Printer {
+	return printago.Printer{ID: panelJobID, Name: powerPrinterName, IsOnline: true}
+}
+
+func newPowerServer(t *testing.T, plugs homeassistant.Plugs, printers ...printago.Printer) (*viewClient, *Server) {
+	t.Helper()
+	api := &viewClient{printers: printers}
+	srv := newPrintersServer(t, api)
+	srv.SetPlugs(plugs)
+	return api, srv
+}
+
+func printingPowerServer(t *testing.T, plugs *fakePlugs) (*viewClient, *Server) {
+	t.Helper()
+	jobID := "job-run"
+	api, srv := newPowerServer(t, plugs, printago.Printer{
+		ID: panelJobID, Name: powerPrinterName, IsOnline: true, PrintingJobID: &jobID,
+	})
+	api.activeJobs = []printago.PrintJob{{ID: jobID, Status: "printing"}}
+	return api, srv
+}
+
+func assertPlugColour(t *testing.T, page, id, class, state string) {
+	t.Helper()
+	button := openTagAtID(t, page, "plug-"+id)
+	if !strings.Contains(button, `class="`+class+`"`) || !strings.Contains(button, `data-state="`+state+`"`) {
+		t.Fatalf("#plug-%s = %s, want class %s data-state %s", id, button, class, state)
+	}
+}
+
+func assertPlugSet(t *testing.T, plugs *fakePlugs, entityID string, on bool) {
+	t.Helper()
+	calls := plugs.setCalls()
+	if len(calls) != 1 || calls[0].entityID != entityID || calls[0].on != on {
+		t.Fatalf("Set = %+v, want one call entity=%s on=%v", calls, entityID, on)
+	}
+	assertAboutTenSecondsDuration(t, calls[0].limit, calls[0].limited)
+}
+
+func assertNoPlugSet(t *testing.T, plugs *fakePlugs) {
+	t.Helper()
+	if calls := plugs.setCalls(); len(calls) != 0 {
+		t.Fatalf("Set = %+v, want no call", calls)
+	}
+}
+
+func waitHubPlug(t *testing.T, srv *Server, id, class, state string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var html string
+	for {
+		srv.hub.mu.Lock()
+		if srv.hub.printers != nil {
+			html = srv.hub.printers.HTML
+		}
+		srv.hub.mu.Unlock()
+		if button, ok := plugOpenTag(html, id); ok && strings.Contains(button, `class="`+class+`"`) && strings.Contains(button, `data-state="`+state+`"`) {
+			return html
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refreshed #plug-%s missing class %s data-state %s:\n%s", id, class, state, html)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func plugOpenTag(page, id string) (string, bool) {
+	at := exactIDIndex(page, "plug-"+id)
+	if at < 0 {
+		return "", false
+	}
+	start := strings.LastIndex(page[:at], "<")
+	end := strings.Index(page[at:], ">")
+	if start < 0 || end < 0 {
+		return "", false
+	}
+	return page[start : at+end+1], true
 }
 
 func TestPrintersPageNextPrinter(t *testing.T) {

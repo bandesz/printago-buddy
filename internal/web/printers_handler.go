@@ -271,6 +271,73 @@ func (s *Server) handlePrinterLight(w http.ResponseWriter, r *http.Request) {
 	s.finishPrinterPost(w, r, id, "Failed to set chamber light: ", "web: failed to set chamber light", err)
 }
 
+func (s *Server) handlePrinterPower(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.readPrinterPost(w, r)
+	if !ok {
+		return
+	}
+	var on bool
+	switch r.FormValue("state") {
+	case "on":
+		on = true
+	case "off":
+		on = false
+	default:
+		redirectPrinters(w, r, "invalid power state")
+		return
+	}
+	if s.plugs == nil {
+		redirectPrinters(w, r, "Home Assistant is not configured")
+		return
+	}
+	printers, err := s.client.GetPrinters(r.Context())
+	if err != nil {
+		slog.Error("web: failed to set printer power", "printer", id, "error", err) //nolint:gosec // printer id is validated against ^[a-z0-9]{24}$ above
+		redirectPrinters(w, r, "Failed to set printer power: "+err.Error())
+		return
+	}
+	var name string
+	found := false
+	for _, printer := range printers {
+		if printer.ID == id {
+			name = printer.Name
+			found = true
+			break
+		}
+	}
+	if !found {
+		redirectPrinters(w, r, "Failed to set printer power: printer not found")
+		return
+	}
+	entityID := homeassistant.EntityID(name)
+	if entityID == "" {
+		redirectPrinters(w, r, "Failed to set printer power: plug not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.plugs.Set(ctx, entityID, on); err != nil {
+		slog.Error("web: failed to set printer power", "printer", id, "error", err) //nolint:gosec // printer id is validated against ^[a-z0-9]{24}$ above
+		redirectPrinters(w, r, printerPowerError(err))
+		return
+	}
+	redirectPrinters(w, r, "")
+	s.refreshPrinters()
+}
+
+func printerPowerError(err error) string {
+	switch {
+	case errors.Is(err, homeassistant.ErrUnreachable):
+		return "Home Assistant unreachable"
+	case errors.Is(err, homeassistant.ErrNotFound):
+		return "Failed to set printer power: plug not found"
+	case errors.Is(err, homeassistant.ErrUnavailable):
+		return "Failed to set printer power: plug unavailable"
+	default:
+		return "Failed to set printer power: " + err.Error()
+	}
+}
+
 func (s *Server) setChamberHold(id, state string) {
 	var sequence uint64
 	if s.printerStats != nil {
