@@ -542,6 +542,215 @@ func TestSessionStateChanged(t *testing.T) {
 	})
 }
 
+func TestSessionPing(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		s := New("ws://ha.example/api/websocket", haAccess)
+		if s.pingInterval != 30*time.Second {
+			t.Fatalf("ping interval = %s, want 30s", s.pingInterval)
+		}
+		if s.pingTimeout != 10*time.Second {
+			t.Fatalf("ping timeout = %s, want 10s", s.pingTimeout)
+		}
+	})
+
+	t.Run("timeout clears the cache", func(t *testing.T) {
+		rig := dialPingRig(t, 50*time.Millisecond, 50*time.Millisecond)
+		msg := recvWithin(t, rig.msgs, 2*time.Second)
+		if string(msg) != `{"id":3,"type":"ping"}` {
+			t.Fatalf("ping = %s, want {\"id\":3,\"type\":\"ping\"}", msg)
+		}
+		select {
+		case <-rig.dropped:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ping timeout")
+		}
+		if got := rig.s.Status(); got != "down" {
+			t.Fatalf("Status() = %q, want down", got)
+		}
+		if got := rig.s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		select {
+		case <-rig.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("socket was not closed after the ping timeout")
+		}
+		time.Sleep(150 * time.Millisecond)
+		if got := rig.dials.Load(); got != 1 {
+			t.Fatalf("dials = %d, want 1", got)
+		}
+		select {
+		case err := <-rig.errCh:
+			t.Fatalf("Run returned before cancel: %v", err)
+		default:
+		}
+	})
+
+	t.Run("inbound message postpones the next ping", func(t *testing.T) {
+		const interval = 500 * time.Millisecond
+		rig := dialPingRig(t, interval, 2*time.Second)
+		upAt := time.Now()
+
+		time.Sleep(200 * time.Millisecond)
+		rig.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("off", haT1)))
+		waitFor(t, 2*time.Second, func() bool { return rig.s.State("switch.a01_p1s_plug") == "off" })
+		if remain := 600*time.Millisecond - time.Since(upAt); remain > 0 {
+			time.Sleep(remain)
+		}
+		select {
+		case early := <-rig.msgs:
+			t.Fatalf("ping %s arrived %s after up, before the event postponed it", early, time.Since(upAt))
+		default:
+		}
+
+		msg := recvWithin(t, rig.msgs, interval+time.Second)
+		if string(msg) != `{"id":3,"type":"ping"}` {
+			t.Fatalf("ping = %s, want {\"id\":3,\"type\":\"ping\"}", msg)
+		}
+		if elapsed := time.Since(upAt); elapsed < 620*time.Millisecond {
+			t.Fatalf("ping after %s, want at least 620ms", elapsed)
+		}
+
+		time.Sleep(250 * time.Millisecond)
+		rig.send(t, `{"id":3,"type":"result","success":true}`)
+		sentResult := time.Now()
+		time.Sleep(350 * time.Millisecond)
+		select {
+		case early := <-rig.msgs:
+			t.Fatalf("ping %s arrived %s after the result, want the result to postpone it", early, time.Since(sentResult))
+		default:
+		}
+		msg = recvWithin(t, rig.msgs, interval+time.Second)
+		if string(msg) != `{"id":4,"type":"ping"}` {
+			t.Fatalf("ping = %s, want {\"id\":4,\"type\":\"ping\"}", msg)
+		}
+		if elapsed := time.Since(sentResult); elapsed < 420*time.Millisecond {
+			t.Fatalf("ping %s after the result, want at least 420ms", elapsed)
+		}
+	})
+}
+
+type pingRig struct {
+	s       *Session
+	msgs    <-chan []byte
+	send    func(t *testing.T, msg string)
+	dropped <-chan struct{}
+	closed  <-chan struct{}
+	errCh   <-chan error
+	dials   *atomic.Int32
+}
+
+func dialPingRig(t *testing.T, interval, timeout time.Duration) *pingRig {
+	t.Helper()
+	clientMsgs := make(chan []byte, 8)
+	toClient := make(chan string, 4)
+	closed := make(chan struct{})
+	var dials atomic.Int32
+	srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+		mustWrite(t, ctx, conn, `{"type":"auth_required","ha_version":"2026.12.0"}`)
+		mustRead(t, ctx, conn)
+		mustWrite(t, ctx, conn, `{"type":"auth_ok","ha_version":"2026.12.0"}`)
+		mustRead(t, ctx, conn)
+		mustWrite(t, ctx, conn, statesResult(t, []haEntity{{
+			EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0,
+		}}))
+		mustRead(t, ctx, conn)
+		go func() {
+			defer close(closed)
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				select {
+				case clientMsgs <- data:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		mustWrite(t, ctx, conn, `{"id":2,"type":"result","success":true}`)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg := <-toClient:
+				mustWrite(t, ctx, conn, msg)
+			}
+		}
+	})
+
+	dropped := make(chan struct{}, 1)
+	var changes atomic.Int32
+	s := New(srv.URL, haAccess)
+	s.SetPingInterval(interval)
+	s.SetPingTimeout(timeout)
+	s.SetOnChange(func() {
+		if !s.mu.TryLock() {
+			t.Errorf("OnChange ran while the cache lock was held")
+		} else {
+			s.mu.Unlock()
+		}
+		changes.Add(1)
+		if s.Status() == "down" && s.State("switch.a01_p1s_plug") == "" {
+			select {
+			case dropped <- struct{}{}:
+			default:
+			}
+		}
+	})
+	s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+		dials.Add(1)
+		return websocket.Dial(ctx, url, nil)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("Run returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Run did not return after cancel")
+		}
+	})
+	waitFor(t, 2*time.Second, func() bool { return changes.Load() >= 1 && s.Status() == "up" })
+	if got := s.State("switch.a01_p1s_plug"); got != "on" {
+		t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+	}
+	return &pingRig{
+		s:    s,
+		msgs: clientMsgs,
+		send: func(t *testing.T, msg string) {
+			t.Helper()
+			select {
+			case toClient <- msg:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out sending to the socket")
+			}
+		},
+		dropped: dropped,
+		closed:  closed,
+		errCh:   errCh,
+		dials:   &dials,
+	}
+}
+
+func recvWithin(t *testing.T, msgs <-chan []byte, d time.Duration) []byte {
+	t.Helper()
+	select {
+	case msg := <-msgs:
+		return msg
+	case <-time.After(d):
+		t.Fatal("timed out waiting for a client message")
+		return nil
+	}
+}
+
 type plugSession struct {
 	s       *Session
 	changes *atomic.Int32

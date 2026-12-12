@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	statusConnecting = "connecting"
-	statusUp         = "up"
-	statusDown       = "down"
-	maxPlugs         = 256
-	dialTimeout      = 10 * time.Second
-	readLimit        = 8 << 20
+	statusConnecting    = "connecting"
+	statusUp            = "up"
+	statusDown          = "down"
+	maxPlugs            = 256
+	dialTimeout         = 10 * time.Second
+	readLimit           = 8 << 20
+	defaultPingInterval = 30 * time.Second
+	defaultPingTimeout  = 10 * time.Second
 )
 
 // Plugs is the page's view of Home Assistant plug switches.
@@ -55,15 +57,20 @@ type Session struct {
 
 	onChange func()
 	dial     dialFunc
+
+	pingInterval time.Duration
+	pingTimeout  time.Duration
 }
 
 // New starts a session in the connecting status.
 func New(url, token string) *Session {
 	return &Session{
-		url:    url,
-		token:  token,
-		status: statusConnecting,
-		cache:  map[string]cachedEntity{},
+		url:          url,
+		token:        token,
+		status:       statusConnecting,
+		cache:        map[string]cachedEntity{},
+		pingInterval: defaultPingInterval,
+		pingTimeout:  defaultPingTimeout,
 	}
 }
 
@@ -96,7 +103,7 @@ func (s *Session) Set(ctx context.Context, entityID string, on bool) error {
 	return errors.New("not implemented yet")
 }
 
-// SetOnChange registers a callback invoked after the session reaches up and after an applied plug change.
+// SetOnChange registers a callback invoked after the session reaches up, after an applied plug change, and after a drop.
 func (s *Session) SetOnChange(fn func()) {
 	s.onChange = fn
 }
@@ -106,8 +113,18 @@ func (s *Session) SetDial(fn dialFunc) {
 	s.dial = fn
 }
 
+// SetPingInterval sets the idle time before a ping.
+func (s *Session) SetPingInterval(d time.Duration) {
+	s.pingInterval = d
+}
+
+// SetPingTimeout sets how long a ping result may take.
+func (s *Session) SetPingTimeout(d time.Duration) {
+	s.pingTimeout = d
+}
+
 // Run dials once and reads until ctx is canceled.
-// A failed attempt sets down, clears the cache, and waits for cancel.
+// A failed attempt sets down, clears the cache, calls OnChange, and waits for cancel.
 func (s *Session) Run(ctx context.Context) error {
 	if err := s.attempt(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("homeassistant: connection failed", "error", err)
@@ -122,6 +139,7 @@ func (s *Session) fail() {
 	s.cache = map[string]cachedEntity{}
 	s.mu.Unlock()
 	s.setStatus(statusDown)
+	s.notify()
 }
 
 func (s *Session) attempt(ctx context.Context) error {
@@ -308,14 +326,124 @@ func storedState(state string) string {
 	return state
 }
 
+type wsMessage struct {
+	data []byte
+	err  error
+}
+
 func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
+	incoming := make(chan wsMessage, 1)
+	go func() {
+		for {
+			_, data, err := conn.Read(ctx)
+			select {
+			case incoming <- wsMessage{data: data, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	interval := s.pingInterval
+	timeout := s.pingTimeout
+	nextID := 3
 	for {
-		_, data, err := conn.Read(ctx)
+		msg, got, err := readUntilPing(ctx, incoming, interval)
 		if err != nil {
 			return err
 		}
-		s.handleInbound(data)
+		if got {
+			if msg.err != nil {
+				return msg.err
+			}
+			s.handleInbound(msg.data)
+			continue
+		}
+		id := nextID
+		nextID++
+		if err := writeJSON(ctx, conn, clientCommand{ID: id, Type: "ping"}); err != nil {
+			return err
+		}
+		if err := s.waitForPing(ctx, incoming, id, timeout); err != nil {
+			return err
+		}
 	}
+}
+
+func readUntilPing(ctx context.Context, incoming <-chan wsMessage, interval time.Duration) (wsMessage, bool, error) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return wsMessage{}, false, ctx.Err()
+	case msg := <-incoming:
+		return msg, true, nil
+	case <-timer.C:
+		select {
+		case msg := <-incoming:
+			return msg, true, nil
+		default:
+			if err := ctx.Err(); err != nil {
+				return wsMessage{}, false, err
+			}
+			return wsMessage{}, false, nil
+		}
+	}
+}
+
+func (s *Session) waitForPing(ctx context.Context, incoming <-chan wsMessage, id int, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg := <-incoming:
+			done, err := s.takePing(msg, id)
+			if done || err != nil {
+				return err
+			}
+		case <-timer.C:
+			select {
+			case msg := <-incoming:
+				done, err := s.takePing(msg, id)
+				if done || err != nil {
+					return err
+				}
+			default:
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errors.New("ping timeout")
+		}
+	}
+}
+
+func (s *Session) takePing(msg wsMessage, id int) (bool, error) {
+	if msg.err != nil {
+		return false, msg.err
+	}
+	if pingSucceeded(msg.data, id) {
+		return true, nil
+	}
+	s.handleInbound(msg.data)
+	return false, nil
+}
+
+func pingSucceeded(data []byte, id int) bool {
+	var msg struct {
+		ID      int    `json:"id"`
+		Type    string `json:"type"`
+		Success bool   `json:"success"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return false
+	}
+	return msg.Type == "result" && msg.ID == id && msg.Success
 }
 
 func (s *Session) handleInbound(data []byte) {
