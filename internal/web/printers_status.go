@@ -10,15 +10,14 @@ import (
 )
 
 // NextPrinterAvailable is the sidebar badge for the soonest turned-on printer.
-// A printer with IsOnline false is ignored. A turned-on printer with no current
-// printing or sending job, and no local print or pause, is free now: 0 minutes.
-// Printing and sending use printer-stat minutes when that stat's print job id
-// matches the current job. A local print uses those minutes without a job id.
-// Fractions round up. Zero or negative remaining time while the printer is
-// still busy is 1 minute. A paused or failed printer is skipped. A busy printer
-// with no usable remaining time is skipped. The result is empty when no
-// turned-on printer is free or has a known remaining time. The phrase always
-// says "minutes".
+// A printer with IsOnline false is ignored. Availability uses the printer's own
+// status: RUNNING or PRINTING counts down from that printer's remaining minutes,
+// PAUSE or PAUSED is skipped, and every other status is free now (0 minutes).
+// The active jobs are ignored, including a failed job. Fractions round up.
+// Zero or negative remaining time while the printer is still printing is 1
+// minute. A printing printer with no usable remaining time is skipped. The
+// result is empty when no turned-on printer is free or has a known remaining
+// time. The phrase always says "minutes", with a line break after "in".
 func NextPrinterAvailable(printers []printago.Printer, active []printago.PrintJob, stats map[string]realtime.PrinterStat) string {
 	best := 0
 	found := false
@@ -26,7 +25,7 @@ func NextPrinterAvailable(printers []printago.Printer, active []printago.PrintJo
 		if !printer.IsOnline {
 			continue
 		}
-		wait, ok := printerWait(printer, active, stats[printer.ID])
+		wait, ok := printerWait(stats[printer.ID])
 		if !ok {
 			continue
 		}
@@ -38,33 +37,22 @@ func NextPrinterAvailable(printers []printago.Printer, active []printago.PrintJo
 	if !found {
 		return ""
 	}
-	return fmt.Sprintf("next printer available in %d minutes", best)
+	return fmt.Sprintf("next printer available in\n%d minutes", best)
 }
 
-func printerWait(printer printago.Printer, active []printago.PrintJob, stat realtime.PrinterStat) (int, bool) {
-	if current := CurrentJob(printer, active); current != nil {
-		switch current.Status {
-		case "printing", "sending-to-printer":
-			return countdownMinutes(stat, current.ID, false)
-		default:
-			return 0, false
-		}
-	}
+func printerWait(stat realtime.PrinterStat) (int, bool) {
 	switch PrinterActivity(stat.State) {
 	case "paused":
 		return 0, false
 	case "printing":
-		return countdownMinutes(stat, "", true)
+		return countdownMinutes(stat)
 	default:
 		return 0, true
 	}
 }
 
-func countdownMinutes(stat realtime.PrinterStat, jobID string, local bool) (int, bool) {
+func countdownMinutes(stat realtime.PrinterStat) (int, bool) {
 	if stat.PrintMinutesLeft == nil {
-		return 0, false
-	}
-	if !local && stat.PrintJobID != jobID {
 		return 0, false
 	}
 	minutes := *stat.PrintMinutesLeft

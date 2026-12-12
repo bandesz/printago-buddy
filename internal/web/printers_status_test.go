@@ -233,7 +233,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 		{
 			name:     "turned on and idle",
 			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
-			want:     "next printer available in 0 minutes",
+			want:     "next printer available in\n0 minutes",
 		},
 		{
 			name: "turned off printer is ignored",
@@ -252,7 +252,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 				{ID: "off", IsOnline: false, PrintingJobID: &jobID},
 				{ID: "idle", IsOnline: true},
 			},
-			want: "next printer available in 0 minutes",
+			want: "next printer available in\n0 minutes",
 		},
 		{
 			name:     "whole minutes",
@@ -261,7 +261,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(12), State: "RUNNING"},
 			},
-			want: "next printer available in 12 minutes",
+			want: "next printer available in\n12 minutes",
 		},
 		{
 			name:     "rounds up a fraction",
@@ -270,7 +270,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(12.1), State: "RUNNING"},
 			},
-			want: "next printer available in 13 minutes",
+			want: "next printer available in\n13 minutes",
 		},
 		{
 			name:     "a short remainder is one minute",
@@ -279,7 +279,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(0.2), State: "RUNNING"},
 			},
-			want: "next printer available in 1 minutes",
+			want: "next printer available in\n1 minutes",
 		},
 		{
 			name:     "zero remaining while still printing is one minute",
@@ -288,7 +288,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(0), State: "RUNNING"},
 			},
-			want: "next printer available in 1 minutes",
+			want: "next printer available in\n1 minutes",
 		},
 		{
 			name: "soonest of two busy printers",
@@ -304,7 +304,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 				"slow": {PrintJobID: "slow-job", PrintMinutesLeft: floatPtr(20), State: "RUNNING"},
 				"soon": {PrintJobID: "soon-job", PrintMinutesLeft: floatPtr(4.1), State: "RUNNING"},
 			},
-			want: "next printer available in 5 minutes",
+			want: "next printer available in\n5 minutes",
 		},
 		{
 			name: "a free printer is sooner than a busy one",
@@ -316,7 +316,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(5), State: "RUNNING"},
 			},
-			want: "next printer available in 0 minutes",
+			want: "next printer available in\n0 minutes",
 		},
 		{
 			name: "paused printer is not a countdown",
@@ -332,7 +332,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 				"held": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(1), State: "PAUSE"},
 				"run":  {PrintJobID: "run-job", PrintMinutesLeft: floatPtr(8), State: "RUNNING"},
 			},
-			want: "next printer available in 8 minutes",
+			want: "next printer available in\n8 minutes",
 		},
 		{
 			name:     "only a paused printer",
@@ -344,10 +344,28 @@ func TestNextPrinterAvailable(t *testing.T) {
 			want: "",
 		},
 		{
-			name:     "failed printer is not free",
+			name:     "a failed job leaves the printer available",
 			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
 			active:   []printago.PrintJob{failed},
-			want:     "",
+			want:     "next printer available in\n0 minutes",
+		},
+		{
+			name:     "a paused job does not hold an idle printer",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{paused},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, State: "IDLE"},
+			},
+			want: "next printer available in\n0 minutes",
+		},
+		{
+			name:     "a printing printer stays busy when its job failed",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
+			active:   []printago.PrintJob{failed},
+			stats: map[string]realtime.PrinterStat{
+				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(6), State: "RUNNING"},
+			},
+			want: "next printer available in\n6 minutes",
 		},
 		{
 			name:     "printing without a remaining time",
@@ -368,7 +386,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, State: "RUNNING"},
 			},
-			want: "next printer available in 0 minutes",
+			want: "next printer available in\n0 minutes",
 		},
 		{
 			name:     "local print uses the printer stat",
@@ -376,16 +394,16 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {State: "RUNNING", PrintMinutesLeft: floatPtr(3.2)},
 			},
-			want: "next printer available in 4 minutes",
+			want: "next printer available in\n4 minutes",
 		},
 		{
-			name:     "minutes from a different job are ignored",
+			name:     "a printing printer uses its own remaining time",
 			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
 			active:   []printago.PrintJob{printing},
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: otherID, PrintMinutesLeft: floatPtr(2), State: "RUNNING"},
 			},
-			want: "",
+			want: "next printer available in\n2 minutes",
 		},
 		{
 			name:     "sending to the printer",
@@ -394,7 +412,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(2), State: "RUNNING"},
 			},
-			want: "next printer available in 2 minutes",
+			want: "next printer available in\n2 minutes",
 		},
 		{
 			name:     "negative remaining while printing is one minute",
@@ -403,7 +421,7 @@ func TestNextPrinterAvailable(t *testing.T) {
 			stats: map[string]realtime.PrinterStat{
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(-4), State: "RUNNING"},
 			},
-			want: "next printer available in 1 minutes",
+			want: "next printer available in\n1 minutes",
 		},
 	}
 

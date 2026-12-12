@@ -295,11 +295,11 @@ func TestLiveMessageNextPrinter(t *testing.T) {
 		t.Fatalf("empty JSON = %s, want %s", empty, `{"type":"next-printer","text":""}`)
 	}
 
-	busy, err := json.Marshal(LiveMessage{Type: "next-printer", Text: "next printer available in 4 minutes"})
+	busy, err := json.Marshal(LiveMessage{Type: "next-printer", Text: "next printer available in\n4 minutes"})
 	if err != nil {
 		t.Fatalf("marshal busy: %v", err)
 	}
-	if string(busy) != `{"type":"next-printer","text":"next printer available in 4 minutes"}` {
+	if string(busy) != `{"type":"next-printer","text":"next printer available in\n4 minutes"}` {
 		t.Fatalf("busy JSON = %s, want the badge text", busy)
 	}
 }

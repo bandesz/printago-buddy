@@ -68,7 +68,7 @@ func TestPrintersPageNextPrinter(t *testing.T) {
 	t.Run("idle printer", func(t *testing.T) {
 		api := &viewClient{printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true}}}
 		page := renderPrinters(t, newPrintersServer(t, api))
-		assertNextPrinter(t, page, "next printer available in 0 minutes")
+		assertNextPrinter(t, page, "next printer available in\n0 minutes")
 		if strings.Contains(outerElementByID(t, page, "printers-live"), `id="next-printer"`) {
 			t.Fatalf("badge is inside #printers-live:\n%s", page)
 		}
@@ -91,7 +91,17 @@ func TestPrintersPageNextPrinter(t *testing.T) {
 				"p1":  {PrintJobID: jobID, PrintMinutesLeft: &minutes, State: "RUNNING"},
 			}
 		})
-		assertNextPrinter(t, renderPrinters(t, srv), "next printer available in 13 minutes")
+		assertNextPrinter(t, renderPrinters(t, srv), "next printer available in\n13 minutes")
+	})
+
+	t.Run("failed job", func(t *testing.T) {
+		api := &viewClient{
+			printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true, PrintingJobID: &jobID}},
+			activeJobs: []printago.PrintJob{{
+				ID: jobID, Status: "failed", AssignedPrinterID: &printerID,
+			}},
+		}
+		assertNextPrinter(t, renderPrinters(t, newPrintersServer(t, api)), "next printer available in\n0 minutes")
 	})
 
 	t.Run("turned off only", func(t *testing.T) {

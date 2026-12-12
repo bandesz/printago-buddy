@@ -76,12 +76,7 @@ func (s *Server) BuildQueueView(ctx context.Context, previous *QueueView) *Queue
 	assignments := fetchAllPartAssignments(ctx, s.client, jobs)
 	plan := s.currentPlan()
 	view := s.queueSuccess(jobs, printers, slots, materials, variants, assignments, plan)
-	active, err := s.client.GetActivePrintJobs(ctx)
-	if err != nil {
-		slog.Warn("web: failed to fetch active print jobs", "error", err)
-		return view
-	}
-	view.NextPrinter = NextPrinterAvailable(printers, active, s.printerStatMap())
+	view.NextPrinter = NextPrinterAvailable(printers, nil, s.printerStatMap())
 	view.NextPrinterKnown = true
 	return view
 }

@@ -329,7 +329,7 @@ func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 		lines := awaitRawFrames(t, frames)
 		msgs := decodeLive(t, lines)
 		text, saw, rest := splitBadge(t, msgs)
-		if !saw || text != "next printer available in 0 minutes" || len(rest) != 1 || rest[0].Type != "upsert" || rest[0].ID != "alpha" || rest[0].Before != "charlie" {
+		if !saw || text != "next printer available in\n0 minutes" || len(rest) != 1 || rest[0].Type != "upsert" || rest[0].ID != "alpha" || rest[0].Before != "charlie" {
 			t.Fatalf("frames = %#v, want an alpha upsert before charlie and the badge", msgs)
 		}
 		if !strings.Contains(lines[0], `"before":"charlie"`) || !strings.Contains(msgs[0].HTML, `id="printer-alpha"`) {
@@ -529,7 +529,7 @@ func TestLiveNextPrinter(t *testing.T) {
 
 	minutes = 4
 	fx.hub.Refresh(context.Background())
-	want := `{"type":"next-printer","text":"next printer available in 4 minutes"}`
+	want := `{"type":"next-printer","text":"next printer available in\n4 minutes"}`
 	if !rawFrameHas(awaitRawFrames(t, printerFrames), want) {
 		t.Fatal("printers socket missing", want)
 	}
@@ -663,7 +663,7 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 				upsert++
 			case "next-printer":
 				badge++
-				if msg.Text != "next printer available in 0 minutes" {
+				if msg.Text != "next printer available in\n0 minutes" {
 					t.Fatalf("next-printer = %+v", msg)
 				}
 			default:
@@ -1325,7 +1325,7 @@ func TestPrintersLiveLoadErrorThenRecovery(t *testing.T) {
 
 		got := awaitFrames(t, frames)
 		snap, badge, saw := snapshotAndBadge(t, got)
-		if !saw || badge != "next printer available in 0 minutes" {
+		if !saw || badge != "next printer available in\n0 minutes" {
 			t.Fatalf("frames = %#v, want the idle printer in the badge", got)
 		}
 		html := snap.HTML

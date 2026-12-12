@@ -33,7 +33,7 @@ func TestQueuePageNextPrinter(t *testing.T) {
 		api := &recordingClient{printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true}}}
 		srv, _ := newQueuePage(t, api)
 		page := renderQueue(t, srv)
-		assertNextPrinter(t, page, "next printer available in 0 minutes")
+		assertNextPrinter(t, page, "next printer available in\n0 minutes")
 		if strings.Contains(outerElementByID(t, page, "queue-live"), `id="next-printer"`) {
 			t.Fatalf("badge is inside #queue-live:\n%s", page)
 		}
@@ -55,7 +55,7 @@ func TestQueuePageNextPrinter(t *testing.T) {
 				"p1": {PrintJobID: jobID, PrintMinutesLeft: &minutes, State: "RUNNING"},
 			}
 		})
-		assertNextPrinter(t, renderQueue(t, srv), "next printer available in 8 minutes")
+		assertNextPrinter(t, renderQueue(t, srv), "next printer available in\n8 minutes")
 	})
 
 	t.Run("turned off only", func(t *testing.T) {
