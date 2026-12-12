@@ -13,7 +13,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.1: Optional Home Assistant env
 
-**Status:** in progress
+**Status:** done — `82cd7d1`
 
 - Files: Modify `internal/config/config.go`, `internal/config/config_test.go`
 - TDD: yes
@@ -28,7 +28,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.2: Entity id and socket URL
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Create `internal/homeassistant/entity.go`, `internal/homeassistant/entity_test.go`
 - TDD: yes
