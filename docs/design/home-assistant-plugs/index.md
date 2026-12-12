@@ -6,7 +6,7 @@ The printer page turns a printer's mains plug on or off. Each plug is a Home Ass
 
 ## Implementation status
 
-**Status:** in progress — Batch 1 of 2, task 1.7
+**Status:** in progress — Batch 1 of 2 done, task 2.1
 
 ## Read this first
 

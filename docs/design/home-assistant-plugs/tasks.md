@@ -8,7 +8,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ## Batch 1: Home Assistant connection
 
-**Status:** in progress
+**Status:** done
 **Scope:** Config, entity ids, and the WebSocket session. Excludes: printer markup, `POST /printers/power`, `live.js`, `main`.
 
 ### Task 1.1: Optional Home Assistant env
@@ -114,7 +114,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.7: turn_on and turn_off
 
-**Status:** in progress
+**Status:** done — `23aac4f`
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -135,12 +135,12 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ## Batch 2: Printer page
 
-**Status:** pending
+**Status:** in progress
 **Scope:** Plug buttons, the power route, the toast, process wiring, and operator docs. Excludes: smart queue behaviour.
 
 ### Task 2.1: Render the plug button
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, `internal/web/live_hub.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
