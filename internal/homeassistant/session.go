@@ -96,7 +96,7 @@ func (s *Session) Set(ctx context.Context, entityID string, on bool) error {
 	return errors.New("not implemented yet")
 }
 
-// SetOnChange registers a callback invoked after the session reaches up.
+// SetOnChange registers a callback invoked after the session reaches up and after an applied plug change.
 func (s *Session) SetOnChange(fn func()) {
 	s.onChange = fn
 }
@@ -160,7 +160,7 @@ func (s *Session) attempt(ctx context.Context) error {
 	s.setStatus(statusUp)
 	slog.Info("homeassistant: connected")
 	s.notify()
-	return readForever(ctx, conn)
+	return s.readForever(ctx, conn)
 }
 
 func (s *Session) open(ctx context.Context) (*websocket.Conn, error) {
@@ -207,11 +207,7 @@ func cacheFromStates(states []entityState) map[string]cachedEntity {
 			break
 		}
 		n++
-		state := st.State
-		if state != "on" && state != "off" {
-			state = "unavailable"
-		}
-		item := cachedEntity{state: state}
+		item := cachedEntity{state: storedState(st.State)}
 		if st.LastUpdated != "" {
 			if ts, err := time.Parse(time.RFC3339Nano, st.LastUpdated); err == nil {
 				item.lastUpdated = ts
@@ -305,10 +301,90 @@ func readResult(ctx context.Context, conn *websocket.Conn, id int, dest any) err
 	return json.Unmarshal(msg.Result, dest)
 }
 
-func readForever(ctx context.Context, conn *websocket.Conn) error {
+func storedState(state string) string {
+	if state != "on" && state != "off" {
+		return "unavailable"
+	}
+	return state
+}
+
+func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
 	for {
-		if _, _, err := conn.Read(ctx); err != nil {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
 			return err
 		}
+		s.handleInbound(data)
+	}
+}
+
+func (s *Session) handleInbound(data []byte) {
+	var msg struct {
+		Type  string `json:"type"`
+		Event struct {
+			EventType string `json:"event_type"`
+			Data      struct {
+				EntityID string          `json:"entity_id"`
+				NewState json.RawMessage `json:"new_state"`
+			} `json:"data"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	if msg.Type != "event" || msg.Event.EventType != "state_changed" {
+		return
+	}
+	s.applyStateChanged(msg.Event.Data.EntityID, msg.Event.Data.NewState)
+}
+
+func (s *Session) applyStateChanged(entityID string, raw json.RawMessage) {
+	if !plugID.MatchString(entityID) {
+		return
+	}
+	if string(raw) == "null" {
+		s.removeEntity(entityID)
+		return
+	}
+	if len(raw) == 0 {
+		return
+	}
+	var body struct {
+		State       *string `json:"state"`
+		LastUpdated string  `json:"last_updated"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil || body.State == nil || *body.State == "" {
+		return
+	}
+	updated := time.Now()
+	compare := false
+	if body.LastUpdated != "" {
+		ts, err := time.Parse(time.RFC3339Nano, body.LastUpdated)
+		if err != nil {
+			return
+		}
+		updated = ts
+		compare = true
+	}
+	s.mu.Lock()
+	prev, exists := s.cache[entityID]
+	if exists && compare && !updated.After(prev.lastUpdated) {
+		s.mu.Unlock()
+		return
+	}
+	s.cache[entityID] = cachedEntity{state: storedState(*body.State), lastUpdated: updated}
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *Session) removeEntity(entityID string) {
+	s.mu.Lock()
+	_, ok := s.cache[entityID]
+	if ok {
+		delete(s.cache, entityID)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.notify()
 	}
 }

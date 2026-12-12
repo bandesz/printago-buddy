@@ -17,7 +17,13 @@ import (
 	"github.com/coder/websocket"
 )
 
-const haAccess = "ha-access-9f3c2a7b"
+const (
+	haAccess  = "ha-access-9f3c2a7b"
+	haT0      = "2026-12-12T12:00:00.000000+00:00"
+	haT1      = "2026-12-12T12:00:01.000000+00:00"
+	haEarlier = "2026-12-12T11:59:59.000000+00:00"
+	haFuture  = "2099-01-01T00:00:00.000000+00:00"
+)
 
 func TestSessionConnect(t *testing.T) {
 	t.Run("loads plugs", func(t *testing.T) {
@@ -380,6 +386,279 @@ func TestSessionConnect(t *testing.T) {
 		}
 		t.Fatalf("Status() = %q, want up", s.Status())
 	})
+}
+
+func TestSessionStateChanged(t *testing.T) {
+	t.Run("later last_updated", func(t *testing.T) {
+		release := make(chan struct{})
+		entered := make(chan struct{}, 4)
+		p := dialPlugSession(t, []haEntity{
+			{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0},
+		}, release, entered)
+		t.Cleanup(func() { close(release) })
+		<-entered
+
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("off", haT1)))
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnChange")
+		}
+		if got := p.s.State("switch.a01_p1s_plug"); got != "off" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want off", got)
+		}
+		gotUpdated, ok := cachedAt(p.s, "switch.a01_p1s_plug")
+		if !ok {
+			t.Fatal("switch.a01_p1s_plug missing from cache")
+		}
+		if !gotUpdated.Equal(mustHATime(t, haT1)) {
+			t.Fatalf("last_updated = %s, want %s", gotUpdated, haT1)
+		}
+		if got := p.changes.Load(); got != 2 {
+			t.Fatalf("OnChange calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("equal or earlier last_updated", func(t *testing.T) {
+		p := dialPlugSession(t, readyPlugs(haT0), nil, nil)
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("off", haT0)))
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("off", haEarlier)))
+		p.send(t, stateChangedEvent("switch.b02_plug", newStateJSON("on", haT1)))
+		p.waitApplied(t, "switch.b02_plug", "on", 2)
+		if got := p.s.State("switch.a01_p1s_plug"); got != "on" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+		}
+		if got, ok := cachedAt(p.s, "switch.a01_p1s_plug"); !ok || !got.Equal(mustHATime(t, haT0)) {
+			t.Fatalf("last_updated = %s, want %s", got, haT0)
+		}
+	})
+
+	t.Run("null new_state", func(t *testing.T) {
+		p := dialPlugSession(t, []haEntity{
+			{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0},
+		}, nil, nil)
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", "null"))
+		p.waitCalls(t, 2)
+		if got := p.s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		if _, ok := cachedAt(p.s, "switch.a01_p1s_plug"); ok {
+			t.Fatal("switch.a01_p1s_plug still cached")
+		}
+	})
+
+	t.Run("ignores non-matching ids", func(t *testing.T) {
+		p := dialPlugSession(t, []haEntity{
+			{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0},
+		}, nil, nil)
+		p.send(t, stateChangedEvent("light.lamp", newStateJSON("on", haT1)))
+		p.send(t, stateChangedEvent("switch.noplug", newStateJSON("off", haT1)))
+		p.send(t, stateChangedEvent("switch.b02_plug", newStateJSON("on", haT1)))
+		p.waitApplied(t, "switch.b02_plug", "on", 2)
+		p.s.mu.Lock()
+		_, lamp := p.s.cache["light.lamp"]
+		_, noplug := p.s.cache["switch.noplug"]
+		p.s.mu.Unlock()
+		if lamp || noplug {
+			t.Fatalf("non-matching cache entries lamp=%v noplug=%v", lamp, noplug)
+		}
+		if got := p.s.State("switch.a01_p1s_plug"); got != "on" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+		}
+	})
+
+	t.Run("missing last_updated", func(t *testing.T) {
+		p := dialPlugSession(t, []haEntity{
+			{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haFuture},
+		}, nil, nil)
+		before := time.Now().Add(-time.Second)
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", `{"state":"off"}`))
+		p.waitApplied(t, "switch.a01_p1s_plug", "off", 2)
+		after := time.Now().Add(time.Second)
+		got, ok := cachedAt(p.s, "switch.a01_p1s_plug")
+		if !ok {
+			t.Fatal("switch.a01_p1s_plug missing from cache")
+		}
+		if got.Before(before) || got.After(after) {
+			t.Fatalf("last_updated = %s, want a time during the test", got)
+		}
+	})
+
+	t.Run("missing state", func(t *testing.T) {
+		p := dialPlugSession(t, readyPlugs(haT0), nil, nil)
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", `{"last_updated":"`+haT1+`"}`))
+		p.send(t, stateChangedEvent("switch.b02_plug", newStateJSON("on", haT1)))
+		p.waitApplied(t, "switch.b02_plug", "on", 2)
+		if got := p.s.State("switch.a01_p1s_plug"); got != "on" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+		}
+		if got, ok := cachedAt(p.s, "switch.a01_p1s_plug"); !ok || !got.Equal(mustHATime(t, haT0)) {
+			t.Fatalf("last_updated = %s, want %s", got, haT0)
+		}
+	})
+
+	t.Run("other state is unavailable", func(t *testing.T) {
+		p := dialPlugSession(t, []haEntity{
+			{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0},
+		}, nil, nil)
+		p.send(t, stateChangedEvent("switch.a01_p1s_plug", newStateJSON("unknown", haT1)))
+		p.waitCalls(t, 2)
+		if got := p.s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		p.s.mu.Lock()
+		item, ok := p.s.cache["switch.a01_p1s_plug"]
+		p.s.mu.Unlock()
+		if !ok || item.state != "unavailable" {
+			t.Fatalf("stored = (%+v, %v), want state unavailable", item, ok)
+		}
+		if !item.lastUpdated.Equal(mustHATime(t, haT1)) {
+			t.Fatalf("last_updated = %s, want %s", item.lastUpdated, haT1)
+		}
+	})
+}
+
+type plugSession struct {
+	s       *Session
+	changes *atomic.Int32
+	send    func(t *testing.T, msg string)
+}
+
+func readyPlugs(updated string) []haEntity {
+	return []haEntity{
+		{EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: updated},
+		{EntityID: "switch.b02_plug", State: "off", LastUpdated: updated},
+	}
+}
+
+func dialPlugSession(t *testing.T, states []haEntity, release <-chan struct{}, entered chan struct{}) *plugSession {
+	t.Helper()
+	out := make(chan string, 8)
+	srv := startHAServer(t, func(conn *websocket.Conn, ctx context.Context) {
+		mustWrite(t, ctx, conn, `{"type":"auth_required","ha_version":"2026.12.0"}`)
+		mustRead(t, ctx, conn)
+		mustWrite(t, ctx, conn, `{"type":"auth_ok","ha_version":"2026.12.0"}`)
+		mustRead(t, ctx, conn)
+		mustWrite(t, ctx, conn, statesResult(t, states))
+		mustRead(t, ctx, conn)
+		mustWrite(t, ctx, conn, `{"id":2,"type":"result","success":true}`)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg := <-out:
+				mustWrite(t, ctx, conn, msg)
+			}
+		}
+	})
+
+	var changes atomic.Int32
+	s := New(srv.URL, haAccess)
+	s.SetOnChange(func() {
+		if release != nil {
+			if !s.mu.TryLock() {
+				t.Errorf("OnChange ran while the cache lock was held")
+			} else {
+				s.mu.Unlock()
+			}
+			_ = s.State("switch.a01_p1s_plug")
+		}
+		changes.Add(1)
+		if entered != nil {
+			entered <- struct{}{}
+		}
+		if release != nil {
+			<-release
+		}
+	})
+	s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, url, nil)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("Run returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Run did not return after cancel")
+		}
+	})
+
+	waitFor(t, 2*time.Second, func() bool { return changes.Load() >= 1 && s.Status() == "up" })
+	if got := s.State("switch.a01_p1s_plug"); got != "on" {
+		t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+	}
+	return &plugSession{
+		s:       s,
+		changes: &changes,
+		send: func(t *testing.T, msg string) {
+			t.Helper()
+			select {
+			case out <- msg:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out sending event")
+			}
+		},
+	}
+}
+
+func (p *plugSession) waitCalls(t *testing.T, want int32) {
+	t.Helper()
+	waitFor(t, 2*time.Second, func() bool { return p.changes.Load() >= want })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.changes.Load(); got != want {
+		t.Fatalf("OnChange calls = %d, want %d", got, want)
+	}
+}
+
+func (p *plugSession) waitApplied(t *testing.T, entityID, state string, calls int32) {
+	t.Helper()
+	waitFor(t, 2*time.Second, func() bool {
+		return p.s.State(entityID) == state && p.changes.Load() >= calls
+	})
+	time.Sleep(100 * time.Millisecond)
+	if got := p.s.State(entityID); got != state {
+		t.Fatalf("State(%s) = %q, want %s", entityID, got, state)
+	}
+	if got := p.changes.Load(); got != calls {
+		t.Fatalf("OnChange calls = %d, want %d", got, calls)
+	}
+}
+
+func cachedAt(s *Session, entityID string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.cache[entityID]
+	if !ok {
+		return time.Time{}, false
+	}
+	return item.lastUpdated, true
+}
+
+func stateChangedEvent(entityID, newState string) string {
+	return `{"id":3,"type":"event","event":{"event_type":"state_changed","data":{"entity_id":"` + entityID + `","new_state":` + newState + `}}}`
+}
+
+func newStateJSON(state, lastUpdated string) string {
+	if lastUpdated == "" {
+		return `{"state":"` + state + `"}`
+	}
+	return `{"state":"` + state + `","last_updated":"` + lastUpdated + `"}`
+}
+
+func mustHATime(t *testing.T, value string) time.Time {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts
 }
 
 func captureLogs(t *testing.T) *bytes.Buffer {
