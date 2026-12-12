@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bandesz/printago-buddy/internal/homeassistant"
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
@@ -63,6 +64,8 @@ type Server struct {
 	lowAt    time.Time
 	lowOn    bool
 	lowKnown bool
+	// plugs is the Home Assistant session. Nil means the printer page has no plug buttons.
+	plugs homeassistant.Plugs
 }
 
 // chamberLightHold is one successful chamber post and the stat sequence then stored.
@@ -130,6 +133,11 @@ func (s *Server) SetPrinterStats(fn func() map[string]realtime.PrinterStat) {
 // A nil function yields an empty string.
 func (s *Server) SetDataStatus(fn func() string) {
 	s.dataStatus = fn
+}
+
+// SetPlugs stores the Home Assistant plug session. A nil value leaves the printer page without plug buttons.
+func (s *Server) SetPlugs(plugs homeassistant.Plugs) {
+	s.plugs = plugs
 }
 
 func (s *Server) dataStatusText() string {

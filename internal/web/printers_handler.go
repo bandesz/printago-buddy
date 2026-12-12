@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bandesz/printago-buddy/internal/homeassistant"
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
@@ -29,6 +30,8 @@ type printersPageData struct {
 type printersLiveData struct {
 	Banner   string
 	Printers []printerCard
+	HA       string
+	HASet    bool
 }
 
 // printerCard is one floor block. running, ready, error, unmatched, and offline
@@ -50,6 +53,8 @@ type printerCard struct {
 	JobID           string
 	Temps           []string
 	LocalPrint      bool
+	Plug            bool
+	PlugState       string
 }
 
 // readyConfirmKey marks the refresh started by a successful ready post.
@@ -104,12 +109,17 @@ func applyPrintersQueryError(snapshot, query string) string {
 			return snapshot[:i+len(open)] + escaped + "<br>" + rest
 		}
 	}
-	const live = `<div id="printers-live">`
-	if i := strings.Index(snapshot, live); i >= 0 {
-		at := i + len(live)
-		return snapshot[:at] + `<div class="error">` + escaped + `</div>` + snapshot[at:]
+	const marker = `id="printers-live"`
+	i := strings.Index(snapshot, marker)
+	if i < 0 {
+		return snapshot
 	}
-	return snapshot
+	end := strings.IndexByte(snapshot[i:], '>')
+	if end < 0 {
+		return snapshot
+	}
+	at := i + end + 1
+	return snapshot[:at] + `<div class="error">` + escaped + `</div>` + snapshot[at:]
 }
 
 func (s *Server) handlePrinterReady(w http.ResponseWriter, r *http.Request) {
@@ -487,10 +497,32 @@ func (s *Server) renderPrinterCards(banner string, cards []printerCard) printers
 	for i := range cards {
 		cards[i].ChamberOn = s.chamberOn(cards[i].ID)
 	}
+	status, haSet := s.applyPlugStates(cards)
 	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
 		Banner:   banner,
 		Printers: cards,
+		HA:       status,
+		HASet:    haSet,
 	})}
+}
+
+func (s *Server) applyPlugStates(cards []printerCard) (status string, ok bool) {
+	if s.plugs == nil {
+		return "", false
+	}
+	status = s.plugs.Status()
+	for i := range cards {
+		cards[i].Plug = true
+		cards[i].PlugState = "unavailable"
+		if status != "up" {
+			continue
+		}
+		switch state := s.plugs.State(homeassistant.EntityID(cards[i].Name)); state {
+		case "on", "off":
+			cards[i].PlugState = state
+		}
+	}
+	return status, true
 }
 
 func (s *Server) printersKeptOrBanner(banner string) printersView {

@@ -66,6 +66,8 @@ type printersLiveView struct {
 	Grid     bool
 	HTML     string
 	Articles []printerArticle
+	// HA is the data-ha value on #printers-live. Empty means the attribute is absent.
+	HA string
 }
 
 // printerArticle is one ordered printer block. HTML is the article markup.
@@ -520,12 +522,12 @@ func loadBanner(banner string) bool {
 }
 
 // printersDiff returns the messages that turn previous into next.
-// A nil previous view, a banner change, or the grid appearing or disappearing
-// yields a single snapshot. Otherwise it returns removes for disappeared ids,
-// then upserts in reverse display order for articles whose html or before changed.
-// before is the next printer id, or "" when the article is last.
+// A nil previous view, a banner change, a data-ha change, or the grid appearing
+// or disappearing yields a single snapshot. Otherwise it returns removes for
+// disappeared ids, then upserts in reverse display order for articles whose
+// html or before changed. before is the next printer id, or "" when the article is last.
 func printersDiff(previous, next *printersLiveView) []LiveMessage {
-	if previous == nil || previous.Banner != next.Banner || previous.Grid != next.Grid {
+	if previous == nil || previous.Banner != next.Banner || previous.Grid != next.Grid || previous.HA != next.HA {
 		return []LiveMessage{{
 			Type: "snapshot",
 			HTML: next.HTML,
@@ -580,6 +582,7 @@ func parsePrintersLive(html string) *printersLiveView {
 	view := &printersLiveView{
 		HTML: html,
 		Grid: strings.Contains(html, `<div id="printers">`),
+		HA:   printersDataHA(html),
 	}
 	const open = `<div class="error">`
 	if i := strings.Index(html, open); i >= 0 {
@@ -607,6 +610,30 @@ func parsePrintersLive(html string) *printersLiveView {
 		})
 	}
 	return view
+}
+
+func printersDataHA(html string) string {
+	const id = `id="printers-live"`
+	i := strings.Index(html, id)
+	if i < 0 {
+		return ""
+	}
+	end := strings.IndexByte(html[i:], '>')
+	if end < 0 {
+		return ""
+	}
+	tag := html[i : i+end]
+	const attr = `data-ha="`
+	j := strings.Index(tag, attr)
+	if j < 0 {
+		return ""
+	}
+	rest := tag[j+len(attr):]
+	k := strings.IndexByte(rest, '"')
+	if k < 0 {
+		return ""
+	}
+	return rest[:k]
 }
 
 func printerArticleID(article string) string {

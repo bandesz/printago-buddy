@@ -19,11 +19,15 @@
 </div>
 {{end}}
 
+{{define "plug-svg"}}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M5 1.5v3h1.2v3.2a1.8 1.8 0 0 0 1.3 1.73V14h1v-4.57a1.8 1.8 0 0 0 1.3-1.73V4.5H11v-3H9.5v3h-3v-3H5z"/></svg>{{end}}
+
+{{define "plug-button"}}{{if .Plug}}{{if eq .PlugState "on"}}<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off {{.Name}}?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="off"><button type="submit" id="plug-{{.ID}}" data-state="on" class="plug-on" aria-label="Turn off {{.Name}}">{{template "plug-svg"}}</button></form>{{else if eq .PlugState "off"}}<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on {{.Name}}?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="on"><button type="submit" id="plug-{{.ID}}" data-state="off" class="plug-off" aria-label="Turn on {{.Name}}">{{template "plug-svg"}}</button></form>{{else}}<button type="button" id="plug-{{.ID}}" data-state="unavailable" class="plug-unavailable" disabled aria-label="No plug for {{.Name}}">{{template "plug-svg"}}</button>{{end}}{{end}}{{end}}
+
 {{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><input id="ready-{{.ID}}" type="checkbox"{{if eq .Status "running"}} disabled{{else}} onchange="this.form.submit()"{{end}}{{if .ReadyChecked}} checked{{end}}></form>{{end}}
 
 {{define "chamber-light"}}<form method="POST" action="/printers/light"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="light" value="chamber"><input type="hidden" name="state" value="{{if .ChamberOn}}off{{else}}on{{end}}"><label>Chamber<input id="light-chamber" type="checkbox" onchange="this.form.submit()"{{if .ChamberOn}} checked{{end}}></label></form>{{end}}
 
-{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span>{{template "ready-toggle" .}}</div>{{end}}
+{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span>{{template "plug-button" .}}{{template "ready-toggle" .}}</div>{{end}}
 
 {{define "job-actions"}}<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="stop-print">Stop</button></form>{{end}}
 
@@ -77,6 +81,9 @@
     article.printer.status-error::before { background: #dc2626; }
     .printer-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 12px; }
     .printer-head form { display: flex; align-items: center; margin: 0; }
+    .plug-on { color: #16a34a; }
+    .plug-off { color: #2563eb; }
+    .plug-unavailable { color: #94a3b8; }
     .printer-head input[type="checkbox"] { margin: 0; }
     .printer-head input[type="checkbox"]:disabled { opacity: 0.45; }
     .printer-name { flex: 1; min-width: 0; color: #0f172a; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -235,6 +242,7 @@
 <span class="page-status">
 <span id="live-status">Connecting…</span>
 <span id="data-status">{{.DataStatus}}</span>
+<span id="ha-error" hidden></span>
 </span>
 </div>
 {{.PrintersLive}}
@@ -249,7 +257,7 @@
 {{template "live-script"}}
 {{end}}
 
-{{define "printers-live"}}<div id="printers-live">
+{{define "printers-live"}}<div id="printers-live"{{if .HASet}} data-ha="{{.HA}}"{{end}}>
 {{if .Banner}}<div class="error">{{.Banner}}</div>{{end}}
 {{if .Printers}}
 <div id="printers">

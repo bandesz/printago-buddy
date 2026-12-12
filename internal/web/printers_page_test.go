@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bandesz/printago-buddy/internal/homeassistant"
 	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/realtime"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
@@ -58,6 +59,314 @@ func TestPrintersPageEmpty(t *testing.T) {
 	if strings.Contains(page, "<article") || strings.Contains(page, `class="printer"`) {
 		t.Fatalf("empty page rendered article.printer:\n%s", page)
 	}
+}
+
+func TestPrinterPlugIcons(t *testing.T) {
+	const (
+		printerID = "a01"
+		name      = "A01-P1S"
+		plugSVG   = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M5 1.5v3h1.2v3.2a1.8 1.8 0 0 0 1.3 1.73V14h1v-4.57a1.8 1.8 0 0 0 1.3-1.73V4.5H11v-3H9.5v3h-3v-3H5z"/></svg>`
+	)
+	entity := homeassistant.EntityID(name)
+
+	t.Run("off", func(t *testing.T) {
+		plugs := &fakePlugs{status: "up", states: map[string]string{entity: "off"}}
+		page := renderPrinters(t, plugServer(t, plugs, printago.Printer{ID: printerID, Name: name, IsOnline: true}))
+		article := articleByID(t, page, "printer-"+printerID)
+		want := `<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on A01-P1S?')"><input type="hidden" name="id" value="a01"><input type="hidden" name="state" value="on"><button type="submit" id="plug-a01" data-state="off" class="plug-off" aria-label="Turn on A01-P1S">` + plugSVG + `</button></form>`
+		assertPlugBeforeReady(t, article, printerID, want)
+		assertPlugOutsidePanel(t, article, printerID)
+		assertDataHA(t, page, "up")
+		assertHAError(t, page)
+		assertPlugColors(t, page)
+		if plugs.sets != 0 {
+			t.Fatalf("Set calls = %d, want 0", plugs.sets)
+		}
+	})
+
+	t.Run("on while printing", func(t *testing.T) {
+		jobID := "job-run"
+		plugs := &fakePlugs{status: "up", states: map[string]string{entity: "on"}}
+		api := &viewClient{
+			printers: []printago.Printer{{
+				ID: printerID, Name: name, IsOnline: true, PrintingJobID: &jobID,
+			}},
+			activeJobs: []printago.PrintJob{{ID: jobID, Status: "printing"}},
+		}
+		srv := newViewServer(t, api, nil)
+		srv.SetDataStatus(func() string { return "" })
+		srv.SetPlugs(plugs)
+		page := renderPrinters(t, srv)
+		article := articleByID(t, page, "printer-"+printerID)
+		if !strings.Contains(article, ">Printing<") {
+			t.Fatalf("printing badge missing:\n%s", article)
+		}
+		want := `<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off A01-P1S?')"><input type="hidden" name="id" value="a01"><input type="hidden" name="state" value="off"><button type="submit" id="plug-a01" data-state="on" class="plug-on" aria-label="Turn off A01-P1S">` + plugSVG + `</button></form>`
+		assertPlugBeforeReady(t, article, printerID, want)
+		button := openTagAtID(t, article, "plug-"+printerID)
+		if strings.Contains(button, "disabled") {
+			t.Fatalf("#plug-%s = %s, want an enabled button while printing", printerID, button)
+		}
+		assertDataHA(t, page, "up")
+		if plugs.sets != 0 {
+			t.Fatalf("Set calls = %d, want 0", plugs.sets)
+		}
+	})
+
+	t.Run("missing entity", func(t *testing.T) {
+		plugs := &fakePlugs{status: "up"}
+		page := renderPrinters(t, plugServer(t, plugs, printago.Printer{ID: printerID, Name: name, IsOnline: true}))
+		article := articleByID(t, page, "printer-"+printerID)
+		want := `<button type="button" id="plug-a01" data-state="unavailable" class="plug-unavailable" disabled aria-label="No plug for A01-P1S">` + plugSVG + `</button>`
+		assertPlugBeforeReady(t, article, printerID, want)
+		if strings.Contains(article, `action="/printers/power"`) {
+			t.Fatalf("unavailable plug is wrapped in a power form:\n%s", article)
+		}
+		assertDataHA(t, page, "up")
+	})
+
+	t.Run("ampersand", func(t *testing.T) {
+		const amp = "A&B"
+		plugs := &fakePlugs{status: "up", states: map[string]string{homeassistant.EntityID(amp): "off"}}
+		page := renderPrinters(t, plugServer(t, plugs, printago.Printer{ID: "ab", Name: amp, IsOnline: true}))
+		article := articleByID(t, page, "printer-ab")
+		plugAt := strings.Index(article, `id="plug-ab"`)
+		readyAt := strings.Index(article, `id="ready-ab"`)
+		if plugAt < 0 || readyAt < plugAt {
+			t.Fatalf("plug markup missing:\n%s", article)
+		}
+		markup := article[strings.LastIndex(article[:plugAt], "<"):readyAt]
+		if strings.Contains(markup, "A&B") {
+			t.Fatalf("raw A&B in plug markup:\n%s", markup)
+		}
+		if !strings.Contains(markup, "A&amp;B") && !strings.Contains(markup, `\u0026`) {
+			t.Fatalf("escaped name missing:\n%s", markup)
+		}
+	})
+
+	t.Run("connecting", func(t *testing.T) {
+		plugs := &fakePlugs{
+			status: "connecting",
+			states: map[string]string{entity: "on", homeassistant.EntityID("B02-P1S"): "off"},
+		}
+		page := renderPrinters(t, plugServer(t, plugs,
+			printago.Printer{ID: printerID, Name: name, IsOnline: true},
+			printago.Printer{ID: "b02", Name: "B02-P1S", IsOnline: true},
+		))
+		assertEveryPlugUnavailable(t, page, name, "B02-P1S", printerID, "b02")
+		assertDataHA(t, page, "connecting")
+		assertHAError(t, page)
+		if strings.Contains(page, "Home Assistant unreachable") {
+			t.Fatal("connecting filled #ha-error")
+		}
+	})
+
+	t.Run("down", func(t *testing.T) {
+		plugs := &fakePlugs{
+			status: "down",
+			states: map[string]string{entity: "on", homeassistant.EntityID("B02-P1S"): "off"},
+		}
+		page := renderPrinters(t, plugServer(t, plugs,
+			printago.Printer{ID: printerID, Name: name, IsOnline: true},
+			printago.Printer{ID: "b02", Name: "B02-P1S", IsOnline: true},
+		))
+		assertEveryPlugUnavailable(t, page, name, "B02-P1S", printerID, "b02")
+		assertDataHA(t, page, "down")
+		assertHAError(t, page)
+	})
+
+	t.Run("nil plugs", func(t *testing.T) {
+		page := renderPrinters(t, plugServer(t, nil, printago.Printer{ID: printerID, Name: name, IsOnline: true}))
+		if strings.Contains(page, `id="plug-`) || strings.Contains(page, "data-ha") {
+			t.Fatalf("nil plugs rendered plug markup:\n%s", page)
+		}
+		if !strings.Contains(articleByID(t, page, "printer-"+printerID), `id="ready-`+printerID+`"`) {
+			t.Fatalf("#ready-%s missing:\n%s", printerID, page)
+		}
+		assertHAError(t, page)
+		if parsePrintersLive(outerElementByID(t, page, "printers-live")).HA != "" {
+			t.Fatal("nil plugs parsed a data-ha value")
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		for _, status := range []string{"connecting", "up", "down"} {
+			t.Run(status, func(t *testing.T) {
+				page := renderPrinters(t, plugServer(t, &fakePlugs{status: status}))
+				live := outerElementByID(t, page, "printers-live")
+				if !strings.Contains(live, `id="printers-empty"`) || !strings.Contains(live, "No printers.") {
+					t.Fatalf("#printers-empty missing:\n%s", live)
+				}
+				if strings.Contains(page, `id="plug-`) {
+					t.Fatalf("empty list rendered a plug:\n%s", page)
+				}
+				assertDataHA(t, page, status)
+				assertHAError(t, page)
+			})
+		}
+	})
+
+	t.Run("query error", func(t *testing.T) {
+		plugs := &fakePlugs{status: "up", states: map[string]string{entity: "off"}}
+		page := renderPrintersURL(t, plugServer(t, plugs, printago.Printer{ID: printerID, Name: name, IsOnline: true}), "/printers?error=nope")
+		live := outerElementByID(t, page, "printers-live")
+		if !strings.Contains(live, ">nope<") {
+			t.Fatalf("query error is outside #printers-live:\n%s", live)
+		}
+		assertDataHA(t, page, "up")
+	})
+
+	t.Run("diff", func(t *testing.T) {
+		article := `<article id="printer-a01">same</article>`
+		prev := parsePrintersLive(plugLiveHTML("up", "", article))
+		next := parsePrintersLive(plugLiveHTML("down", "", article))
+		if prev.HA != "up" || next.HA != "down" {
+			t.Fatalf("parsed data-ha = %q and %q, want up and down", prev.HA, next.HA)
+		}
+		msgs := printersDiff(prev, next)
+		if len(msgs) != 1 || msgs[0].Type != "snapshot" || msgs[0].HTML != next.HTML {
+			t.Fatalf("data-ha change = %+v, want one snapshot", msgs)
+		}
+
+		changed := parsePrintersLive(plugLiveHTML("up", "", `<article id="printer-a01">on</article>`))
+		msgs = printersDiff(prev, changed)
+		if len(msgs) != 1 || msgs[0].Type != "upsert" || msgs[0].ID != printerID || !strings.Contains(msgs[0].HTML, ">on<") {
+			t.Fatalf("article change = %+v, want one upsert", msgs)
+		}
+
+		banner := parsePrintersLive(plugLiveHTML("up", "boom", article))
+		msgs = printersDiff(prev, banner)
+		if len(msgs) != 1 || msgs[0].Type != "snapshot" || msgs[0].HTML != banner.HTML {
+			t.Fatalf("banner change = %+v, want one snapshot", msgs)
+		}
+	})
+}
+
+func plugServer(t *testing.T, plugs homeassistant.Plugs, printers ...printago.Printer) *Server {
+	t.Helper()
+	srv := newViewServer(t, &viewClient{printers: printers}, nil)
+	srv.SetDataStatus(func() string { return "" })
+	srv.SetPlugs(plugs)
+	return srv
+}
+
+func plugLiveHTML(ha, banner, article string) string {
+	var b strings.Builder
+	b.WriteString(`<div id="printers-live" data-ha="`)
+	b.WriteString(ha)
+	b.WriteString(`">`)
+	if banner != "" {
+		b.WriteString(`<div class="error">`)
+		b.WriteString(banner)
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(`<div id="printers">`)
+	b.WriteString(article)
+	b.WriteString(`</div></div>`)
+	return b.String()
+}
+
+func assertPlugBeforeReady(t *testing.T, article, id, want string) {
+	t.Helper()
+	at := strings.Index(article, want)
+	if at < 0 {
+		t.Fatalf("plug markup missing %s\n%s", want, article)
+	}
+	plug := strings.Index(article, `id="plug-`+id+`"`)
+	ready := strings.Index(article, `id="ready-`+id+`"`)
+	if plug < 0 || ready < plug {
+		t.Fatalf("#plug-%s is not before #ready-%s:\n%s", id, id, article)
+	}
+	readyForm := strings.Index(article, `<form method="POST" action="/printers/ready">`)
+	if readyForm != at+len(want) {
+		t.Fatalf("plug is not immediately before the ready form:\n%s", article)
+	}
+}
+
+func assertPlugOutsidePanel(t *testing.T, article, id string) {
+	t.Helper()
+	plug := strings.Index(article, `id="plug-`+id+`"`)
+	panel := strings.Index(article, `<template id="panel-`+id+`">`)
+	if panel < 0 || plug < 0 || plug > panel {
+		t.Fatalf("#plug-%s is inside <template id=\"panel-%s\">:\n%s", id, id, article)
+	}
+	if svg := strings.Index(article, `<svg width="16"`); svg < 0 || svg > panel {
+		t.Fatalf("plug svg is inside the panel template:\n%s", article)
+	}
+}
+
+func assertEveryPlugUnavailable(t *testing.T, page, nameA, nameB string, ids ...string) {
+	t.Helper()
+	if strings.Contains(page, `action="/printers/power"`) {
+		t.Fatalf("unavailable plugs can submit:\n%s", page)
+	}
+	for _, id := range ids {
+		button := openTagAtID(t, page, "plug-"+id)
+		if !strings.Contains(button, `type="button"`) || !strings.Contains(button, `data-state="unavailable"`) || !strings.Contains(button, `class="plug-unavailable"`) || !strings.Contains(button, "disabled") {
+			t.Fatalf("#plug-%s = %s, want a disabled unavailable button", id, button)
+		}
+	}
+	if !strings.Contains(page, "No plug for "+nameA) || !strings.Contains(page, "No plug for "+nameB) {
+		t.Fatalf("unavailable labels missing:\n%s", page)
+	}
+}
+
+func assertDataHA(t *testing.T, page, status string) {
+	t.Helper()
+	live := outerElementByID(t, page, "printers-live")
+	openEnd := strings.Index(live, ">")
+	if openEnd < 0 || !strings.Contains(live[:openEnd], `data-ha="`+status+`"`) {
+		t.Fatalf("#printers-live = %s, want data-ha=%s", live, status)
+	}
+	if got := parsePrintersLive(live).HA; got != status {
+		t.Fatalf("parsed data-ha = %q, want %s", got, status)
+	}
+}
+
+func assertHAError(t *testing.T, page string) {
+	t.Helper()
+	const el = `<span id="ha-error" hidden></span>`
+	at := strings.Index(page, el)
+	status := strings.Index(page, `<span class="page-status">`)
+	data := strings.Index(page, `id="data-status"`)
+	if at < 0 || status < 0 || data < 0 || status > at || data > at {
+		t.Fatalf("#ha-error is not an empty hidden span after #data-status:\n%s", page)
+	}
+	chunk := page[status:at]
+	if strings.Count(chunk, "<span") != strings.Count(chunk, "</span>")+1 {
+		t.Fatalf("#ha-error is outside .page-status:\n%s", chunk)
+	}
+	if strings.Contains(outerElementByID(t, page, "printers-live"), "ha-error") {
+		t.Fatal("#ha-error is inside #printers-live")
+	}
+}
+
+func assertPlugColors(t *testing.T, page string) {
+	t.Helper()
+	for _, rule := range []string{
+		".plug-on { color: #16a34a",
+		".plug-off { color: #2563eb",
+		".plug-unavailable { color: #94a3b8",
+	} {
+		if !strings.Contains(page, rule) {
+			t.Fatalf("css missing %s", rule)
+		}
+	}
+}
+
+type fakePlugs struct {
+	status string
+	states map[string]string
+	sets   int
+}
+
+func (f *fakePlugs) Status() string { return f.status }
+
+func (f *fakePlugs) State(entityID string) string { return f.states[entityID] }
+
+func (f *fakePlugs) Set(context.Context, string, bool) error {
+	f.sets++
+	return nil
 }
 
 func TestPrintersPageNextPrinter(t *testing.T) {
