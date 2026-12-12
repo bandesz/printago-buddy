@@ -77,14 +77,17 @@ The daemon reads secrets and process settings from environment variables. The ag
 | `WEB_PORT` | no | Port for the web UI (default: `8889`) |
 | `QUEUE_POLL_INTERVAL` | no | Smart queue poll interval (default: `15s`) |
 | `SMART_QUEUE_STATE_FILE` | no | Smart queue state file (default: `/data/smart-queue.json`) |
+| `HOME_ASSISTANT_URL` | no | Home Assistant base URL (`http` or `https`) for the printer plug WebSocket |
+| `HOME_ASSISTANT_TOKEN` | no | Home Assistant long-lived access token for that WebSocket |
 
-The process exits immediately on startup if either required variable is missing.
+The process exits immediately on startup if either required variable is missing. An empty `HOME_ASSISTANT_URL` or an empty `HOME_ASSISTANT_TOKEN` leaves the printer page without plug buttons, and the daemon still starts.
 
 ## Code Structure
 
-- `cmd/printago-buddy/main.go` — entry point; loads config, builds `printago.NewStore` around the REST client, passes that store to the MQTT session, the smart queue scheduler, the filament tagger, and the web server, and calls `store.Run`. It registers cron jobs, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
-- `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, and `SMART_QUEUE_STATE_FILE`)
+- `cmd/printago-buddy/main.go` — entry point; loads config, builds `printago.NewStore` around the REST client, passes that store to the MQTT session, the smart queue scheduler, the filament tagger, and the web server, and calls `store.Run`. When both Home Assistant settings are set it starts the plug session on the same cancel context. It registers cron jobs, blocks on `SIGINT`/`SIGTERM`, cancels the scheduler and the session without turning smart queue off, and stops cron
+- `internal/config/` — loads and validates environment-variable configuration (including optional `WEB_PORT`, `QUEUE_POLL_INTERVAL`, `SMART_QUEUE_STATE_FILE`, `HOME_ASSISTANT_URL`, and `HOME_ASSISTANT_TOKEN`)
 - `internal/realtime/` — Printago MQTT session; `Session.Run` dials `wss://realtime.printago.io` and verifies the server certificate. It stays connected to the store topics, and entity MQTT messages update `printago.Store`
+- `internal/homeassistant/` — Home Assistant WebSocket session. The plug id comes from the printer name (`A01-P1S` → `switch.a01_p1s_plug`). `Session.Run` dials `HOME_ASSISTANT_URL` with `HOME_ASSISTANT_TOKEN`. Either value empty skips the session, and the daemon still starts
 - `internal/smartqueue/` — smart queue scheduler; `Run` polls immediately and then on `QUEUE_POLL_INTERVAL`. `Enable` and `Disable` save the desired switch and update matching settings before returning; tag writes run on the following pass
 - `internal/printago/` — Printago REST API client, in-memory store, and type definitions
   - `types.go` — `Printer`, `PrinterSlot`, `Material`, `MaterialVariant`, `PrintJob`, `PartMaterialAssignment` and related types
@@ -93,7 +96,7 @@ The process exits immediately on startup if either required variable is missing.
 - `internal/jobs/` — cron job implementations
   - `filament_tagger.go` — `FilamentTaggerJob`
 - `internal/web/` — HTTP server and print queue UI
-  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `GET /printers`, `POST /printers/ready`, `POST /printers/jobs/pause`, `POST /printers/jobs/resume`, `POST /printers/jobs/cancel`, `POST /printers/command`, `POST /printers/light`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`. The three job posts call `PausePrintJob`, `ResumePrintJob`, and `CancelPrintJob` and require `queue.manage`. `POST /printers/command` and `POST /printers/light` call `SendPrinterCommand` and `SetChamberLight` and require `printer.control`. `POST /cancel-job` still belongs to the queue page. `/queue` shows `Data is stale` in `#data-status` when a clock is past its interval; the stale line also counts active jobs after their first success, and telemetry age does not. `GET /printers` reads the store and subscribes with `GET /live?page=printers`
+  - `server.go` — `Server`; stores the smart queue scheduler, registers routes (`/queue`, `GET /printers`, `POST /printers/ready`, `POST /printers/jobs/pause`, `POST /printers/jobs/resume`, `POST /printers/jobs/cancel`, `POST /printers/command`, `POST /printers/light`, `POST /printers/power`, `/smart-queue`, `/half-life`, `/cancel-job`, `/prioritize-job`, `GET /live`), and serves on `WEB_PORT`. The three job posts call `PausePrintJob`, `ResumePrintJob`, and `CancelPrintJob` and require `queue.manage`. `POST /printers/command` and `POST /printers/light` call `SendPrinterCommand` and `SetChamberLight` and require `printer.control`. `POST /printers/power` turns that printer's plug on or off. On and off both ask for confirmation. A missing plug is a grey icon. `POST /cancel-job` still belongs to the queue page. `/queue` shows `Data is stale` in `#data-status` when a clock is past its interval; the stale line also counts active jobs after their first success, and telemetry age does not. `GET /printers` reads the store and subscribes with `GET /live?page=printers`
   - `handlers.go` — request handlers; `BuildQueueView` reads jobs, printers, slots, materials, and variants in order and stops at the first error (part assignments stay concurrent), then renders the queue page
   - `matcher.go` — `RankPrinters`; ranks printers by filament compatibility for a given job's `PartMaterialAssignment` list
   - `templates/` — embedded HTML templates

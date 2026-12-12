@@ -27,6 +27,10 @@ A lightweight web server runs alongside the cron jobs and exposes a read/write q
 - **Prioritise** — moves a job to the front of the queue.
 - **Live updates** — `/queue` opens a WebSocket to `/live?page=queue`. Row updates arrive as fragments and the page updates those rows in place. `#live-status` shows `Connecting…`, then `Live`, or `Reconnecting…` if the socket drops.
 
+### Printer plugs
+
+The printer page can turn each printer's mains plug on or off through Home Assistant. Buddy opens a WebSocket to `HOME_ASSISTANT_URL` and authenticates with `HOME_ASSISTANT_TOKEN`. The plug id comes from the printer name: `A01-P1S` controls `switch.a01_p1s_plug`. Turning a plug on and turning it off both ask for confirmation. A missing plug is a grey icon. An empty `HOME_ASSISTANT_URL` or an empty `HOME_ASSISTANT_TOKEN` leaves the printer page without plug buttons, and the daemon still starts.
+
 ## Requirements
 
 - A [Printago](https://printago.io) account with an API key (see [API key permissions](#api-key-permissions) below)
@@ -75,8 +79,10 @@ The daemon is configured entirely through environment variables:
 | `PRINTAGO_API_KEY` | yes | Printago API key |
 | `PRINTAGO_STORE_ID` | yes | Printago store ID |
 | `WEB_PORT` | no | Port for the web UI (default: `8889`) |
+| `HOME_ASSISTANT_URL` | no | Home Assistant base URL (`http` or `https`) for the printer plug WebSocket |
+| `HOME_ASSISTANT_TOKEN` | no | Home Assistant long-lived access token for that WebSocket |
 
-The process exits immediately on startup if either required variable is missing.
+The process exits immediately on startup if either required variable is missing. An empty `HOME_ASSISTANT_URL` or an empty `HOME_ASSISTANT_TOKEN` leaves the printer page without plug buttons, and the daemon still starts.
 
 ## API key permissions
 
