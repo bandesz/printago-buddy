@@ -140,7 +140,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.1: Render the plug button
 
-**Status:** in progress
+**Status:** done — `366bba2`
 
 - Files: Modify `internal/web/templates/printers.html`, `internal/web/printers_handler.go`, `internal/web/live_hub.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
@@ -164,7 +164,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.2: POST /printers/power
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: yes
