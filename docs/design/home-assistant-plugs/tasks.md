@@ -28,7 +28,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.2: Entity id and socket URL
 
-**Status:** in progress
+**Status:** done — `79470b6`
 
 - Files: Create `internal/homeassistant/entity.go`, `internal/homeassistant/entity_test.go`
 - TDD: yes
@@ -47,7 +47,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.3: Connect, authenticate, and load plugs
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Create `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
