@@ -164,7 +164,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.2: POST /printers/power
 
-**Status:** in progress
+**Status:** done — `fae3abd`
 
 - Files: Modify `internal/web/server.go`, `internal/web/printers_handler.go`, `internal/web/printers_page_test.go`
 - TDD: yes
@@ -187,7 +187,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 2.3: Toast and confirm in the live script
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/web/templates/live.js`, `internal/web/live_script_test.go`
 - TDD: no (UI flow test)
