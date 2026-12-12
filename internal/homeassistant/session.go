@@ -23,6 +23,7 @@ const (
 	readLimit           = 8 << 20
 	defaultPingInterval = 30 * time.Second
 	defaultPingTimeout  = 10 * time.Second
+	commandBuffer       = 8
 )
 
 // Plugs is the page's view of Home Assistant plug switches.
@@ -35,6 +36,10 @@ type Plugs interface {
 var (
 	_      Plugs = (*Session)(nil)
 	plugID       = regexp.MustCompile(`^switch\.[a-z0-9_]+_plug$`)
+
+	ErrUnreachable = errors.New("unreachable")
+	ErrNotFound    = errors.New("not found")
+	ErrUnavailable = errors.New("unavailable")
 )
 
 type cachedEntity struct {
@@ -57,6 +62,9 @@ type Session struct {
 
 	onChange func()
 	dial     dialFunc
+
+	cmdMu    sync.Mutex
+	commands chan setCommand
 
 	pingInterval    time.Duration
 	pingTimeout     time.Duration
@@ -107,9 +115,73 @@ func (s *Session) State(entityID string) string {
 	return item.state
 }
 
-// Set changes a plug. The call is not implemented yet.
+// Set turns a cached plug on or off and waits for the Home Assistant result.
 func (s *Session) Set(ctx context.Context, entityID string, on bool) error {
-	return errors.New("not implemented yet")
+	if s.Status() != statusUp {
+		return ErrUnreachable
+	}
+	s.mu.Lock()
+	item, ok := s.cache[entityID]
+	s.mu.Unlock()
+	if !ok {
+		return ErrNotFound
+	}
+	if item.state != "on" && item.state != "off" {
+		return ErrUnavailable
+	}
+	done := make(chan error, 1)
+	if err := s.enqueue(setCommand{
+		ctx:      ctx,
+		entityID: entityID,
+		on:       on,
+		done:     done,
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Session) openCommands() {
+	s.cmdMu.Lock()
+	s.commands = make(chan setCommand, commandBuffer)
+	s.cmdMu.Unlock()
+}
+
+func (s *Session) enqueue(cmd setCommand) error {
+	s.cmdMu.Lock()
+	defer s.cmdMu.Unlock()
+	if s.commands == nil {
+		return ErrUnreachable
+	}
+	select {
+	case s.commands <- cmd:
+		return nil
+	default:
+		return errors.New("busy")
+	}
+}
+
+func (s *Session) abandonCommands() {
+	s.cmdMu.Lock()
+	ch := s.commands
+	s.commands = nil
+	s.cmdMu.Unlock()
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case cmd := <-ch:
+			replyCommand(cmd, ErrUnreachable)
+		default:
+			return
+		}
+	}
 }
 
 // SetOnChange registers a callback invoked after the session reaches up, after an applied plug change, and after a drop.
@@ -218,6 +290,8 @@ func (s *Session) attempt(ctx context.Context) (resetDelay bool, err error) {
 	if err := readResult(ctx, conn, 2, nil); err != nil {
 		return true, err
 	}
+	s.openCommands()
+	defer s.abandonCommands()
 	s.setStatus(statusUp)
 	slog.Info("homeassistant: connected")
 	s.notify()
@@ -287,6 +361,32 @@ type clientCommand struct {
 	ID        int    `json:"id"`
 	Type      string `json:"type"`
 	EventType string `json:"event_type,omitempty"`
+}
+
+type serviceCall struct {
+	ID      int          `json:"id"`
+	Type    string       `json:"type"`
+	Domain  string       `json:"domain"`
+	Service string       `json:"service"`
+	Target  entityTarget `json:"target"`
+}
+
+type entityTarget struct {
+	EntityID string `json:"entity_id"`
+}
+
+type setCommand struct {
+	ctx      context.Context
+	entityID string
+	on       bool
+	done     chan error
+}
+
+func replyCommand(cmd setCommand, err error) {
+	select {
+	case cmd.done <- err:
+	default:
+	}
 }
 
 type entityState struct {
@@ -391,27 +491,123 @@ func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
 	interval := s.pingInterval
 	timeout := s.pingTimeout
 	nextID := 3
+	s.cmdMu.Lock()
+	commands := s.commands
+	s.cmdMu.Unlock()
 	for {
-		msg, got, err := readUntilPing(ctx, incoming, interval)
+		wake, err := readUntilPing(ctx, incoming, commands, interval)
 		if err != nil {
 			return err
 		}
-		if got {
-			if msg.err != nil {
-				return msg.err
+		switch wake.kind {
+		case wakeCommand:
+			id := nextID
+			nextID++
+			if err := s.execSet(ctx, conn, incoming, id, wake.cmd); err != nil {
+				return err
 			}
-			s.handleInbound(msg.data)
-			continue
-		}
-		id := nextID
-		nextID++
-		if err := writeJSON(ctx, conn, clientCommand{ID: id, Type: "ping"}); err != nil {
-			return err
-		}
-		if err := s.waitForPing(ctx, incoming, id, timeout); err != nil {
-			return err
+		case wakeMessage:
+			if wake.msg.err != nil {
+				return wake.msg.err
+			}
+			s.handleInbound(wake.msg.data)
+		default:
+			id := nextID
+			nextID++
+			if err := writeJSON(ctx, conn, clientCommand{ID: id, Type: "ping"}); err != nil {
+				return err
+			}
+			if err := s.waitForPing(ctx, incoming, id, timeout); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func (s *Session) execSet(ctx context.Context, conn *websocket.Conn, incoming <-chan wsMessage, id int, cmd setCommand) error {
+	if err := cmd.ctx.Err(); err != nil {
+		replyCommand(cmd, err)
+		return nil
+	}
+	service := "turn_off"
+	if cmd.on {
+		service = "turn_on"
+	}
+	if err := writeJSON(cmd.ctx, conn, serviceCall{
+		ID:      id,
+		Type:    "call_service",
+		Domain:  "switch",
+		Service: service,
+		Target:  entityTarget{EntityID: cmd.entityID},
+	}); err != nil {
+		if cmd.ctx.Err() != nil && ctx.Err() == nil {
+			replyCommand(cmd, cmd.ctx.Err())
+			return nil
+		}
+		replyCommand(cmd, ErrUnreachable)
+		return err
+	}
+	for {
+		select {
+		case <-cmd.ctx.Done():
+			replyCommand(cmd, cmd.ctx.Err())
+			return nil
+		case <-ctx.Done():
+			replyCommand(cmd, ErrUnreachable)
+			return ctx.Err()
+		case msg := <-incoming:
+			if msg.err != nil {
+				replyCommand(cmd, ErrUnreachable)
+				return msg.err
+			}
+			if err := cmd.ctx.Err(); err != nil {
+				s.handleInbound(msg.data)
+				replyCommand(cmd, err)
+				return nil
+			}
+			if s.takeServiceResult(msg.data, id, cmd) {
+				return nil
+			}
+			s.handleInbound(msg.data)
+		}
+	}
+}
+
+func (s *Session) takeServiceResult(data []byte, id int, cmd setCommand) bool {
+	var msg struct {
+		ID      int    `json:"id"`
+		Type    string `json:"type"`
+		Success bool   `json:"success"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return false
+	}
+	if msg.Type != "result" || msg.ID != id {
+		return false
+	}
+	if err := cmd.ctx.Err(); err != nil {
+		replyCommand(cmd, err)
+		return true
+	}
+	if !msg.Success {
+		replyCommand(cmd, errors.New(msg.Error.Message))
+		return true
+	}
+	state := "off"
+	if cmd.on {
+		state = "on"
+	}
+	s.mu.Lock()
+	item := s.cache[cmd.entityID]
+	item.state = state
+	s.cache[cmd.entityID] = item
+	s.mu.Unlock()
+	s.notify()
+	replyCommand(cmd, nil)
+	return true
 }
 
 func readSocket(ctx context.Context, conn *websocket.Conn, incoming chan<- wsMessage, done chan struct{}) {
@@ -429,23 +625,39 @@ func readSocket(ctx context.Context, conn *websocket.Conn, incoming chan<- wsMes
 	}
 }
 
-func readUntilPing(ctx context.Context, incoming <-chan wsMessage, interval time.Duration) (wsMessage, bool, error) {
+const (
+	wakeMessage = iota + 1
+	wakeCommand
+	wakePing
+)
+
+type loopWake struct {
+	kind int
+	msg  wsMessage
+	cmd  setCommand
+}
+
+func readUntilPing(ctx context.Context, incoming <-chan wsMessage, commands <-chan setCommand, interval time.Duration) (loopWake, error) {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return wsMessage{}, false, ctx.Err()
+		return loopWake{}, ctx.Err()
 	case msg := <-incoming:
-		return msg, true, nil
+		return loopWake{kind: wakeMessage, msg: msg}, nil
+	case cmd := <-commands:
+		return loopWake{kind: wakeCommand, cmd: cmd}, nil
 	case <-timer.C:
 		select {
 		case msg := <-incoming:
-			return msg, true, nil
+			return loopWake{kind: wakeMessage, msg: msg}, nil
+		case cmd := <-commands:
+			return loopWake{kind: wakeCommand, cmd: cmd}, nil
 		default:
 			if err := ctx.Err(); err != nil {
-				return wsMessage{}, false, err
+				return loopWake{}, err
 			}
-			return wsMessage{}, false, nil
+			return loopWake{kind: wakePing}, nil
 		}
 	}
 }
