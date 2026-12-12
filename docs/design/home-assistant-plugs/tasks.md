@@ -47,7 +47,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.3: Connect, authenticate, and load plugs
 
-**Status:** in progress
+**Status:** done — `3e6b13d` (+ review fixes: `c202beb`)
 
 - Files: Create `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -67,7 +67,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.4: Apply state_changed
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
