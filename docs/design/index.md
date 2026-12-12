@@ -8,4 +8,4 @@
 | [printers-page](printers-page/) | complete | all 3 batches; review fix `e73eb85` |
 | [printer-panel](printer-panel/) | complete | all 4 batches; review fix `cc344a0` |
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |
-| [home-assistant-plugs](home-assistant-plugs/) | in progress | Batch 2 of 2 done — implementation review |
+| [home-assistant-plugs](home-assistant-plugs/) | complete | all 2 batches; review fixes `6c14cb7`, `c6df747` |

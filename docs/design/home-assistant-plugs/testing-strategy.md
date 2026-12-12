@@ -23,4 +23,6 @@ UI markup and the live-script behaviour ship in batch 2, together with the route
 
 `TestLiveScriptPrinterPower` also asserts that a ready-toggle 422 still uses `.error`. `TestPrintersReadyToggle` is not rewritten.
 
-A browser pass of `/printers` happens when batch 2 is implemented, against the test server or a running daemon. The Go tests above are the required proof when Home Assistant is not available.
+Every row above passed in `go test ./...` at `c6df747`.
+
+A browser pass of `/printers` with Home Assistant unset showed no plug buttons, a hidden empty `#ha-error`, and a detail panel that still has temperatures and the chamber light. The queue page still rendered. Green and blue plugs, confirm, and the toast were not exercised in a browser because `HOME_ASSISTANT_URL` and `HOME_ASSISTANT_TOKEN` were unset. The Go tests above cover those flows.
