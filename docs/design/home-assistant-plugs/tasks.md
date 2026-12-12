@@ -99,7 +99,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.6: Reconnect without exiting
 
-**Status:** in progress
+**Status:** done — `6180d75`
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
@@ -114,7 +114,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 
 ### Task 1.7: turn_on and turn_off
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/homeassistant/session.go`, `internal/homeassistant/session_test.go`
 - TDD: yes
