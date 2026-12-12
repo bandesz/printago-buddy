@@ -8,3 +8,4 @@
 | [printers-page](printers-page/) | complete | all 3 batches; review fix `e73eb85` |
 | [printer-panel](printer-panel/) | complete | all 4 batches; review fix `cc344a0` |
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |
+| [home-assistant-plugs](home-assistant-plugs/) | not started | 2 batches |
