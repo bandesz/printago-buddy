@@ -1,12 +1,14 @@
 package homeassistant
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -633,6 +635,78 @@ func TestSessionPing(t *testing.T) {
 		if elapsed := time.Since(sentResult); elapsed < 420*time.Millisecond {
 			t.Fatalf("ping %s after the result, want at least 420ms", elapsed)
 		}
+	})
+
+	t.Run("blocked ping write drops the session", func(t *testing.T) {
+		const (
+			interval = 40 * time.Millisecond
+			timeout  = 80 * time.Millisecond
+			delay    = 40 * time.Millisecond
+		)
+		stop := make(chan struct{})
+		var stopOnce sync.Once
+		finish := func() { stopOnce.Do(func() { close(stop) }) }
+		t.Cleanup(finish)
+
+		states := statesResult(t, []haEntity{{
+			EntityID: "switch.a01_p1s_plug", State: "on", LastUpdated: haT0,
+		}})
+		s := New("http://ha.example", haAccess)
+		s.SetPingInterval(interval)
+		s.SetPingTimeout(timeout)
+		s.SetReconnectDelays([]time.Duration{delay})
+
+		var changes atomic.Int32
+		s.SetOnChange(func() { changes.Add(1) })
+
+		type retrySnap struct {
+			status string
+			state  string
+		}
+		second := make(chan retrySnap, 1)
+		var dials atomic.Int32
+		s.SetDial(func(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {
+			if dials.Add(1) == 1 {
+				return dialPipe(ctx, url, func(conn *websocket.Conn) {
+					holdAfterHandshake(conn, states, stop)
+				})
+			}
+			second <- retrySnap{status: s.Status(), state: s.State("switch.a01_p1s_plug")}
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+
+		errCh := startSession(t, s)
+		waitFor(t, 2*time.Second, func() bool { return s.Status() == "up" && changes.Load() >= 1 })
+		if got := s.State("switch.a01_p1s_plug"); got != "on" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want on", got)
+		}
+		upAt := time.Now()
+
+		var snap retrySnap
+		select {
+		case snap = <-second:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for reconnect after a blocked ping write, status %q", s.Status())
+		}
+		if snap.status != "down" {
+			t.Fatalf("Status() at reconnect = %q, want down", snap.status)
+		}
+		if snap.state != "" {
+			t.Fatalf("State at reconnect = %q, want empty", snap.state)
+		}
+		if gap := time.Since(upAt); gap < delay {
+			t.Fatalf("reconnect after %s, want the %s delay after the ping write failed", gap, delay)
+		}
+		waitFor(t, 2*time.Second, func() bool { return changes.Load() >= 2 })
+		if got := s.State("switch.a01_p1s_plug"); got != "" {
+			t.Fatalf("State(switch.a01_p1s_plug) = %q, want empty", got)
+		}
+		time.Sleep(delay)
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2", got)
+		}
+		assertRunning(t, errCh)
 	})
 }
 
@@ -1917,6 +1991,68 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return &logs
+}
+
+type pipeHijacker struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (h *pipeHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return h.conn, bufio.NewReadWriter(bufio.NewReader(h.conn), bufio.NewWriter(h.conn)), nil
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// dialPipe returns a client websocket over net.Pipe.
+// The pipe has no socket buffer, so a peer that stops reading blocks Write of the ping frame.
+func dialPipe(ctx context.Context, url string, serve func(*websocket.Conn)) (*websocket.Conn, *http.Response, error) {
+	transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		clientConn, serverConn := net.Pipe()
+		hj := &pipeHijacker{ResponseRecorder: httptest.NewRecorder(), conn: serverConn}
+		srv, err := websocket.Accept(hj, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			return nil, err
+		}
+		go func() {
+			defer srv.CloseNow()
+			serve(srv)
+		}()
+		resp := hj.Result()
+		resp.Body = clientConn
+		return resp, nil
+	})
+	return websocket.Dial(ctx, url, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: transport},
+	})
+}
+
+func holdAfterHandshake(conn *websocket.Conn, states string, stop <-chan struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	write := func(msg string) bool {
+		return conn.Write(ctx, websocket.MessageText, []byte(msg)) == nil
+	}
+	read := func() bool {
+		_, _, err := conn.Read(ctx)
+		return err == nil
+	}
+	if !write(`{"type":"auth_required","ha_version":"2026.12.0"}`) ||
+		!read() ||
+		!write(`{"type":"auth_ok","ha_version":"2026.12.0"}`) ||
+		!read() ||
+		!write(states) ||
+		!read() ||
+		!write(`{"id":2,"type":"result","success":true}`) {
+		return
+	}
+	<-stop
 }
 
 func startHAServer(t *testing.T, fn func(*websocket.Conn, context.Context)) *httptest.Server {

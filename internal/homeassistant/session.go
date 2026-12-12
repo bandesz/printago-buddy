@@ -195,7 +195,7 @@ func (s *Session) SetPingInterval(d time.Duration) {
 	s.pingInterval = d
 }
 
-// SetPingTimeout sets how long a ping result may take.
+// SetPingTimeout sets the deadline for writing a ping and for waiting on its result.
 func (s *Session) SetPingTimeout(d time.Duration) {
 	s.pingTimeout = d
 }
@@ -544,8 +544,11 @@ func (s *Session) readForever(ctx context.Context, conn *websocket.Conn) error {
 		default:
 			id := nextID
 			nextID++
-			if err := writeJSON(ctx, conn, clientCommand{ID: id, Type: "ping"}); err != nil {
-				return err
+			pingCtx, cancelPing := context.WithTimeout(ctx, timeout)
+			writeErr := writeJSON(pingCtx, conn, clientCommand{ID: id, Type: "ping"})
+			cancelPing()
+			if writeErr != nil {
+				return writeErr
 			}
 			if err := s.waitForPing(ctx, incoming, id, timeout); err != nil {
 				return err
