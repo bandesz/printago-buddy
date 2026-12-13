@@ -230,6 +230,84 @@ func TestBuildPlanWaitingWhenMatchIsLost(t *testing.T) {
 	}
 }
 
+func TestBuildPlanIgnoresBuildPlate(t *testing.T) {
+	plan := smartqueue.BuildPlan(planInput(
+		[]smartqueue.PlanJob{job("job-1", 100, ago(time.Hour))},
+		map[string]string{"p1": "Alpha"},
+		[]smartqueue.PlanGroup{{
+			MemberIDs:        []string{"job-1"},
+			RepresentativeID: "job-1",
+			Verdicts: []smartqueue.Verdict{{
+				PrinterID:        "p1",
+				FirstFailedCheck: "tags-match",
+			}},
+			Checks: map[string][]smartqueue.Check{
+				"p1": {{
+					Code:   "tags-match",
+					Passed: false,
+					Comparisons: []smartqueue.Comparison{{
+						Key:         "build_plate_textured",
+						Requirement: "build_plate_textured",
+						Matched:     false,
+					}},
+				}},
+			},
+		}},
+	))
+
+	want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+	if plan.Rows["job-1"] != want {
+		t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
+	}
+}
+
+func TestBuildPlanUserTagsPlate(t *testing.T) {
+	group := smartqueue.PlanGroup{
+		MemberIDs:        []string{"job-1"},
+		RepresentativeID: "job-1",
+		Verdicts: []smartqueue.Verdict{{
+			PrinterID:        "p1",
+			FirstFailedCheck: "tags-match",
+		}},
+		Checks: map[string][]smartqueue.Check{
+			"p1": {{
+				Code:   "tags-match",
+				Passed: false,
+				Comparisons: []smartqueue.Comparison{{
+					Key:         "user.tags",
+					Requirement: "&=build_plate_textured|nozzle_0.4",
+					Matched:     false,
+				}},
+			}},
+		},
+	}
+	jobs := []smartqueue.PlanJob{job("job-1", 100, ago(time.Hour))}
+	names := map[string]string{"p1": "Alpha"}
+
+	t.Run("omits nozzle", func(t *testing.T) {
+		in := planInput(jobs, names, []smartqueue.PlanGroup{group})
+		in.PrinterTags = map[string][]string{"p1": {"build_plate_textured"}}
+
+		plan := smartqueue.BuildPlan(in)
+
+		if plan.Rows["job-1"] != (smartqueue.Row{Status: "incompatible"}) {
+			t.Errorf("row = %+v, want incompatible", plan.Rows["job-1"])
+		}
+	})
+
+	t.Run("nozzle without plate", func(t *testing.T) {
+		in := planInput(jobs, names, []smartqueue.PlanGroup{group})
+		in.PrinterTags = map[string][]string{"p1": {"nozzle_0.4"}}
+
+		plan := smartqueue.BuildPlan(in)
+
+		want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+		if plan.Rows["job-1"] != want {
+			t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
+		}
+	})
+}
+
 func TestBuildPlanIncompatibleWhenNoEdge(t *testing.T) {
 	t.Run("material-match", func(t *testing.T) {
 		plan := smartqueue.BuildPlan(planInput(

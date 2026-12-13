@@ -535,6 +535,7 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 	plan := BuildPlan(PlanInput{
 		Jobs:            planJobs(jobs),
 		PrinterNames:    printerNames(printers),
+		PrinterTags:     printerTags(printers),
 		Groups:          groups,
 		HalfLife:        s.halfLife(state),
 		Now:             time.Now(),
@@ -1580,6 +1581,14 @@ func printerNames(printers []printago.Printer) map[string]string {
 		names[printer.ID] = printer.Name
 	}
 	return names
+}
+
+func printerTags(printers []printago.Printer) map[string][]string {
+	tags := make(map[string][]string, len(printers))
+	for _, printer := range printers {
+		tags[printer.ID] = printer.Tags
+	}
+	return tags
 }
 
 func removeID(ids []string, drop string) []string {

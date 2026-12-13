@@ -52,10 +52,13 @@ type PlanGroup struct {
 type PlanInput struct {
 	Jobs         []PlanJob
 	PrinterNames map[string]string
-	Groups       []PlanGroup
-	HalfLife     time.Duration
-	Now          time.Time
-	Prioritized  map[string]struct{}
+	// PrinterTags maps a printer id to that printer's tags.
+	// A missing entry means the printer has no tags.
+	PrinterTags map[string][]string
+	Groups      []PlanGroup
+	HalfLife    time.Duration
+	Now         time.Time
+	Prioritized map[string]struct{}
 	// SkipLowPriority leaves priority 1000 jobs unassigned. The low-priority
 	// queue is off.
 	SkipLowPriority bool
@@ -93,7 +96,7 @@ func BuildPlan(in PlanInput) Plan {
 
 	var edges []Edge
 	for _, group := range in.Groups {
-		printers := edgePrinters(group)
+		printers := edgePrinters(group, in.PrinterTags)
 		for _, memberID := range group.MemberIDs {
 			if _, ok := vertex[memberID]; !ok {
 				continue
@@ -123,10 +126,10 @@ func BuildPlan(in PlanInput) Plan {
 	return Plan{Rows: rows}
 }
 
-func edgePrinters(group PlanGroup) []string {
+func edgePrinters(group PlanGroup, printerTags map[string][]string) []string {
 	seen := make(map[string]struct{})
 	var printers []string
-	for _, edge := range Edges(group.RepresentativeID, group.Verdicts, group.Checks) {
+	for _, edge := range PreviewEdges(group.RepresentativeID, group.Verdicts, group.Checks, printerTags) {
 		if _, ok := seen[edge.PrinterID]; ok {
 			continue
 		}
