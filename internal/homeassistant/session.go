@@ -362,15 +362,23 @@ func cacheFromStates(states []entityState) map[string]cachedEntity {
 			break
 		}
 		n++
-		item := cachedEntity{state: storedState(st.State)}
-		if st.LastUpdated != "" {
-			if ts, err := time.Parse(time.RFC3339Nano, st.LastUpdated); err == nil {
-				item.lastUpdated = ts
-			}
+		next[st.EntityID] = cachedEntity{
+			state:       storedState(st.State),
+			lastUpdated: snapshotTime(st.LastUpdated),
 		}
-		next[st.EntityID] = item
 	}
 	return next
+}
+
+// snapshotTime keeps a parsed Home Assistant time. A missing or unparseable
+// value uses the local clock so a later older sample cannot replace a Set.
+func snapshotTime(raw string) time.Time {
+	if raw != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return ts
+		}
+	}
+	return time.Now()
 }
 
 type clientCommand struct {

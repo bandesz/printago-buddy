@@ -1103,6 +1103,36 @@ func TestSessionSet(t *testing.T) {
 		}
 	})
 
+	t.Run("snapshot without a usable time keeps the write", func(t *testing.T) {
+		floor := time.Now().Add(-time.Second)
+		p := startSetSession(t, []haEntity{
+			{EntityID: plug, State: "off"},
+			{EntityID: "switch.b02_plug", State: "off", LastUpdated: "not-a-time"},
+		}, false, false)
+		for _, id := range []string{plug, "switch.b02_plug"} {
+			got, ok := p.updated(id)
+			if !ok || !got.After(floor) {
+				t.Fatalf("last_updated(%s) = %s, want a local time after %s", id, got, floor)
+			}
+		}
+		before, _ := p.updated(plug)
+		if err := p.s.Set(context.Background(), plug, true); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		p.send(t, stateChangedEvent(plug, newStateJSON("off", "2020-01-01T00:00:00Z")))
+		p.send(t, stateChangedEvent("switch.b02_plug", newStateJSON("on", haFuture)))
+		waitFor(t, 2*time.Second, func() bool { return p.state("switch.b02_plug") == "on" })
+		if got := p.state(plug); got != "on" {
+			t.Fatalf("State(%s) = %q, want on", plug, got)
+		}
+		after, ok := p.updated(plug)
+		if !ok || !after.Equal(before) {
+			t.Fatalf("last_updated = %s, want %s", after, before)
+		}
+		p.send(t, stateChangedEvent(plug, newStateJSON("off", "2099-01-01T00:00:00Z")))
+		waitFor(t, 2*time.Second, func() bool { return p.state(plug) == "off" })
+	})
+
 	t.Run("connecting", func(t *testing.T) {
 		release := make(chan struct{})
 		var once sync.Once
