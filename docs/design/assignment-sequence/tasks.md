@@ -79,7 +79,7 @@
 
 ### Task 2.1: Queue cell shows the setup number
 
-**Status:** in progress
+**Status:** done — `85da183`
 
 - Files: Modify `internal/web/handlers.go`, `internal/web/live_view.go`, `internal/web/templates/queue.html`, Test `internal/web/queue_page_test.go`
 - TDD: no (UI flow test)
@@ -97,7 +97,7 @@
 
 ### Task 2.2: Printer card shows the same number
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/web/printers_next.go`, `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, Test `internal/web/printers_next_test.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
