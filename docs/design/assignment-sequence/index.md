@@ -10,7 +10,7 @@ Tag writes, publish timing, and the ready gate stay with [smart-queue-reconcile]
 
 ## Implementation status
 
-**Status:** in progress — Batch 2 of 2
+**Status:** in progress — implementation review
 
 ## Read this first
 
@@ -79,7 +79,7 @@ Go tests already cover `BuildPlan`, `PreviewEdges`, the queue assignment cell, a
 ## Batches
 
 1. **The plan** — **Status:** done. Plate tags do not block, equal printers prefer a matching plate, and `Row.Order` is set.
-2. **Both pages** — **Status:** in progress. The queue cell and the printer card show the setup number, and the printer page reads the plan while the switch is off.
+2. **Both pages** — **Status:** done. The queue cell and the printer card show the setup number, and the printer page reads the plan while the switch is off.
 
 ## Production checks
 

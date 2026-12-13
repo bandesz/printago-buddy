@@ -97,7 +97,7 @@
 
 ### Task 2.2: Printer card shows the same number
 
-**Status:** in progress
+**Status:** done — `89d6456`
 
 - Files: Modify `internal/web/printers_next.go`, `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, Test `internal/web/printers_next_test.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)
