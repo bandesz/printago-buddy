@@ -23,6 +23,8 @@ type Row struct {
 	PrinterID   string
 	PrinterName string
 	Status      Status
+	// Order is the setup number. It is 0 when the row is not assigned.
+	Order int
 }
 
 // Plan is one published assignment of jobs to printers.
@@ -126,6 +128,7 @@ func BuildPlan(in PlanInput) Plan {
 		}
 		rows[job.ID] = Row{Status: StatusIncompatible}
 	}
+	numberAssigned(rows, in.Jobs, in.Prioritized)
 	return Plan{Rows: rows}
 }
 
@@ -257,32 +260,56 @@ func matchedPlanJobs(jobs []PlanJob, assigned map[string]string) []PlanJob {
 	return matched
 }
 
+// numberAssigned writes 1..N on assigned rows. Rows that are not assigned stay at 0.
+func numberAssigned(rows map[string]Row, jobs []PlanJob, prioritized map[string]struct{}) {
+	assigned := make([]PlanJob, 0, len(jobs))
+	for _, job := range jobs {
+		if rows[job.ID].Status != StatusAssigned {
+			continue
+		}
+		assigned = append(assigned, job)
+	}
+	slices.SortFunc(assigned, func(a, b PlanJob) int {
+		return compareEarlier(a, b, prioritized)
+	})
+	for i, job := range assigned {
+		row := rows[job.ID]
+		row.Order = i + 1
+		rows[job.ID] = row
+	}
+}
+
 // earlierRanks gives the earliest job the largest rank.
-// Earlier means prioritized normal, then normal, then prioritized low, then low.
-// Inside a lane, older createdAt is earlier, then the smaller job id.
 func earlierRanks(jobs []PlanJob, prioritized map[string]struct{}) map[string]int {
 	ordered := slices.Clone(jobs)
 	slices.SortFunc(ordered, func(a, b PlanJob) int {
-		laneA := laneIndex(Job{ID: a.ID, Priority: a.Priority}, prioritized)
-		laneB := laneIndex(Job{ID: b.ID, Priority: b.Priority}, prioritized)
-		if laneA != laneB {
-			return laneA - laneB
-		}
-		createdA, errA := time.Parse(time.RFC3339, a.CreatedAt)
-		createdB, errB := time.Parse(time.RFC3339, b.CreatedAt)
-		if errA == nil && errB == nil && !createdA.Equal(createdB) {
-			if createdA.Before(createdB) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+		return compareEarlier(a, b, prioritized)
 	})
 	ranks := make(map[string]int, len(ordered))
 	for i, job := range ordered {
 		ranks[job.ID] = len(ordered) - i
 	}
 	return ranks
+}
+
+// compareEarlier orders jobs for setup numbers and plate tie-breaks.
+// Earlier means prioritized normal, then normal, then prioritized low, then low.
+// Inside a lane, older createdAt is earlier, then the smaller job id.
+func compareEarlier(a, b PlanJob, prioritized map[string]struct{}) int {
+	laneA := laneIndex(Job{ID: a.ID, Priority: a.Priority}, prioritized)
+	laneB := laneIndex(Job{ID: b.ID, Priority: b.Priority}, prioritized)
+	if laneA != laneB {
+		return laneA - laneB
+	}
+	createdA, errA := time.Parse(time.RFC3339, a.CreatedAt)
+	createdB, errB := time.Parse(time.RFC3339, b.CreatedAt)
+	if errA == nil && errB == nil && !createdA.Equal(createdB) {
+		if createdA.Before(createdB) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 func plateTokensByJob(groups []PlanGroup) map[string][]string {

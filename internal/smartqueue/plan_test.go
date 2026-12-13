@@ -181,7 +181,7 @@ func TestBuildPlanAssignedUsesPrinterName(t *testing.T) {
 		[]smartqueue.PlanGroup{matchedGroup("job-1", []string{"job-1"}, "p1")},
 	))
 
-	want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+	want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}
 	if plan.Rows["job-1"] != want {
 		t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
 	}
@@ -203,7 +203,7 @@ func TestBuildPlanAssignedMissingNameUsesPrinterID(t *testing.T) {
 				[]smartqueue.PlanGroup{matchedGroup("job-1", []string{"job-1"}, "p1")},
 			))
 
-			want := smartqueue.Row{PrinterID: "p1", PrinterName: "p1", Status: "assigned"}
+			want := smartqueue.Row{PrinterID: "p1", PrinterName: "p1", Status: "assigned", Order: 1}
 			if plan.Rows["job-1"] != want {
 				t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
 			}
@@ -222,7 +222,7 @@ func TestBuildPlanWaitingWhenMatchIsLost(t *testing.T) {
 		[]smartqueue.PlanGroup{matchedGroup("young", []string{"young", "old"}, "p1")},
 	))
 
-	if plan.Rows["old"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["old"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("old = %+v, want assigned to Alpha", plan.Rows["old"])
 	}
 	if plan.Rows["young"] != (smartqueue.Row{Status: "waiting"}) {
@@ -255,7 +255,7 @@ func TestBuildPlanIgnoresBuildPlate(t *testing.T) {
 		}},
 	))
 
-	want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+	want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}
 	if plan.Rows["job-1"] != want {
 		t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
 	}
@@ -301,7 +301,7 @@ func TestBuildPlanUserTagsPlate(t *testing.T) {
 
 		plan := smartqueue.BuildPlan(in)
 
-		want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}
+		want := smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}
 		if plan.Rows["job-1"] != want {
 			t.Errorf("row = %+v, want %+v", plan.Rows["job-1"], want)
 		}
@@ -324,7 +324,7 @@ func TestBuildPlanPrefersMatchingPlate(t *testing.T) {
 
 	plan := smartqueue.BuildPlan(in)
 
-	want := smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}
+	want := smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned", Order: 1}
 	if plan.Rows["job-1"] != want {
 		t.Errorf("job-1 = %+v, want %+v", plan.Rows["job-1"], want)
 	}
@@ -348,10 +348,10 @@ func TestBuildPlanPlateDoesNotTakeOnlyPrinter(t *testing.T) {
 
 	plan := smartqueue.BuildPlan(in)
 
-	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned", Order: 2}) {
 		t.Errorf("younger = %+v, want assigned to Alpha", plan.Rows["younger"])
 	}
-	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned", Order: 1}) {
 		t.Errorf("older = %+v, want assigned to Beta", plan.Rows["older"])
 	}
 }
@@ -380,10 +380,10 @@ func TestBuildPlanEachJobKeepsItsPlate(t *testing.T) {
 
 	plan := smartqueue.BuildPlan(in)
 
-	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("older = %+v, want assigned to Alpha", plan.Rows["older"])
 	}
-	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned", Order: 2}) {
 		t.Errorf("younger = %+v, want assigned to Beta", plan.Rows["younger"])
 	}
 	if plan.Rows["newest"] != (smartqueue.Row{Status: "waiting"}) {
@@ -436,10 +436,10 @@ func TestBuildPlanEarlierJobGetsSharedPlate(t *testing.T) {
 
 	plan := smartqueue.BuildPlan(in)
 
-	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("older = %+v, want assigned to Alpha", plan.Rows["older"])
 	}
-	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned", Order: 2}) {
 		t.Errorf("younger = %+v, want assigned to Beta", plan.Rows["younger"])
 	}
 }
@@ -518,7 +518,7 @@ func TestBuildPlanMergedJobIsNotAVertex(t *testing.T) {
 			if plan.Rows["child"] != (smartqueue.Row{Status: "merged"}) {
 				t.Errorf("child = %+v, want merged", plan.Rows["child"])
 			}
-			if plan.Rows["managed"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+			if plan.Rows["managed"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 				t.Errorf("managed = %+v, want assigned to Alpha", plan.Rows["managed"])
 			}
 		})
@@ -539,7 +539,7 @@ func TestBuildPlanUnreadableJobIsNotAVertex(t *testing.T) {
 	if plan.Rows["bad"] != (smartqueue.Row{Status: "unreadable"}) {
 		t.Errorf("bad = %+v, want unreadable", plan.Rows["bad"])
 	}
-	if plan.Rows["good"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["good"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("good = %+v, want assigned to Alpha", plan.Rows["good"])
 	}
 }
@@ -555,7 +555,7 @@ func TestBuildPlanGroupMembersShareEdgesAndKeepWeights(t *testing.T) {
 		[]smartqueue.PlanGroup{matchedGroup("rep", []string{"rep", "old"}, "p1")},
 	))
 
-	if plan.Rows["old"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["old"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("old = %+v, want assigned to Alpha", plan.Rows["old"])
 	}
 	if plan.Rows["rep"] != (smartqueue.Row{Status: "waiting"}) {
@@ -572,7 +572,7 @@ func TestBuildPlanPrioritizedMemberKeepsItsMark(t *testing.T) {
 		map[string]struct{}{"young": {}},
 	))
 
-	if plan.Rows["young"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["young"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("young = %+v, want assigned to Alpha", plan.Rows["young"])
 	}
 	if plan.Rows["old"] != (smartqueue.Row{Status: "waiting"}) {
@@ -612,11 +612,146 @@ func TestBuildPlanLowPriorityWaitsForNormal(t *testing.T) {
 		[]smartqueue.PlanGroup{matchedGroup("low", []string{"low", "normal"}, "p1")},
 	))
 
-	if plan.Rows["normal"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned"}) {
+	if plan.Rows["normal"] != (smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: "assigned", Order: 1}) {
 		t.Errorf("normal = %+v, want assigned to Alpha", plan.Rows["normal"])
 	}
 	if plan.Rows["low"] != (smartqueue.Row{Status: "waiting"}) {
 		t.Errorf("low = %+v, want waiting", plan.Rows["low"])
+	}
+}
+
+func TestBuildPlanOrder(t *testing.T) {
+	t.Run("prioritized before older", func(t *testing.T) {
+		members := []string{"a-pri", "m-pri", "m-old", "a-young", "b-young", "z-new"}
+		printers := []string{"p1", "p2", "p3", "p4", "p5"}
+		in := planInput(
+			[]smartqueue.PlanJob{
+				job("a-pri", 1, ago(30*time.Minute)),
+				job("m-pri", 50, ago(30*time.Minute)),
+				job("m-old", 100, ago(3*time.Hour)),
+				job("a-young", 100, ago(time.Hour)),
+				job("b-young", 100, ago(time.Hour)),
+				job("z-new", 100, ago(0)),
+			},
+			map[string]string{"p1": "p1", "p2": "p2", "p3": "p3", "p4": "p4", "p5": "p5"},
+			[]smartqueue.PlanGroup{plateGroup("a-pri", members, printers)},
+		)
+		in.Prioritized = map[string]struct{}{"a-pri": {}, "m-pri": {}}
+
+		plan := smartqueue.BuildPlan(in)
+
+		assertOrder(t, plan, "a-pri", "assigned", 1)
+		assertOrder(t, plan, "m-pri", "assigned", 2)
+		assertOrder(t, plan, "m-old", "assigned", 3)
+		assertOrder(t, plan, "a-young", "assigned", 4)
+		assertOrder(t, plan, "b-young", "assigned", 5)
+		assertOrder(t, plan, "z-new", "waiting", 0)
+	})
+
+	t.Run("one printer", func(t *testing.T) {
+		plan := smartqueue.BuildPlan(prioritizedInput(
+			[]smartqueue.PlanJob{
+				job("old", 100, ago(2*time.Hour)),
+				job("young", 100, ago(0)),
+			},
+			map[string]struct{}{"young": {}},
+		))
+
+		assertOrder(t, plan, "young", "assigned", 1)
+		assertOrder(t, plan, "old", "waiting", 0)
+	})
+
+	t.Run("low after normal", func(t *testing.T) {
+		members := []string{"normal", "z-low", "a-low", "b-low"}
+		printers := []string{"p1", "p2", "p3", "p4"}
+		in := planInput(
+			[]smartqueue.PlanJob{
+				job("normal", 100, ago(0)),
+				job("z-low", 1000, ago(0)),
+				job("a-low", 1000, ago(2*time.Hour)),
+				job("b-low", 1000, ago(2*time.Hour)),
+			},
+			map[string]string{"p1": "p1", "p2": "p2", "p3": "p3", "p4": "p4"},
+			[]smartqueue.PlanGroup{plateGroup("normal", members, printers)},
+		)
+		in.Prioritized = map[string]struct{}{"z-low": {}}
+
+		plan := smartqueue.BuildPlan(in)
+
+		assertOrder(t, plan, "normal", "assigned", 1)
+		assertOrder(t, plan, "z-low", "assigned", 2)
+		assertOrder(t, plan, "a-low", "assigned", 3)
+		assertOrder(t, plan, "b-low", "assigned", 4)
+	})
+
+	t.Run("skips unassigned", func(t *testing.T) {
+		plan := smartqueue.BuildPlan(planInput(
+			[]smartqueue.PlanJob{
+				job("bad", 100, "not-a-timestamp"),
+				{ID: "child", ParentJobID: "parent", Priority: 100, CreatedAt: ago(3 * time.Hour)},
+				job("waiting", 100, ago(0)),
+				job("good", 100, ago(2*time.Hour)),
+				job("alone", 100, ago(time.Hour)),
+			},
+			map[string]string{"p1": "Alpha"},
+			[]smartqueue.PlanGroup{matchedGroup("good", []string{"good", "waiting", "bad", "child"}, "p1")},
+		))
+
+		assertOrder(t, plan, "good", "assigned", 1)
+		assertOrder(t, plan, "waiting", "waiting", 0)
+		assertOrder(t, plan, "alone", "incompatible", 0)
+		assertOrder(t, plan, "child", "merged", 0)
+		assertOrder(t, plan, "bad", "unreadable", 0)
+	})
+
+	t.Run("skip low priority", func(t *testing.T) {
+		in := planInput(
+			[]smartqueue.PlanJob{
+				job("normal", 100, ago(time.Hour)),
+				job("low", 1000, ago(2*time.Hour)),
+			},
+			map[string]string{"p1": "Alpha", "p2": "Beta"},
+			[]smartqueue.PlanGroup{plateGroup("normal", []string{"normal", "low"}, []string{"p1", "p2"})},
+		)
+		in.SkipLowPriority = true
+
+		plan := smartqueue.BuildPlan(in)
+
+		assertOrder(t, plan, "normal", "assigned", 1)
+		assertOrder(t, plan, "low", "waiting", 0)
+	})
+
+	t.Run("snapshot", func(t *testing.T) {
+		in := planInput(
+			[]smartqueue.PlanJob{
+				job("older", 100, ago(2*time.Hour)),
+				job("young", 100, ago(0)),
+			},
+			map[string]string{"p1": "Alpha", "p2": "Beta"},
+			[]smartqueue.PlanGroup{plateGroup("older", []string{"older", "young"}, []string{"p1", "p2"})},
+		)
+		in.Prioritized = map[string]struct{}{"young": {}}
+		plan := smartqueue.BuildPlan(in)
+
+		var cache smartqueue.PlanCache
+		cache.Publish(plan)
+		snap := cache.Snapshot()
+		if snap == nil {
+			t.Fatal("Snapshot() = nil, want the published plan")
+		}
+		if snap.Rows["young"].Order != plan.Rows["young"].Order || snap.Rows["older"].Order != plan.Rows["older"].Order {
+			t.Errorf("snapshot young %d older %d, want stored %d and %d", snap.Rows["young"].Order, snap.Rows["older"].Order, plan.Rows["young"].Order, plan.Rows["older"].Order)
+		}
+		assertOrder(t, *snap, "young", "assigned", 1)
+		assertOrder(t, *snap, "older", "assigned", 2)
+	})
+}
+
+func assertOrder(t *testing.T, plan smartqueue.Plan, id string, status smartqueue.Status, order int) {
+	t.Helper()
+	got := plan.Rows[id]
+	if got.Status != status || got.Order != order {
+		t.Errorf("%s = status %s order %d, want status %s order %d", id, got.Status, got.Order, status, order)
 	}
 }
 

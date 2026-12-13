@@ -137,7 +137,7 @@ func TestEnableTruncationRetriesMissingJobIDs(t *testing.T) {
 	snap := env.sched.Snapshot()
 	assertEnabled(t, snap)
 	assertRow(t, snap, "b", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, snap, "a", smartqueue.Row{Status: smartqueue.StatusWaiting})
 }
@@ -191,7 +191,7 @@ func TestEnableWritesReservationsPublishesPlanAndRunsQueue(t *testing.T) {
 		if snap.Err != "" {
 			t.Fatalf("Err = %q, want empty", snap.Err)
 		}
-		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
 			"old": {"filament.type": "PLA", "printer.id": "p1"},
@@ -224,7 +224,7 @@ func TestEnableWritesReservationsPublishesPlanAndRunsQueue(t *testing.T) {
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
@@ -247,7 +247,7 @@ func TestEnableDoesNotRunQueueWhenNoAssignedPrinterIsReady(t *testing.T) {
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
 		assertRow(t, snap, "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
 			"job-1": {"filament.type": "PLA", "printer.id": "p1"},
@@ -296,7 +296,7 @@ func TestEnableTagsMatchReadyCheckGatesRunQueue(t *testing.T) {
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
 		assertRow(t, snap, "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{
 			"job-1": {"filament.type": "PLA", "printer.id": "p1"},
@@ -321,7 +321,7 @@ func TestEnableTagsMatchReadyCheckGatesRunQueue(t *testing.T) {
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertCallOrder(t, env.api.calls, "update-tags", "run-queue")
 		if env.api.runCalls != 1 {
@@ -370,7 +370,7 @@ func TestEnableRunQueueErrorPublishesPlanSetsErr(t *testing.T) {
 		t.Fatalf("Err = %q, want %q", snap.Err, err.Error())
 	}
 	assertRow(t, snap, "job-1", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	if len(env.api.tagPatches) != 1 {
 		t.Fatalf("tag patches = %d, want 1 before the queue run", len(env.api.tagPatches))
@@ -452,7 +452,7 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
-		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		if _, ok := snap.Rows["beta"]; ok {
 			t.Fatalf("rows = %#v, want the previous plan", snap.Rows)
 		}
@@ -482,7 +482,7 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
-		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		if _, ok := snap.Rows["beta"]; ok {
 			t.Fatalf("rows = %#v, want the previous plan", snap.Rows)
 		}
@@ -517,7 +517,7 @@ func TestEnableSnapshotEnabledAfterStateSaveWhenLaterStepsFail(t *testing.T) {
 		if snap.Err != err.Error() {
 			t.Fatalf("Err = %q, want %q", snap.Err, err.Error())
 		}
-		assertRow(t, snap, "beta", smartqueue.Row{PrinterID: "p2", PrinterName: "Beta", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "beta", smartqueue.Row{PrinterID: "p2", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 1})
 		if _, ok := snap.Rows["old"]; ok {
 			t.Fatalf("rows = %#v, want the new plan", snap.Rows)
 		}
@@ -625,7 +625,7 @@ func TestEnableRunQueueErrorIsRetriedWhenSignaturesMatch(t *testing.T) {
 	if snap.Err != err.Error() {
 		t.Fatalf("Err = %q, want %q", snap.Err, err.Error())
 	}
-	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	if len(env.api.tagPatches) == 0 && len(env.api.userTags) == 0 {
 		t.Fatal("Poll did not write reservations")
@@ -669,7 +669,7 @@ func TestEnableSuccessLeavesUnchangedPollIdle(t *testing.T) {
 		}
 		assertNoPrintagoWrites(t, env.api)
 		assertRow(t, env.sched.Snapshot(), "old", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 	})
 
@@ -696,7 +696,7 @@ func TestEnableSuccessLeavesUnchangedPollIdle(t *testing.T) {
 		}
 		assertNoPrintagoWrites(t, env.api)
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 	})
 }
@@ -2120,7 +2120,7 @@ func TestStartupMissingStateFileDoesNotCallPrintago(t *testing.T) {
 	if snap == nil || snap.Enabled || snap.Err != "" {
 		t.Fatalf("Snapshot() = %+v, want a disabled plan with no error", snap)
 	}
-	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	assertPollReads(t, api)
 	assertNoPrintagoWrites(t, api)
@@ -2248,7 +2248,7 @@ func TestNewJobChangesAssignment(t *testing.T) {
 			t.Fatalf("Poll() error = %v", err)
 		}
 		assertRow(t, env.sched.Snapshot(), "old", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 
 		env.api.jobs = []printago.PrintJob{pendingJob("old", time.Hour), pendingJob("older", 3*time.Hour)}
@@ -2265,7 +2265,7 @@ func TestNewJobChangesAssignment(t *testing.T) {
 			t.Fatal("Snapshot enabled, want off")
 		}
 		assertRow(t, snap, "older", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		assertNoPrintagoWrites(t, env.api)
@@ -2291,7 +2291,7 @@ func TestNewJobChangesAssignment(t *testing.T) {
 
 		snap := env.sched.Snapshot()
 		assertRow(t, snap, "older", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		if len(env.api.tagPatches) == 0 {
@@ -2313,7 +2313,7 @@ func TestReadyChangeRunsQueueWithoutRecompute(t *testing.T) {
 		t.Fatalf("Poll() error = %v", err)
 	}
 	assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	if env.api.runCalls != 0 {
 		t.Fatalf("RunQueue calls = %d, want 0 before the printer is ready", env.api.runCalls)
@@ -2328,7 +2328,7 @@ func TestReadyChangeRunsQueueWithoutRecompute(t *testing.T) {
 	}
 
 	assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	if env.api.runCalls != 1 {
 		t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
@@ -2378,7 +2378,7 @@ func TestApplyFailureKeepsPublishedPlan(t *testing.T) {
 		t.Fatalf("Err = %q, want empty", snap.Err)
 	}
 	assertRow(t, snap, "job-2", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, snap, "job-1", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	if len(env.api.tagPatches) == 0 {
@@ -2405,7 +2405,7 @@ func TestPollUnchangedSignatureDoesNoPrintagoWork(t *testing.T) {
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertPollReads(t, env.api)
 		assertNoPrintagoWrites(t, env.api)
@@ -2426,7 +2426,7 @@ func TestPollUnchangedSignatureDoesNoPrintagoWork(t *testing.T) {
 		}
 
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		assertPollReads(t, env.api)
 		assertNoPrintagoWrites(t, env.api)
@@ -2472,7 +2472,7 @@ func TestPollSettingsRetryContinuesIntoReserveAndRun(t *testing.T) {
 	assertCallOrder(t, env.api.calls, "set-user-tags", "update-tags")
 	assertCallOrder(t, env.api.calls, "update-tags", "run-queue")
 	assertRow(t, env.sched.Snapshot(), "old", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, env.sched.Snapshot(), "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 }
@@ -2510,7 +2510,7 @@ func TestPollPatchesSettingsBeforeRetryWhenSignaturesMatch(t *testing.T) {
 	assertCallOrder(t, env.api.calls, "patch-settings", "update-tags")
 	assertMatchingPaused(t, env.api.updates[0])
 	assertRow(t, env.sched.Snapshot(), "job-2", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	if slices.Contains(env.api.calls, "run-queue") && slices.Index(env.api.calls, "update-tags") > slices.Index(env.api.calls, "run-queue") {
 		t.Fatalf("calls = %v, want reservations before queue run", env.api.calls)
@@ -2743,7 +2743,7 @@ func TestPollTruncationRetriesMissingJobIDs(t *testing.T) {
 	}
 	snap := env.sched.Snapshot()
 	assertRow(t, snap, "b", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, snap, "a", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	assertNoPrintagoWrites(t, env.api)
@@ -2932,7 +2932,7 @@ func TestPollReservationFailurePublishesEnabledWithoutRows(t *testing.T) {
 		t.Fatalf("Err = %q, want empty after the retry", retried.Err)
 	}
 	assertRow(t, retried, "job-1", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 }
 
@@ -2959,7 +2959,7 @@ func TestPollRunQueueFailurePublishesAndRetries(t *testing.T) {
 		t.Fatalf("Err = %q, want %q", failed.Err, err.Error())
 	}
 	assertRow(t, failed, "job-2", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, failed, "job-1", smartqueue.Row{Status: smartqueue.StatusWaiting})
 
@@ -2974,7 +2974,7 @@ func TestPollRunQueueFailurePublishesAndRetries(t *testing.T) {
 		t.Fatalf("Err = %q, want empty", snap.Err)
 	}
 	assertRow(t, snap, "job-2", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	if env.api.runCalls != 1 {
 		t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
@@ -3042,7 +3042,7 @@ func TestPollSkipsMergedAndUnreadable(t *testing.T) {
 
 	snap := env.sched.Snapshot()
 	assertRow(t, snap, "job-1", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, snap, "child", smartqueue.Row{Status: smartqueue.StatusMerged})
 	assertRow(t, snap, "bad", smartqueue.Row{Status: smartqueue.StatusUnreadable})
@@ -3084,7 +3084,7 @@ func TestPrioritizeBeatsOlderNormalJob(t *testing.T) {
 	}
 
 	snap := env.sched.Snapshot()
-	assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	assertState(t, env.path, smartqueue.State{PrioritizedJobIDs: []string{"keep", "young"}})
 	if snap.Enabled || snap.Err != "" {
@@ -3105,7 +3105,7 @@ func TestPrioritizeLowDoesNotBeatNormal(t *testing.T) {
 	}
 
 	snap := env.sched.Snapshot()
-	assertRow(t, snap, "normal", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "normal", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	assertRow(t, snap, "low", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	assertState(t, env.path, smartqueue.State{PrioritizedJobIDs: []string{"keep", "low"}})
 	for _, job := range env.api.jobs {
@@ -3132,7 +3132,7 @@ func TestPrioritizeWhileOffMovesToFrontOnce(t *testing.T) {
 		t.Fatalf("state at move-to-front = %+v, want young saved first", env.api.stateAtMove)
 	}
 	first := env.sched.Snapshot()
-	assertRow(t, first, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, first, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	calls := len(env.api.calls)
 
 	if err := env.sched.Prioritize(context.Background(), "young"); err != nil {
@@ -3212,7 +3212,7 @@ func TestPrioritizeWhileOnDoesNotMoveToFront(t *testing.T) {
 		}
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
-		assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		if !slices.Equal(env.api.prioritizedAtReserve, []string{"young"}) {
 			t.Fatalf("prioritized ids at reserve = %#v, want [young] before the tag patch", env.api.prioritizedAtReserve)
@@ -3233,7 +3233,7 @@ func TestPrioritizeWhileOnDoesNotMoveToFront(t *testing.T) {
 			t.Fatalf("Poll() error = %v", err)
 		}
 		assertRow(t, env.sched.Snapshot(), "young", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		if len(env.api.tagPatches) != 0 || env.api.runCalls != 0 || len(env.api.moved) != 0 {
 			t.Fatalf("calls = %v, patches %#v, want an idle poll", env.api.calls, env.api.tagPatches)
@@ -3257,7 +3257,7 @@ func TestPrioritizeWhileOnDoesNotMoveToFront(t *testing.T) {
 			t.Fatalf("move-to-front = %#v, want none", env.api.moved)
 		}
 		assertRow(t, env.sched.Snapshot(), "job-1", smartqueue.Row{
-			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+			PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 		})
 		if env.api.runCalls != 0 {
 			t.Fatalf("RunQueue calls = %d, want 0", env.api.runCalls)
@@ -3312,7 +3312,7 @@ func TestPrioritizeReservationFailureKeepsPublishedPlan(t *testing.T) {
 		t.Fatalf("Err = %q, want empty after the retry", snap.Err)
 	}
 	assertRow(t, snap, "young", smartqueue.Row{
-		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned,
+		PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1,
 	})
 	assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 	if len(env.api.tagPatches) == 0 {
@@ -3478,7 +3478,7 @@ func TestReconcileOnPublishesAndRunsOnlyAfterMatch(t *testing.T) {
 		t.Fatalf("rows during tag write = %d, want the new plan held back", duringRows)
 	}
 	snap := env.sched.Snapshot()
-	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	if env.api.runCalls != 1 {
 		t.Fatalf("RunQueue calls = %d, want 1 after the tags match", env.api.runCalls)
 	}
@@ -3717,7 +3717,7 @@ func TestPollYieldsTagPassToLaterSave(t *testing.T) {
 		}
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
-		assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "young", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		assertRow(t, snap, "old", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1 from the later pass", env.api.runCalls)
@@ -3756,7 +3756,7 @@ func TestPollYieldsTagPassToLaterSave(t *testing.T) {
 		}
 		snap := env.sched.Snapshot()
 		assertEnabled(t, snap)
-		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 		assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
 		if env.api.runCalls != 1 {
 			t.Fatalf("RunQueue calls = %d, want 1 from the later pass", env.api.runCalls)
@@ -3965,7 +3965,7 @@ func TestReconcileCancelBeforeTagWritesFinishDoesNotPublish(t *testing.T) {
 	if _, ok := snap.Rows["old"]; ok {
 		t.Fatalf("rows = %#v, want the new plan unpublished", snap.Rows)
 	}
-	assertRow(t, snap, "baseline", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "baseline", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	env.api.mu.Lock()
 	defer env.api.mu.Unlock()
 	if len(env.api.userTags) == 0 || len(env.api.tagPatches) != 0 {
@@ -4013,7 +4013,7 @@ func assertCanceledPlanVisible(t *testing.T, env *enableEnv, err error) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 	snap := env.sched.Snapshot()
-	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	if _, ok := snap.Rows["old"]; ok {
 		t.Fatalf("rows = %#v, want the new plan without the previous rows", snap.Rows)
 	}
@@ -4028,7 +4028,7 @@ func assertStaleOnPlanUnpublished(t *testing.T, env *enableEnv) {
 	if _, ok := snap.Rows["fresh"]; ok {
 		t.Fatalf("rows = %#v, want the on-plan from the ended pass left unpublished", snap.Rows)
 	}
-	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 }
 
 func TestReconcileGenerationChangeDuringRunSkipsStalePlan(t *testing.T) {
@@ -4049,7 +4049,7 @@ func TestReconcileGenerationChangeDuringRunSkipsStalePlan(t *testing.T) {
 	if _, ok := snap.Rows["fresh"]; ok {
 		t.Fatalf("rows = %#v, want the on-plan from the ended pass left unpublished", snap.Rows)
 	}
-	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 }
 
 func freshEnabledQueue(t *testing.T) *enableEnv {
@@ -4073,7 +4073,7 @@ func assertCanceledPlanPublished(t *testing.T, env *enableEnv, err error) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 	snap := env.sched.Snapshot()
-	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, snap, "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 	if _, ok := snap.Rows["old"]; ok {
 		t.Fatalf("rows = %#v, want the new plan without the previous rows", snap.Rows)
 	}
@@ -4089,7 +4089,7 @@ func assertCanceledPlanPublished(t *testing.T, env *enableEnv, err error) {
 	if env.api.runCalls != 2 {
 		t.Fatalf("RunQueue calls = %d, want the queue run retried", env.api.runCalls)
 	}
-	assertRow(t, env.sched.Snapshot(), "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned})
+	assertRow(t, env.sched.Snapshot(), "fresh", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
 }
 
 func TestReconcileCancelDoesNotTurnSwitchOff(t *testing.T) {
