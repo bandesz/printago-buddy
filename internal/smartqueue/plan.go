@@ -1,6 +1,8 @@
 package smartqueue
 
 import (
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -108,6 +110,7 @@ func BuildPlan(in PlanInput) Plan {
 	}
 
 	assigned := Assign(vertices, edges, in.Prioritized)
+	assigned = preferPlatePrinters(assigned, in.Jobs, in.Groups, in.PrinterTags, in.Prioritized, edges)
 	hasEdge := make(map[string]struct{}, len(edges))
 	for _, edge := range edges {
 		hasEdge[edge.JobID] = struct{}{}
@@ -140,6 +143,218 @@ func edgePrinters(group PlanGroup, printerTags map[string][]string) []string {
 		printers = append(printers, edge.PrinterID)
 	}
 	return printers
+}
+
+// preferPlatePrinters re-pairs jobs Assign already matched, on those jobs' edges.
+// Every matched job stays matched, and every unmatched job stays unmatched.
+// A printer's score is how many of the job's distinct plate tokens it carries.
+// One extra token outweighs which job is earlier. The same best score keeps
+// Assign's printers, unless giving the plate printer to the earlier job breaks the tie.
+func preferPlatePrinters(assigned map[string]string, jobs []PlanJob, groups []PlanGroup, printerTags map[string][]string, prioritized map[string]struct{}, edges []Edge) map[string]string {
+	matched := matchedPlanJobs(jobs, assigned)
+	if len(matched) == 0 {
+		return assigned
+	}
+	tokens := plateTokensByJob(groups)
+	ranks := earlierRanks(matched, prioritized)
+	weights, printers, links := plateLinks(matched, tokens, ranks, printerTags, edges)
+	if len(links) == 0 {
+		return assigned
+	}
+
+	chosen := maximumWeightMatching(len(matched), len(printers), links)
+	if len(chosen) != len(matched) {
+		return assigned
+	}
+	reassigned := make(map[string]string, len(matched))
+	newScore := 0
+	for jobIndex, printerIndex := range chosen {
+		newScore += weights[[2]int{jobIndex, printerIndex}]
+		reassigned[matched[jobIndex].ID] = printers[printerIndex]
+	}
+	oldScore, ok := plateAssignmentScore(assigned, matched, printers, weights)
+	if !ok || newScore <= oldScore {
+		return assigned
+	}
+	return reassigned
+}
+
+// plateLinks scores each edge of a matched job.
+// The stay-matched base is larger than any plate bonus, so dropping a job never wins.
+// The plate scale is larger than the rank term, so one token outweighs which job is earlier.
+func plateLinks(matched []PlanJob, tokens map[string][]string, ranks map[string]int, printerTags map[string][]string, edges []Edge) (map[[2]int]int, []string, []link) {
+	maxTokens := 0
+	for _, job := range matched {
+		if n := len(tokens[job.ID]); n > maxTokens {
+			maxTokens = n
+		}
+	}
+	jobCount := len(matched)
+	plateScale := jobCount*jobCount*maxTokens + 1
+	maxEdge := maxTokens*plateScale + maxTokens*jobCount
+	base := jobCount*maxEdge + 1
+
+	jobIndex := make(map[string]int, jobCount)
+	for i, job := range matched {
+		jobIndex[job.ID] = i
+	}
+	printerIndex := make(map[string]int)
+	var printers []string
+	weights := make(map[[2]int]int)
+	var links []link
+	for _, edge := range edges {
+		ji, ok := jobIndex[edge.JobID]
+		if !ok {
+			continue
+		}
+		pi, seen := printerIndex[edge.PrinterID]
+		if !seen {
+			pi = len(printers)
+			printerIndex[edge.PrinterID] = pi
+			printers = append(printers, edge.PrinterID)
+		}
+		key := [2]int{ji, pi}
+		if _, dup := weights[key]; dup {
+			continue
+		}
+		score := plateScore(tokens[edge.JobID], printerTags[edge.PrinterID])
+		weight := base + score*plateScale + score*ranks[edge.JobID]
+		weights[key] = weight
+		links = append(links, link{job: ji, printer: pi, weight: float64(weight)})
+	}
+	return weights, printers, links
+}
+
+func plateAssignmentScore(assigned map[string]string, matched []PlanJob, printers []string, weights map[[2]int]int) (int, bool) {
+	index := make(map[string]int, len(matched))
+	for i, job := range matched {
+		index[job.ID] = i
+	}
+	printerIndex := make(map[string]int, len(printers))
+	for i, printerID := range printers {
+		printerIndex[printerID] = i
+	}
+	score := 0
+	for id, printerID := range assigned {
+		jobIndex, okJob := index[id]
+		printerAt, okPrinter := printerIndex[printerID]
+		weight, okWeight := weights[[2]int{jobIndex, printerAt}]
+		if !okJob || !okPrinter || !okWeight {
+			return 0, false
+		}
+		score += weight
+	}
+	return score, true
+}
+
+func matchedPlanJobs(jobs []PlanJob, assigned map[string]string) []PlanJob {
+	matched := make([]PlanJob, 0, len(assigned))
+	for _, job := range jobs {
+		if _, ok := assigned[job.ID]; ok {
+			matched = append(matched, job)
+		}
+	}
+	return matched
+}
+
+// earlierRanks gives the earliest job the largest rank.
+// Earlier means prioritized normal, then normal, then prioritized low, then low.
+// Inside a lane, older createdAt is earlier, then the smaller job id.
+func earlierRanks(jobs []PlanJob, prioritized map[string]struct{}) map[string]int {
+	ordered := slices.Clone(jobs)
+	slices.SortFunc(ordered, func(a, b PlanJob) int {
+		laneA := laneIndex(Job{ID: a.ID, Priority: a.Priority}, prioritized)
+		laneB := laneIndex(Job{ID: b.ID, Priority: b.Priority}, prioritized)
+		if laneA != laneB {
+			return laneA - laneB
+		}
+		createdA, errA := time.Parse(time.RFC3339, a.CreatedAt)
+		createdB, errB := time.Parse(time.RFC3339, b.CreatedAt)
+		if errA == nil && errB == nil && !createdA.Equal(createdB) {
+			if createdA.Before(createdB) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	ranks := make(map[string]int, len(ordered))
+	for i, job := range ordered {
+		ranks[job.ID] = len(ordered) - i
+	}
+	return ranks
+}
+
+func plateTokensByJob(groups []PlanGroup) map[string][]string {
+	sets := make(map[string]map[string]struct{})
+	for _, group := range groups {
+		tokens := groupPlateTokens(group)
+		if len(tokens) == 0 {
+			continue
+		}
+		for _, id := range group.MemberIDs {
+			set := sets[id]
+			if set == nil {
+				set = make(map[string]struct{})
+				sets[id] = set
+			}
+			for _, token := range tokens {
+				set[token] = struct{}{}
+			}
+		}
+	}
+	out := make(map[string][]string, len(sets))
+	for id, set := range sets {
+		tokens := make([]string, 0, len(set))
+		for token := range set {
+			tokens = append(tokens, token)
+		}
+		out[id] = tokens
+	}
+	return out
+}
+
+func groupPlateTokens(group PlanGroup) []string {
+	seen := make(map[string]struct{})
+	var tokens []string
+	add := func(token string) {
+		if !strings.HasPrefix(token, buildPlatePrefix) {
+			return
+		}
+		if _, ok := seen[token]; ok {
+			return
+		}
+		seen[token] = struct{}{}
+		tokens = append(tokens, token)
+	}
+	for _, checks := range group.Checks {
+		for _, check := range checks {
+			for _, cmp := range check.Comparisons {
+				add(cmp.Key)
+				if cmp.Key != userTagsKey {
+					continue
+				}
+				list, err := parseAndList(cmp.Requirement)
+				if err != nil {
+					continue
+				}
+				for _, token := range list {
+					add(token)
+				}
+			}
+		}
+	}
+	return tokens
+}
+
+func plateScore(tokens, tags []string) int {
+	score := 0
+	for _, token := range tokens {
+		if slices.Contains(tags, token) {
+			score++
+		}
+	}
+	return score
 }
 
 func assignedRow(names map[string]string, printerID string) Row {

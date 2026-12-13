@@ -308,6 +308,142 @@ func TestBuildPlanUserTagsPlate(t *testing.T) {
 	})
 }
 
+func TestBuildPlanPrefersMatchingPlate(t *testing.T) {
+	// Beta is listed first, so the weight matching assigns Beta.
+	in := planInput(
+		[]smartqueue.PlanJob{job("job-1", 100, ago(time.Hour))},
+		map[string]string{"Alpha": "Alpha", "Beta": "Beta"},
+		[]smartqueue.PlanGroup{
+			plateGroup("job-1", []string{"job-1"}, []string{"Beta", "Alpha"}, "build_plate_textured"),
+		},
+	)
+	in.PrinterTags = map[string][]string{
+		"Alpha": {"build_plate_textured"},
+		"Beta":  {"build_plate_smooth"},
+	}
+
+	plan := smartqueue.BuildPlan(in)
+
+	want := smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}
+	if plan.Rows["job-1"] != want {
+		t.Errorf("job-1 = %+v, want %+v", plan.Rows["job-1"], want)
+	}
+}
+
+func TestBuildPlanPlateDoesNotTakeOnlyPrinter(t *testing.T) {
+	in := planInput(
+		[]smartqueue.PlanJob{
+			job("older", 100, ago(2*time.Hour)),
+			job("younger", 100, ago(time.Hour)),
+		},
+		map[string]string{"Alpha": "Alpha", "Beta": "Beta"},
+		[]smartqueue.PlanGroup{
+			plateGroup("older", []string{"older"}, []string{"Alpha", "Beta"}, "build_plate_textured"),
+			plateGroup("younger", []string{"younger"}, []string{"Alpha"}),
+		},
+	)
+	in.PrinterTags = map[string][]string{
+		"Alpha": {"build_plate_textured"},
+	}
+
+	plan := smartqueue.BuildPlan(in)
+
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+		t.Errorf("younger = %+v, want assigned to Alpha", plan.Rows["younger"])
+	}
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+		t.Errorf("older = %+v, want assigned to Beta", plan.Rows["older"])
+	}
+}
+
+func TestBuildPlanEachJobKeepsItsPlate(t *testing.T) {
+	// Beta is listed first, so the weight matching gives Beta to the older job.
+	// newest is lightest and has the most plate tokens on Alpha, so a second
+	// pass over every job would take Alpha from the older job.
+	in := planInput(
+		[]smartqueue.PlanJob{
+			job("older", 100, ago(3*time.Hour)),
+			job("younger", 100, ago(2*time.Hour)),
+			job("newest", 100, ago(time.Hour)),
+		},
+		map[string]string{"Alpha": "Alpha", "Beta": "Beta"},
+		[]smartqueue.PlanGroup{
+			plateGroup("older", []string{"older"}, []string{"Beta", "Alpha"}, "build_plate_textured"),
+			plateGroup("younger", []string{"younger"}, []string{"Beta", "Alpha"}, "build_plate_smooth"),
+			plateGroup("newest", []string{"newest"}, []string{"Beta", "Alpha"}, "build_plate_a", "build_plate_b", "build_plate_c"),
+		},
+	)
+	in.PrinterTags = map[string][]string{
+		"Alpha": {"build_plate_textured", "build_plate_a", "build_plate_b", "build_plate_c"},
+		"Beta":  {"build_plate_smooth"},
+	}
+
+	plan := smartqueue.BuildPlan(in)
+
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+		t.Errorf("older = %+v, want assigned to Alpha", plan.Rows["older"])
+	}
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+		t.Errorf("younger = %+v, want assigned to Beta", plan.Rows["younger"])
+	}
+	if plan.Rows["newest"] != (smartqueue.Row{Status: "waiting"}) {
+		t.Errorf("newest = %+v, want waiting", plan.Rows["newest"])
+	}
+}
+
+func TestBuildPlanEarlierJobGetsSharedPlate(t *testing.T) {
+	// Beta is listed first, so the weight matching gives Beta to the older job.
+	// The younger job is the representative, so both members must take its plate token.
+	in := planInput(
+		[]smartqueue.PlanJob{
+			job("older", 100, ago(2*time.Hour)),
+			job("younger", 100, ago(time.Hour)),
+		},
+		map[string]string{"Alpha": "Alpha", "Beta": "Beta"},
+		[]smartqueue.PlanGroup{
+			{
+				MemberIDs:        []string{"older", "younger"},
+				RepresentativeID: "younger",
+				Verdicts: []smartqueue.Verdict{
+					{PrinterID: "Beta", Matched: true},
+					{PrinterID: "Alpha", Matched: true},
+				},
+				Checks: map[string][]smartqueue.Check{
+					"Alpha": {{
+						Code: "tags-match",
+						Comparisons: []smartqueue.Comparison{{
+							Key:         "user.tags",
+							Requirement: "&=build_plate_textured|nozzle_0.4",
+							Matched:     false,
+						}},
+					}},
+					"Beta": {{
+						Code: "tags-match",
+						Comparisons: []smartqueue.Comparison{{
+							Key:         "user.tags",
+							Requirement: "&=build_plate_textured|nozzle_0.4",
+							Matched:     false,
+						}},
+					}},
+				},
+			},
+		},
+	)
+	in.PrinterTags = map[string][]string{
+		"Alpha": {"build_plate_textured", "nozzle_0.4"},
+		"Beta":  {"nozzle_0.4"},
+	}
+
+	plan := smartqueue.BuildPlan(in)
+
+	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Alpha", PrinterName: "Alpha", Status: "assigned"}) {
+		t.Errorf("older = %+v, want assigned to Alpha", plan.Rows["older"])
+	}
+	if plan.Rows["younger"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned"}) {
+		t.Errorf("younger = %+v, want assigned to Beta", plan.Rows["younger"])
+	}
+}
+
 func TestBuildPlanIncompatibleWhenNoEdge(t *testing.T) {
 	t.Run("material-match", func(t *testing.T) {
 		plan := smartqueue.BuildPlan(planInput(
@@ -516,6 +652,37 @@ func matchedGroup(representative string, members []string, printerID string) sma
 			PrinterID: printerID,
 			Matched:   true,
 		}},
+	}
+}
+
+// plateGroup lists printers in verdict order. plateKeys are comparison keys
+// on every printer, shared by every member.
+func plateGroup(representative string, members []string, printers []string, plateKeys ...string) smartqueue.PlanGroup {
+	verdicts := make([]smartqueue.Verdict, len(printers))
+	checks := make(map[string][]smartqueue.Check, len(printers))
+	comparisons := make([]smartqueue.Comparison, len(plateKeys))
+	for i, key := range plateKeys {
+		comparisons[i] = smartqueue.Comparison{
+			Key:         key,
+			Requirement: key,
+			Matched:     false,
+		}
+	}
+	for i, printerID := range printers {
+		verdicts[i] = smartqueue.Verdict{PrinterID: printerID, Matched: true}
+		if len(comparisons) > 0 {
+			checks[printerID] = []smartqueue.Check{{
+				Code:        "tags-match",
+				Passed:      false,
+				Comparisons: comparisons,
+			}}
+		}
+	}
+	return smartqueue.PlanGroup{
+		MemberIDs:        members,
+		RepresentativeID: representative,
+		Verdicts:         verdicts,
+		Checks:           checks,
 	}
 }
 
