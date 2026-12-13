@@ -20,6 +20,8 @@
 
 ### Task 1.1: Plate tags do not block the plan
 
+**Status:** in progress
+
 - Files: Modify `internal/smartqueue/plan.go`, `internal/smartqueue/scheduler.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
 - UI flow: N/A
@@ -30,11 +32,15 @@
   - A failing comparison whose key is `build_plate_textured` does not by itself leave the job unassigned. The row is `StatusAssigned` to that printer
   - `user.tags` `&=build_plate_textured|nozzle_0.4` leaves the job unassigned when the printer tags omit `nozzle_0.4`
   - `user.tags` `&=build_plate_textured|nozzle_0.4` assigns the job when the printer tags contain `nozzle_0.4` and omit `build_plate_textured`
-  - Writers of the pair: `BuildPlan`. Readers that follow `StatusAssigned` and `PrinterID`: `TagDiff` will pin that printer when the plan is enabled; `assignmentLabel` will show that printer name; `NextJobs` will return that job for an idle printer when `Enabled` is true
+  - Writers of the pair: `BuildPlan` only. `Edges` is not a writer of the plan
+  - Readers of `StatusAssigned` and `PrinterID`: `TagDiff` pins that printer when the plan is enabled; `assignedPrinterReady` can start the queue when that printer is ready; `assignmentLabel` shows that printer name; `noteAssignment` shows that label; `NextJobs` returns that job for an idle printer when `Enabled` is true
+  - `Reserve` is not on the production path and stays unchanged
 - Out of scope: `Row.Order`, the plate tie-break, queue markup, the printer page while `Enabled` is false
 - Domain skills: N/A
 
 ### Task 1.2: Prefer a matching plate when printers are equal
+
+**Status:** pending
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
@@ -51,6 +57,8 @@
 - Domain skills: N/A
 
 ### Task 1.3: Store the setup number on the row
+
+**Status:** pending
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
@@ -71,6 +79,8 @@
 
 ### Task 2.1: Queue cell shows the setup number
 
+**Status:** pending
+
 - Files: Modify `internal/web/handlers.go`, `internal/web/live_view.go`, `internal/web/templates/queue.html`, Test `internal/web/queue_page_test.go`
 - TDD: no (UI flow test)
 - UI flow: Flow 1, Flow 3, Flow 4
@@ -86,6 +96,8 @@
 - Domain skills: N/A
 
 ### Task 2.2: Printer card shows the same number
+
+**Status:** pending
 
 - Files: Modify `internal/web/printers_next.go`, `internal/web/printers_handler.go`, `internal/web/templates/printers.html`, Test `internal/web/printers_next_test.go`, `internal/web/printers_page_test.go`
 - TDD: no (UI flow test)

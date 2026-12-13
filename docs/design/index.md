@@ -9,4 +9,4 @@
 | [printer-panel](printer-panel/) | complete | all 4 batches; review fix `cc344a0` |
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |
 | [home-assistant-plugs](home-assistant-plugs/) | complete | all 2 batches; review fixes `6c14cb7`, `c6df747` |
-| [assignment-sequence](assignment-sequence/) | design | not started |
+| [assignment-sequence](assignment-sequence/) | in progress | Batch 1 of 2 — task 1.1 in progress |
