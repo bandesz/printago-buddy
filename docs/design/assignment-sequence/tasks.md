@@ -20,7 +20,7 @@
 
 ### Task 1.1: Plate tags do not block the plan
 
-**Status:** in progress
+**Status:** done — `6dcab86`
 
 - Files: Modify `internal/smartqueue/plan.go`, `internal/smartqueue/scheduler.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
@@ -40,7 +40,7 @@
 
 ### Task 1.2: Prefer a matching plate when printers are equal
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
