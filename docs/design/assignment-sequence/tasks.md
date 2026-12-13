@@ -40,7 +40,7 @@
 
 ### Task 1.2: Prefer a matching plate when printers are equal
 
-**Status:** in progress
+**Status:** done — `5e23732`
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
@@ -58,7 +58,7 @@
 
 ### Task 1.3: Store the setup number on the row
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
