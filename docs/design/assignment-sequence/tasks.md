@@ -6,8 +6,8 @@
 |---|---|
 | Flow 1 | `TestQueueAssignmentOrder` and `TestPrintersPageAssignmentOrder` |
 | Flow 2 | `TestBuildPlanPinsPlateOnlyPair` via the assigned row; reservation timing stays covered by smart-queue-reconcile |
-| Flow 3 | `TestBuildPlanOrderPrioritizedBeforeOlder` and `TestQueueAssignmentOrder` |
-| Flow 4 | `TestBuildPlanOrderSkipsUnassigned` and `TestQueueAssignmentOrder` |
+| Flow 3 | `TestBuildPlanOrder` (`prioritized before older`) and `TestQueueAssignmentOrder` |
+| Flow 4 | `TestBuildPlanOrder` (`skips unassigned`) and `TestQueueAssignmentOrder` |
 | Flow 5 | `TestBuildPlanPrefersMatchingPlate` and `TestPrintersPageAssignmentOrder` |
 | Flow 6 | `TestBuildPlanPlateDoesNotTakeOnlyPrinter` |
 | Flow 7 | `TestBuildPlanEachJobKeepsItsPlate` |
@@ -58,7 +58,7 @@
 
 ### Task 1.3: Store the setup number on the row
 
-**Status:** in progress
+**Status:** done — `3859804`
 
 - Files: Modify `internal/smartqueue/plan.go`, Test `internal/smartqueue/plan_test.go`
 - TDD: yes
@@ -79,7 +79,7 @@
 
 ### Task 2.1: Queue cell shows the setup number
 
-**Status:** pending
+**Status:** in progress
 
 - Files: Modify `internal/web/handlers.go`, `internal/web/live_view.go`, `internal/web/templates/queue.html`, Test `internal/web/queue_page_test.go`
 - TDD: no (UI flow test)
