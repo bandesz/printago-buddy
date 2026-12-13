@@ -304,8 +304,8 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 
 	got := assignmentCells(t, html)
 	want := []string{
-		"Alpha",
-		"printer-blank",
+		`<span id="assignment-order-copy-old">1</span> ` + "\u00b7 Alpha",
+		`<span id="assignment-order-nameless">2</span> ` + "\u00b7 printer-blank",
 		"No compatible printer",
 		"Part of a merged plate",
 		"Unreadable job age",
@@ -346,6 +346,181 @@ func TestQueuePageNilSnapshotShowsCalculating(t *testing.T) {
 	}
 	if strings.Contains(got[0], "...") {
 		t.Fatal("calculating text uses three dots, want …")
+	}
+}
+
+func TestQueueAssignmentOrder(t *testing.T) {
+	copyLate := sharedCopy("copy-late", time.Hour)
+	copyEarly := sharedCopy("copy-early", 2*time.Hour)
+	twinLate := distinctCopy("twin-late", time.Hour, "Plate 9")
+	twinEarly := distinctCopy("twin-early", 2*time.Hour, "Plate 9")
+	parent := "parent-plate"
+	now := time.Now().UTC().Format(time.RFC3339)
+	api := &recordingClient{jobs: []printago.PrintJob{
+		{ID: "job-alpha", PartName: "Named", Priority: 100, CreatedAt: now},
+		{ID: "job-blank", PartName: "Blank", Priority: 100, CreatedAt: now},
+		copyLate,
+		copyEarly,
+		twinLate,
+		twinEarly,
+		{ID: "job-wait", PartName: "Wait", Priority: 100, CreatedAt: now},
+		{ID: "job-none", PartName: "None", Priority: 100, CreatedAt: now},
+		{ID: "job-child", PartName: "Child", Priority: 100, ParentJobID: &parent, CreatedAt: now},
+		{ID: "job-clock", PartName: "Clock", Priority: 100, CreatedAt: "not-a-time"},
+	}}
+	rows := map[string]smartqueue.Row{
+		"job-alpha":  {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1},
+		"job-blank":  {PrinterID: "printer-blank", Status: smartqueue.StatusAssigned, Order: 1},
+		"copy-late":  {PrinterID: "p-beta", PrinterName: "Beta", Status: smartqueue.StatusAssigned, Order: 2},
+		"copy-early": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1},
+		"twin-late":  {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 2},
+		"twin-early": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1},
+		"job-wait":   {Status: smartqueue.StatusWaiting},
+		"job-none":   {Status: smartqueue.StatusIncompatible},
+		"job-child":  {Status: smartqueue.StatusMerged},
+		"job-clock":  {Status: smartqueue.StatusUnreadable},
+	}
+
+	off := renderQueue(t, newBannerServer(t, api, &smartqueue.Plan{Rows: rows}))
+	assertAssignmentText(t, off, "job-alpha", "1 \u00b7 Alpha")
+	if got := spanText(t, off, "assignment-order-job-alpha"); got != "1" {
+		t.Fatalf("#assignment-order-job-alpha = %q, want 1", got)
+	}
+	assertAssignmentText(t, off, "job-blank", "1 \u00b7 printer-blank")
+	if got := spanText(t, off, "assignment-order-job-blank"); got != "1" {
+		t.Fatalf("#assignment-order-job-blank = %q, want 1", got)
+	}
+
+	group := assignmentCell(t, off, "copy-late")
+	earlyAt := strings.Index(group, `id="assignment-order-copy-early"`)
+	lateAt := strings.Index(group, `id="assignment-order-copy-late"`)
+	if earlyAt < 0 || lateAt < earlyAt {
+		t.Fatalf("grouped assignment = %s, want order 1 then order 2", group)
+	}
+	if spanText(t, group, "assignment-order-copy-early") != "1" || spanText(t, group, "assignment-order-copy-late") != "2" {
+		t.Fatalf("grouped spans = %s, want 1 then 2", group)
+	}
+	text := visibleText(group)
+	alphaAt := strings.Index(text, "1 \u00b7 Alpha")
+	betaAt := strings.Index(text, "2 \u00b7 Beta")
+	if alphaAt < 0 || betaAt < alphaAt {
+		t.Fatalf("grouped text = %q, want 1 · Alpha before 2 · Beta", text)
+	}
+	twins := assignmentCell(t, off, "twin-late")
+	firstTwin := strings.Index(twins, `id="assignment-order-twin-early"`)
+	secondTwin := strings.Index(twins, `id="assignment-order-twin-late"`)
+	if firstTwin < 0 || secondTwin < firstTwin {
+		t.Fatalf("same-printer lines = %s, want both copies with order 1 first", twins)
+	}
+	twinText := visibleText(twins)
+	if strings.Count(twinText, "\u00b7 Alpha") != 2 || strings.Index(twinText, "1 \u00b7 Alpha") > strings.Index(twinText, "2 \u00b7 Alpha") {
+		t.Fatalf("same-printer text = %q, want 1 · Alpha then 2 · Alpha", twinText)
+	}
+
+	for _, tc := range []struct{ id, want string }{
+		{"job-wait", "Waiting for a printer"},
+		{"job-none", "No compatible printer"},
+		{"job-child", "Part of a merged plate"},
+		{"job-clock", "Unreadable job age"},
+	} {
+		cell := assignmentCell(t, off, tc.id)
+		if visibleText(cell) != tc.want || strings.Contains(cell, `id="assignment-order-`) {
+			t.Fatalf("%s cell = %s, want %q with no setup number", tc.id, cell, tc.want)
+		}
+	}
+
+	if !strings.Contains(off, "Best Matching Printers") {
+		t.Fatalf("best-matching printers column missing while the plan is off:\n%s", off)
+	}
+	on := renderQueue(t, newBannerServer(t, api, &smartqueue.Plan{Enabled: true, Rows: rows}))
+	if strings.Contains(on, "Best Matching Printers") || strings.Contains(on, `class="printer-list"`) {
+		t.Fatalf("best-matching printers column present while smart queue is on:\n%s", on)
+	}
+	assertAssignmentText(t, on, "job-alpha", "1 \u00b7 Alpha")
+}
+
+func TestQueuePlanErrorKeepsAssignment(t *testing.T) {
+	api := &recordingClient{jobs: []printago.PrintJob{sharedCopy("job-kept", time.Hour)}}
+	plan := &smartqueue.Plan{
+		Err: "reservations failed",
+		Rows: map[string]smartqueue.Row{
+			"job-kept": {PrinterID: "p-alpha", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1},
+		},
+	}
+	html := renderQueue(t, newBannerServer(t, api, plan))
+	assertAssignmentText(t, html, "job-kept", "1 \u00b7 Alpha")
+	if got := spanText(t, html, "assignment-order-job-kept"); got != "1" {
+		t.Fatalf("#assignment-order-job-kept = %q, want 1", got)
+	}
+	assertBannerTexts(t, html, plan.Err)
+
+	blank := renderQueue(t, newBannerServer(t, api, nil))
+	assertAssignmentText(t, blank, "job-kept", "Calculating…")
+	if strings.Contains(blank, `id="assignment-order-`) {
+		t.Fatalf("nil plan rendered a setup number:\n%s", blank)
+	}
+}
+
+func assignmentCell(t *testing.T, page, jobID string) string {
+	t.Helper()
+	marker := `id="job-` + jobID + `"`
+	i := strings.Index(page, marker)
+	if i < 0 {
+		t.Fatalf("%s missing:\n%s", marker, page)
+	}
+	start := strings.LastIndex(page[:i], "<tr")
+	if start < 0 {
+		t.Fatalf("%s is not in a row:\n%s", marker, page)
+	}
+	end := strings.Index(page[start:], "</tr>")
+	if end < 0 {
+		t.Fatalf("%s row is not closed:\n%s", marker, page)
+	}
+	cells := assignmentCells(t, page[start:start+end])
+	if len(cells) != 1 {
+		t.Fatalf("job %s assignment cells = %#v", jobID, cells)
+	}
+	return cells[0]
+}
+
+func spanText(t *testing.T, html, id string) string {
+	t.Helper()
+	open := `<span id="` + id + `">`
+	i := strings.Index(html, open)
+	if i < 0 {
+		t.Fatalf("%s missing:\n%s", id, html)
+	}
+	rest := html[i+len(open):]
+	end := strings.Index(rest, "</span>")
+	if end < 0 {
+		t.Fatalf("%s is not closed:\n%s", id, html)
+	}
+	return rest[:end]
+}
+
+func visibleText(html string) string {
+	var b strings.Builder
+	for {
+		start := strings.Index(html, "<")
+		if start < 0 {
+			b.WriteString(html)
+			break
+		}
+		b.WriteString(html[:start])
+		end := strings.Index(html[start:], ">")
+		if end < 0 {
+			b.WriteString(html[start:])
+			break
+		}
+		html = html[start+end+1:]
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func assertAssignmentText(t *testing.T, page, jobID, want string) {
+	t.Helper()
+	if got := visibleText(assignmentCell(t, page, jobID)); got != want {
+		t.Fatalf("job %s assignment = %q, want %q", jobID, got, want)
 	}
 }
 
@@ -1355,7 +1530,7 @@ const (
 
 func TestPrioritizeInline(t *testing.T) {
 	api, sched, srv := prioritizeInlineFixture(t)
-	if assignmentLabel(sched.Snapshot(), inlineOldID) != "Alpha" ||
+	if assignmentLabel(sched.Snapshot(), inlineOldID) != "1 \u00b7 Alpha" ||
 		assignmentLabel(sched.Snapshot(), inlineYoungID) != "Waiting for a printer" {
 		t.Fatalf("pre-click plan = %#v", sched.Snapshot().Rows)
 	}
@@ -1371,16 +1546,16 @@ func TestPrioritizeInline(t *testing.T) {
 	rec := postInline(t, srv, "/prioritize-job", url.Values{"id": {inlineYoungID}})
 	assertNoContent(t, rec)
 	got := awaitSettled(t, frames)
-	assertJobFrame(t, got, inlineYoungID, "normal", "Alpha")
+	assertJobFrame(t, got, inlineYoungID, "normal", `<span id="assignment-order-`+inlineYoungID+`">1</span> `+"\u00b7 Alpha")
 	assertJobFrame(t, got, inlineOldID, "normal", "Waiting for a printer")
 	for _, msg := range got {
 		if msg.ID == inlineLowID && msg.Section == "normal" {
 			t.Fatalf("low job moved to normal: %+v", msg)
 		}
 	}
-	if assignmentLabel(sched.Snapshot(), inlineYoungID) != "Alpha" ||
+	if assignmentLabel(sched.Snapshot(), inlineYoungID) != "1 \u00b7 Alpha" ||
 		assignmentLabel(sched.Snapshot(), inlineOldID) != "Waiting for a printer" ||
-		assignmentLabel(sched.Snapshot(), inlineLowID) == "Alpha" {
+		strings.Contains(assignmentLabel(sched.Snapshot(), inlineLowID), "Alpha") {
 		t.Fatalf("plan = %#v", sched.Snapshot().Rows)
 	}
 	if moved := api.movedIDs(); len(moved) != 1 || moved[0] != inlineYoungID {
@@ -1810,7 +1985,7 @@ func TestSmartQueueInline(t *testing.T) {
 
 		rec := postInline(t, srv, "/smart-queue", url.Values{"enabled": {"on"}})
 		assertNoContent(t, rec)
-		onHTML := awaitHTML(t, frames, "Smart queue: On", ">Prioritize<", `class="assignment">Alpha`)
+		onHTML := awaitHTML(t, frames, "Smart queue: On", ">Prioritize<", `class="assignment"><span id="assignment-order-copy-old">1</span> `+"\u00b7 Alpha")
 		if strings.Contains(onHTML, "Best Matching Printers") || strings.Contains(onHTML, `class="printer-list"`) {
 			t.Fatalf("best-matching column still present:\n%s", onHTML)
 		}
@@ -1830,7 +2005,13 @@ func TestSmartQueueInline(t *testing.T) {
 			t.Fatalf("assignment column missing:\n%s", offHTML)
 		}
 		got := assignmentCells(t, offHTML)
-		want := []string{"Alpha", "printer-blank", "No compatible printer", "Part of a merged plate", "Unreadable job age"}
+		want := []string{
+			`<span id="assignment-order-copy-old">1</span> ` + "\u00b7 Alpha",
+			`<span id="assignment-order-nameless">2</span> ` + "\u00b7 printer-blank",
+			"No compatible printer",
+			"Part of a merged plate",
+			"Unreadable job age",
+		}
 		if strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("assignment cells = %#v, want %#v\n%s", got, want, offHTML)
 		}

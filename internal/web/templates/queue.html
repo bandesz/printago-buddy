@@ -177,6 +177,8 @@
 {{end}}
 </div>{{end}}
 
+{{define "assignment-line"}}{{if gt .Order 0}}<span id="assignment-order-{{.JobID}}">{{.Order}}</span> · {{.Name}}{{else}}{{.Name}}{{end}}{{end}}
+
 {{define "queue-job-row"}}<tr id="job-{{.Job.ID}}">
     <td>
         <div class="job-cell">
@@ -195,7 +197,7 @@
         </div>
     </td>
     <td>{{template "materials" .JobMaterials}}</td>
-    <td class="assignment">{{if gt (len .AssignedPrinters) 1}}<div class="assignment-list">{{range .AssignedPrinters}}<div>{{.}}</div>{{end}}</div>{{else}}{{.Assignment}}{{end}}</td>
+    <td class="assignment">{{if gt (len .AssignedLines) 1}}<div class="assignment-list">{{range .AssignedLines}}<div>{{template "assignment-line" .}}</div>{{end}}</div>{{else if .AssignedLines}}{{template "assignment-line" (index .AssignedLines 0)}}{{else}}{{.Assignment}}{{end}}</td>
     {{if not .SmartQueueOn}}
     <td>
         <div class="printer-list">

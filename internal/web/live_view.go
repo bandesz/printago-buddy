@@ -22,21 +22,30 @@ type liveSnapshotData struct {
 }
 
 // queueJobRowData is one job row. SmartQueueOn hides the best-matching cell.
-// Count is how many identical copies this row stands for. AssignedPrinters is
-// set when more than one of those copies is assigned, one name per printer.
+// Count is how many identical copies this row stands for. AssignedLines lists
+// each assigned copy. A single line is the cell text. Several lines are a list.
 type queueJobRowData struct {
-	Job              printago.PrintJob
-	Count            int
-	JobMaterials     []JobMaterial
-	Printers         []PrinterCandidate
-	Assignment       string
-	AssignedPrinters []string
-	SmartQueueOn     bool
+	Job           printago.PrintJob
+	Count         int
+	JobMaterials  []JobMaterial
+	Printers      []PrinterCandidate
+	Assignment    string
+	AssignedLines []AssignmentLine
+	SmartQueueOn  bool
+}
+
+// AssignmentLine is one assigned copy inside a collapsed queue row.
+type AssignmentLine struct {
+	JobID string
+	Order int
+	Name  string
 }
 
 // queuedJob is one pending job before identical copies are collapsed.
 type queuedJob struct {
 	section string
+	order   int
+	name    string
 	data    queueJobRowData
 }
 
@@ -130,8 +139,11 @@ func (s *Server) queueSuccess(
 			section = "low"
 		}
 		jobAssignments := assignments[job.ID]
+		name, order := assignedTarget(plan, job.ID)
 		pending = append(pending, queuedJob{
 			section: section,
+			order:   order,
+			name:    name,
 			data: queueJobRowData{
 				Job:          job,
 				JobMaterials: JobFilaments(job, jobAssignments, variantsByID, materialsByID),
@@ -197,7 +209,7 @@ func (s *Server) renderTemplate(name string, data any) string {
 
 // assignmentNotes collects the assignment lines for one collapsed quantity.
 type assignmentNotes struct {
-	printers     []string
+	lines        []AssignmentLine
 	seen         map[string]struct{}
 	calculating  bool
 	waiting      bool
@@ -217,12 +229,12 @@ func groupIdenticalJobs(jobs []queuedJob) []queuedJob {
 		key := job.section + "\x00" + jobIdentity(job.data.Job, job.data.JobMaterials)
 		if i, ok := indexByKey[key]; ok {
 			grouped[i].data.Count++
-			noteAssignment(notes[i], job.data.Assignment)
+			noteAssignment(notes[i], job)
 			continue
 		}
 		job.data.Count = 1
 		note := &assignmentNotes{seen: map[string]struct{}{}}
-		noteAssignment(note, job.data.Assignment)
+		noteAssignment(note, job)
 		indexByKey[key] = len(grouped)
 		grouped = append(grouped, job)
 		notes = append(notes, note)
@@ -272,7 +284,8 @@ func jobIdentity(job printago.PrintJob, materials []JobMaterial) string {
 	return b.String()
 }
 
-func noteAssignment(notes *assignmentNotes, label string) {
+func noteAssignment(notes *assignmentNotes, job queuedJob) {
+	label := job.data.Assignment
 	switch label {
 	case "Calculating…":
 		notes.calculating = true
@@ -292,17 +305,22 @@ func noteAssignment(notes *assignmentNotes, label string) {
 			return
 		}
 		notes.seen[label] = struct{}{}
-		notes.printers = append(notes.printers, label)
+		notes.lines = append(notes.lines, AssignmentLine{
+			JobID: job.data.Job.ID,
+			Order: job.order,
+			Name:  job.name,
+		})
 	}
 }
 
 func applyAssignment(data *queueJobRowData, notes *assignmentNotes) {
+	sort.SliceStable(notes.lines, func(i, j int) bool {
+		return notes.lines[i].Order < notes.lines[j].Order
+	})
 	switch {
-	case len(notes.printers) > 1:
-		data.AssignedPrinters = notes.printers
+	case len(notes.lines) > 0:
+		data.AssignedLines = notes.lines
 		data.Assignment = ""
-	case len(notes.printers) == 1:
-		data.Assignment = notes.printers[0]
 	case notes.calculating:
 		data.Assignment = "Calculating…"
 	case notes.waiting:

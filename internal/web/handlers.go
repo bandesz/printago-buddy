@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
@@ -219,10 +220,11 @@ func assignmentLabel(plan *smartqueue.Plan, jobID string) string {
 	}
 	switch row.Status {
 	case smartqueue.StatusAssigned:
-		if row.PrinterName != "" {
-			return row.PrinterName
+		name := printerLabel(row)
+		if row.Order > 0 {
+			return fmt.Sprintf("%d \u00b7 %s", row.Order, name)
 		}
-		return row.PrinterID
+		return name
 	case smartqueue.StatusWaiting:
 		return "Waiting for a printer"
 	case smartqueue.StatusIncompatible:
@@ -234,6 +236,25 @@ func assignmentLabel(plan *smartqueue.Plan, jobID string) string {
 	default:
 		return "Calculating…"
 	}
+}
+
+func printerLabel(row smartqueue.Row) string {
+	if row.PrinterName != "" {
+		return row.PrinterName
+	}
+	return row.PrinterID
+}
+
+// assignedTarget is the printer name and setup number for an assigned row.
+func assignedTarget(plan *smartqueue.Plan, jobID string) (name string, order int) {
+	if plan == nil {
+		return "", 0
+	}
+	row, ok := plan.Rows[jobID]
+	if !ok || row.Status != smartqueue.StatusAssigned {
+		return "", 0
+	}
+	return printerLabel(row), row.Order
 }
 
 // validJobID matches the Printago job ID format: 24 lowercase hex characters.
