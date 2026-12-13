@@ -159,7 +159,7 @@ func TestReadyRefresh(t *testing.T) {
 		entered := make(chan struct{})
 		var blockNext atomic.Bool
 		blockNext.Store(true)
-		api.setGroupHook(func(context.Context) {
+		api.setActiveHook(func(context.Context) {
 			if !blockNext.CompareAndSwap(true, false) {
 				return
 			}
@@ -175,7 +175,7 @@ func TestReadyRefresh(t *testing.T) {
 		select {
 		case <-entered:
 		case <-time.After(2 * time.Second):
-			t.Fatal("older refresh did not reach group matching")
+			t.Fatal("older refresh did not reach active jobs")
 		}
 
 		postPrinterReadyOK(t, fx)
@@ -187,9 +187,7 @@ func TestReadyRefresh(t *testing.T) {
 		if strings.Contains(got[0].HTML, "Failed to match print jobs") {
 			t.Fatalf("ready refresh published an aborted match:\n%s", got[0].HTML)
 		}
-		if calls := groupMatchingCalls(api); calls != 2 {
-			t.Fatalf("group-matching calls = %d, want the opening read and the ready-post refresh", calls)
-		}
+		assertNoGroupMatching(t, api)
 
 		releaseOnce.Do(func() { close(release) })
 		select {
@@ -206,7 +204,7 @@ func TestReadyRefresh(t *testing.T) {
 		fx.hub.mu.Unlock()
 		assertReadyToggle(t, html, readyToggleID, true)
 
-		api.setGroupHook(nil)
+		api.setActiveHook(nil)
 		api.printersErr = errors.New("disk full")
 		kept := fx.hub.server.BuildPrintersView(context.Background())
 		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") {
@@ -279,7 +277,7 @@ func TestReadyRefresh(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		ctx = context.WithValue(ctx, readyConfirmKey{}, gen)
-		api.setGroupHook(func(context.Context) { cancel() })
+		api.setActiveHook(func(context.Context) { cancel() })
 
 		fx.hub.Refresh(ctx)
 		got := awaitFrames(t, frames)
@@ -291,7 +289,7 @@ func TestReadyRefresh(t *testing.T) {
 		}
 		assertReadyToggle(t, got[0].HTML, readyToggleID, true)
 
-		api.setGroupHook(nil)
+		api.setActiveHook(nil)
 		api.printersErr = errors.New("disk full")
 		kept := fx.hub.server.BuildPrintersView(context.Background())
 		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") || !strings.Contains(kept.HTML, "checked") {
@@ -299,16 +297,6 @@ func TestReadyRefresh(t *testing.T) {
 		}
 		assertReadyToggle(t, articleByID(t, kept.HTML, "printer-"+readyToggleID), readyToggleID, true)
 	})
-}
-
-func groupMatchingCalls(api *viewClient) int {
-	n := 0
-	for _, call := range api.callList() {
-		if call == "group-matching" {
-			n++
-		}
-	}
-	return n
 }
 
 func TestPrintersLiveUpsertAndRemove(t *testing.T) {

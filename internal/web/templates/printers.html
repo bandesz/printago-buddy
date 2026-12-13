@@ -2,6 +2,7 @@
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
 {{if eq .Badge "Waiting"}}<div class="next-label">Next</div>{{end}}
+{{if gt .Order 0}}<span id="assignment-order-{{.ID}}" class="assignment-order">{{.Order}}</span>{{end}}
 </div>
 {{end}}
 
@@ -102,6 +103,12 @@
     .thumbnail-wrap .job-thumbnail-placeholder { margin: 0; }
     .next-label {
         position: absolute; top: 6px; left: 6px;
+        background: rgba(15, 23, 42, 0.82); color: #fff;
+        font-size: 11px; font-weight: 700; line-height: 1.2;
+        padding: 2px 6px; border-radius: 4px; pointer-events: none;
+    }
+    .assignment-order {
+        position: absolute; top: 6px; right: 6px;
         background: rgba(15, 23, 42, 0.82); color: #fff;
         font-size: 11px; font-weight: 700; line-height: 1.2;
         padding: 2px 6px; border-radius: 4px; pointer-events: none;

@@ -24,23 +24,8 @@ func activeJob(id, status, printerID, started string) printago.PrintJob {
 	return job
 }
 
-func matchedGroup(jobID string, printerIDs ...string) smartqueue.PlanGroup {
-	verdicts := make([]smartqueue.Verdict, len(printerIDs))
-	for i, id := range printerIDs {
-		verdicts[i] = smartqueue.Verdict{PrinterID: id, Matched: true}
-	}
-	return smartqueue.PlanGroup{MemberIDs: []string{jobID}, Verdicts: verdicts}
-}
-
-func refusedGroup(jobID string, edged, refused []string) smartqueue.PlanGroup {
-	verdicts := make([]smartqueue.Verdict, 0, len(edged)+len(refused))
-	for _, id := range edged {
-		verdicts = append(verdicts, smartqueue.Verdict{PrinterID: id, Matched: true})
-	}
-	for _, id := range refused {
-		verdicts = append(verdicts, smartqueue.Verdict{PrinterID: id, FirstFailedCheck: "material-match"})
-	}
-	return smartqueue.PlanGroup{MemberIDs: []string{jobID}, Verdicts: verdicts}
+func assigned(printerID string) smartqueue.Row {
+	return smartqueue.Row{PrinterID: printerID, Status: smartqueue.StatusAssigned}
 }
 
 func assertCurrentID(t *testing.T, got *printago.PrintJob, wantID string) {
@@ -77,21 +62,22 @@ func TestNextJobsSkipsLowPriorityWhenTheQueueIsOff(t *testing.T) {
 	low := pendingJob("low", 1)
 	low.Priority = smartqueue.LowPriority
 	pending := []printago.PrintJob{low}
-	groups := []smartqueue.PlanGroup{matchedGroup("low", "p1")}
 	plan := &smartqueue.Plan{
 		Enabled: true,
-		Rows: map[string]smartqueue.Row{
-			"low": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
-		},
+		Rows:    map[string]smartqueue.Row{"low": assigned("p1")},
 	}
+	disabled := &smartqueue.Plan{Rows: map[string]smartqueue.Row{"low": assigned("p1")}}
 
-	if got := web.NextJobs(printers, pending, nil, plan, groups, false); len(got) != 0 {
-		t.Fatalf("plan path = %+v, want no next job", got)
+	if got := web.NextJobs(printers, pending, nil, plan, false); len(got) != 0 {
+		t.Fatalf("enabled plan = %+v, want no next job", got)
 	}
-	if got := web.NextJobs(printers, pending, nil, nil, groups, false); len(got) != 0 {
-		t.Fatalf("preview path = %+v, want no next job", got)
+	if got := web.NextJobs(printers, pending, nil, disabled, false); len(got) != 0 {
+		t.Fatalf("disabled plan = %+v, want no next job", got)
 	}
-	got := web.NextJobs(printers, pending, nil, nil, groups, true)
+	if got := web.NextJobs(printers, pending, nil, nil, true); len(got) != 0 {
+		t.Fatalf("nil plan = %+v, want no next job", got)
+	}
+	got := web.NextJobs(printers, pending, nil, disabled, true)
 	assertNext(t, got, "p1", "low")
 }
 
@@ -222,20 +208,16 @@ func TestCurrentJobTieBreak(t *testing.T) {
 	})
 }
 
-func TestNextJobsNilPlanUsesPreview(t *testing.T) {
+func TestNextJobsNilPlanAssignsNothing(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1"), onlinePrinter("p2")}
 	pending := []printago.PrintJob{pendingJob("late", 10), pendingJob("early", 1)}
-	groups := []smartqueue.PlanGroup{
-		matchedGroup("early", "p1", "p2"),
-		matchedGroup("late", "p1", "p2"),
-	}
 
-	got := web.NextJobs(printers, pending, nil, nil, groups, true)
+	got := web.NextJobs(printers, pending, nil, nil, true)
 
-	assertNext(t, got, "p1", "early")
-	assertNext(t, got, "p2", "early")
-	if len(got) != 2 {
-		t.Errorf("len(NextJobs()) = %d, want 2", len(got))
+	assertNoNext(t, got, "p1")
+	assertNoNext(t, got, "p2")
+	if len(got) != 0 {
+		t.Errorf("len(NextJobs()) = %d, want 0", len(got))
 	}
 }
 
@@ -246,12 +228,11 @@ func TestNextJobsEnabledPlanWithErrorUsesRows(t *testing.T) {
 		Enabled: true,
 		Err:     "match failed",
 		Rows: map[string]smartqueue.Row{
-			"assigned": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
+			"assigned": assigned("p1"),
 		},
 	}
-	groups := []smartqueue.PlanGroup{matchedGroup("preview", "p1", "p2")}
 
-	got := web.NextJobs(printers, pending, nil, plan, groups, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
 	assertNext(t, got, "p1", "assigned")
 	assertNoNext(t, got, "p2")
@@ -276,14 +257,14 @@ func TestNextJobsEnabledPlanAssignsIdleOnlinePrinter(t *testing.T) {
 	plan := &smartqueue.Plan{
 		Enabled: true,
 		Rows: map[string]smartqueue.Row{
-			"job-idle":    {PrinterID: "idle", Status: smartqueue.StatusAssigned},
-			"job-off":     {PrinterID: "offline", Status: smartqueue.StatusAssigned},
-			"job-busy":    {PrinterID: "busy", Status: smartqueue.StatusAssigned},
-			"job-missing": {PrinterID: "missing", Status: smartqueue.StatusAssigned},
+			"job-idle":    assigned("idle"),
+			"job-off":     assigned("offline"),
+			"job-busy":    assigned("busy"),
+			"job-missing": assigned("missing"),
 		},
 	}
 
-	got := web.NextJobs(printers, pending, active, plan, nil, true)
+	got := web.NextJobs(printers, pending, active, plan, true)
 
 	assertNext(t, got, "idle", "job-idle")
 	assertNoNext(t, got, "offline")
@@ -300,16 +281,13 @@ func TestNextJobsEnabledPlanOmitsPrinterWithoutAssignedRow(t *testing.T) {
 	plan := &smartqueue.Plan{
 		Enabled: true,
 		Rows: map[string]smartqueue.Row{
-			"job-1": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
+			"job-1": assigned("p1"),
 			"job-2": {PrinterID: "p2", Status: smartqueue.StatusWaiting},
-			"ghost": {PrinterID: "p3", Status: smartqueue.StatusAssigned},
+			"ghost": assigned("p3"),
 		},
 	}
 
-	got := web.NextJobs(printers, pending, nil, plan, []smartqueue.PlanGroup{
-		matchedGroup("job-1", "p1", "p2", "p3"),
-		matchedGroup("job-2", "p1", "p2", "p3"),
-	}, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
 	assertNext(t, got, "p1", "job-1")
 	assertNoNext(t, got, "p2")
@@ -326,12 +304,12 @@ func TestNextJobsEnabledPlanKeepsLowerQueueOrder(t *testing.T) {
 		plan := &smartqueue.Plan{
 			Enabled: true,
 			Rows: map[string]smartqueue.Row{
-				"job-a": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
-				"job-z": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
+				"job-a": assigned("p1"),
+				"job-z": assigned("p1"),
 			},
 		}
 
-		got := web.NextJobs(printers, pending, nil, plan, nil, true)
+		got := web.NextJobs(printers, pending, nil, plan, true)
 
 		assertNext(t, got, "p1", "job-z")
 		if len(got) != 1 {
@@ -345,90 +323,52 @@ func TestNextJobsEnabledPlanKeepsLowerQueueOrder(t *testing.T) {
 		plan := &smartqueue.Plan{
 			Enabled: true,
 			Rows: map[string]smartqueue.Row{
-				"job-b": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
-				"job-a": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
+				"job-b": assigned("p1"),
+				"job-a": assigned("p1"),
 			},
 		}
 
-		got := web.NextJobs(printers, pending, nil, plan, nil, true)
+		got := web.NextJobs(printers, pending, nil, plan, true)
 
 		assertNext(t, got, "p1", "job-a")
 	})
 }
 
-func TestNextJobsDisabledPlanSharesEarliestJob(t *testing.T) {
+func TestNextJobsDisabledPlanAssignsEachRow(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1"), onlinePrinter("p2")}
 	pending := []printago.PrintJob{pendingJob("late", 10), pendingJob("early", 1)}
-	groups := []smartqueue.PlanGroup{
-		matchedGroup("early", "p1", "p2"),
-		matchedGroup("late", "p1", "p2"),
-	}
 	plan := &smartqueue.Plan{
 		Enabled: false,
 		Rows: map[string]smartqueue.Row{
-			"late": {PrinterID: "p1", Status: smartqueue.StatusAssigned},
+			"late":  assigned("p1"),
+			"early": assigned("p2"),
 		},
 	}
 
-	got := web.NextJobs(printers, pending, nil, plan, groups, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
-	assertNext(t, got, "p1", "early")
+	assertNext(t, got, "p1", "late")
 	assertNext(t, got, "p2", "early")
 	if len(got) != 2 {
 		t.Errorf("len(NextJobs()) = %d, want 2", len(got))
 	}
 }
 
-func TestNextJobsDisabledPlanPrinterIDEdge(t *testing.T) {
+func TestNextJobsDisabledPlanUsesAssignedPrinter(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1"), onlinePrinter("p2")}
 	pending := []printago.PrintJob{pendingJob("job-1", 1)}
-	group := smartqueue.PlanGroup{
-		MemberIDs: []string{"job-1"},
-		Verdicts: []smartqueue.Verdict{
-			{PrinterID: "p1", FirstFailedCheck: "tags-match"},
-			{PrinterID: "p2", FirstFailedCheck: "material-match"},
-		},
-		Checks: map[string][]smartqueue.Check{
-			"p1": {{
-				Code:   "tags-match",
-				Passed: false,
-				Comparisons: []smartqueue.Comparison{{
-					Key:         "printer.id",
-					Requirement: "reserved",
-					Matched:     false,
-				}},
-			}},
-		},
-	}
 	plan := &smartqueue.Plan{
 		Enabled: false,
-		Rows: map[string]smartqueue.Row{
-			"job-1": {PrinterID: "p2", Status: smartqueue.StatusAssigned},
-		},
+		Rows:    map[string]smartqueue.Row{"job-1": assigned("p2")},
 	}
 
-	got := web.NextJobs(printers, pending, nil, plan, []smartqueue.PlanGroup{group}, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
-	assertNext(t, got, "p1", "job-1")
-	assertNoNext(t, got, "p2")
+	assertNext(t, got, "p2", "job-1")
+	assertNoNext(t, got, "p1")
 	if len(got) != 1 {
 		t.Errorf("len(NextJobs()) = %d, want 1", len(got))
 	}
-}
-
-func TestNextJobsLaterJobFillsPrinterWithoutEarlierEdge(t *testing.T) {
-	printers := []printago.Printer{onlinePrinter("p1"), onlinePrinter("p2")}
-	pending := []printago.PrintJob{pendingJob("late", 5), pendingJob("early", 1)}
-	groups := []smartqueue.PlanGroup{
-		refusedGroup("early", []string{"p1"}, []string{"p2"}),
-		matchedGroup("late", "p2"),
-	}
-	plan := &smartqueue.Plan{Enabled: false}
-
-	got := web.NextJobs(printers, pending, nil, plan, groups, true)
-
-	assertNext(t, got, "p1", "early")
-	assertNext(t, got, "p2", "late")
 }
 
 func TestNextJobsSkipsParentJob(t *testing.T) {
@@ -442,13 +382,13 @@ func TestNextJobsSkipsParentJob(t *testing.T) {
 		plan := &smartqueue.Plan{
 			Enabled: true,
 			Rows: map[string]smartqueue.Row{
-				"child":        {PrinterID: "p1", Status: smartqueue.StatusAssigned},
-				"real":         {PrinterID: "p1", Status: smartqueue.StatusAssigned},
-				"empty-parent": {PrinterID: "p2", Status: smartqueue.StatusAssigned},
+				"child":        assigned("p1"),
+				"real":         assigned("p1"),
+				"empty-parent": assigned("p2"),
 			},
 		}
 
-		got := web.NextJobs(printers, pending, nil, plan, nil, true)
+		got := web.NextJobs(printers, pending, nil, plan, true)
 
 		assertNext(t, got, "p1", "real")
 		assertNext(t, got, "p2", "empty-parent")
@@ -459,14 +399,16 @@ func TestNextJobsSkipsParentJob(t *testing.T) {
 		child.ParentJobID = ptr("plate")
 		printers := []printago.Printer{onlinePrinter("p1"), onlinePrinter("p2")}
 		pending := []printago.PrintJob{child, pendingJob("real", 2)}
-		groups := []smartqueue.PlanGroup{
-			matchedGroup("child", "p1", "p2"),
-			matchedGroup("real", "p1", "p2"),
+		plan := &smartqueue.Plan{
+			Rows: map[string]smartqueue.Row{
+				"child": assigned("p1"),
+				"real":  assigned("p2"),
+			},
 		}
 
-		got := web.NextJobs(printers, pending, nil, &smartqueue.Plan{}, groups, true)
+		got := web.NextJobs(printers, pending, nil, plan, true)
 
-		assertNext(t, got, "p1", "real")
+		assertNoNext(t, got, "p1")
 		assertNext(t, got, "p2", "real")
 	})
 }
@@ -474,24 +416,31 @@ func TestNextJobsSkipsParentJob(t *testing.T) {
 func TestNextJobsDisabledPlanKeepsSmallerJobID(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1")}
 	pending := []printago.PrintJob{pendingJob("job-b", 3), pendingJob("job-a", 3)}
-	groups := []smartqueue.PlanGroup{
-		matchedGroup("job-b", "p1"),
-		matchedGroup("job-a", "p1"),
+	plan := &smartqueue.Plan{
+		Rows: map[string]smartqueue.Row{
+			"job-b": assigned("p1"),
+			"job-a": assigned("p1"),
+		},
 	}
 
-	got := web.NextJobs(printers, pending, nil, &smartqueue.Plan{}, groups, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
 	assertNext(t, got, "p1", "job-a")
 }
 
-func TestNextJobsJobMissingFromGroupsHasNoEdge(t *testing.T) {
+func TestNextJobsMissingPendingJobIsNotShown(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1")}
-	pending := []printago.PrintJob{pendingJob("orphan", 1), pendingJob("later", 2)}
-	groups := []smartqueue.PlanGroup{matchedGroup("later", "p1")}
+	pending := []printago.PrintJob{pendingJob("later", 2)}
+	plan := &smartqueue.Plan{
+		Rows: map[string]smartqueue.Row{
+			"orphan": assigned("p1"),
+			"later":  {PrinterID: "p1", Status: smartqueue.StatusWaiting},
+		},
+	}
 
-	got := web.NextJobs(printers, pending, nil, nil, groups, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
-	assertNext(t, got, "p1", "later")
+	assertNoNext(t, got, "p1")
 }
 
 func TestNextJobsDisabledPlanSkipsOfflineAndBusy(t *testing.T) {
@@ -500,11 +449,21 @@ func TestNextJobsDisabledPlanSkipsOfflineAndBusy(t *testing.T) {
 	busy.PrintingJobID = ptr("current")
 	idle := onlinePrinter("idle")
 	printers := []printago.Printer{offline, busy, idle}
-	pending := []printago.PrintJob{pendingJob("early", 1)}
-	groups := []smartqueue.PlanGroup{matchedGroup("early", "offline", "busy", "idle")}
+	pending := []printago.PrintJob{
+		pendingJob("early", 1),
+		pendingJob("off-job", 2),
+		pendingJob("busy-job", 3),
+	}
 	active := []printago.PrintJob{{ID: "current", Status: "failed"}}
+	plan := &smartqueue.Plan{
+		Rows: map[string]smartqueue.Row{
+			"early":    assigned("idle"),
+			"off-job":  assigned("offline"),
+			"busy-job": assigned("busy"),
+		},
+	}
 
-	got := web.NextJobs(printers, pending, active, nil, groups, true)
+	got := web.NextJobs(printers, pending, active, plan, true)
 
 	assertNext(t, got, "idle", "early")
 	assertNoNext(t, got, "offline")
@@ -514,29 +473,12 @@ func TestNextJobsDisabledPlanSkipsOfflineAndBusy(t *testing.T) {
 	}
 }
 
-func TestNextJobsDisabledPlanUsesPreviewEdges(t *testing.T) {
+func TestNextJobsDisabledPlanShowsAssignedJob(t *testing.T) {
 	printers := []printago.Printer{onlinePrinter("p1")}
 	pending := []printago.PrintJob{pendingJob("job-1", 1)}
-	group := smartqueue.PlanGroup{
-		MemberIDs: []string{"job-1"},
-		Verdicts: []smartqueue.Verdict{{
-			PrinterID:        "p1",
-			FirstFailedCheck: "tags-match",
-		}},
-		Checks: map[string][]smartqueue.Check{
-			"p1": {{
-				Code:   "tags-match",
-				Passed: false,
-				Comparisons: []smartqueue.Comparison{{
-					Key:         "build_plate_textured",
-					Requirement: "build_plate_textured",
-					Matched:     false,
-				}},
-			}},
-		},
-	}
+	plan := &smartqueue.Plan{Rows: map[string]smartqueue.Row{"job-1": assigned("p1")}}
 
-	got := web.NextJobs(printers, pending, nil, nil, []smartqueue.PlanGroup{group}, true)
+	got := web.NextJobs(printers, pending, nil, plan, true)
 
 	assertNext(t, got, "p1", "job-1")
 }

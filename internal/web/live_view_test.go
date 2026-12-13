@@ -592,12 +592,8 @@ type viewClient struct {
 	groupResult  printago.GroupMatchingResult
 	groupErr     error
 	groupScript  []printago.GroupMatchingResult
-	groupIDs     [][]string
-	groupLimit   time.Duration
-	groupLimited bool
 	troubleByID  map[string]printago.MatchingTroubleshootResult
 	troubleErr   error
-	troubleIDs   []string
 	readyErr     error
 	readyCalls   []printerReadyCall
 	pauseErr     error
@@ -612,7 +608,6 @@ type viewClient struct {
 	lightCalls   []chamberLightCall
 	onJobs       func(context.Context)
 	onActive     func(context.Context)
-	onGroup      func(context.Context)
 }
 
 // jobPostCall is one pause, resume, or cancel invocation.
@@ -739,12 +734,6 @@ func (c *viewClient) setJobsHook(fn func(context.Context)) {
 func (c *viewClient) setActiveHook(fn func(context.Context)) {
 	c.mu.Lock()
 	c.onActive = fn
-	c.mu.Unlock()
-}
-
-func (c *viewClient) setGroupHook(fn func(context.Context)) {
-	c.mu.Lock()
-	c.onGroup = fn
 	c.mu.Unlock()
 }
 
@@ -929,23 +918,10 @@ func (c *viewClient) UpdateStoreSettings(context.Context, printago.StoreSettings
 	return nil
 }
 
-func (c *viewClient) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
-	c.mu.Lock()
-	hook := c.onGroup
-	c.mu.Unlock()
-	if hook != nil {
-		hook(ctx)
-	}
+func (c *viewClient) GroupMatching(_ context.Context, _ []string) (printago.GroupMatchingResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "group-matching")
-	c.groupIDs = append(c.groupIDs, append([]string(nil), ids...))
-	if !c.groupLimited {
-		if deadline, ok := ctx.Deadline(); ok {
-			c.groupLimit = time.Until(deadline)
-			c.groupLimited = true
-		}
-	}
 	if len(c.groupScript) > 0 {
 		result := c.groupScript[0]
 		c.groupScript = c.groupScript[1:]
@@ -954,27 +930,10 @@ func (c *viewClient) GroupMatching(ctx context.Context, ids []string) (printago.
 	return c.groupResult, c.groupErr
 }
 
-func (c *viewClient) groupIDCalls() [][]string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([][]string, len(c.groupIDs))
-	for i, ids := range c.groupIDs {
-		out[i] = append([]string(nil), ids...)
-	}
-	return out
-}
-
-func (c *viewClient) groupDeadline() (time.Duration, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.groupLimit, c.groupLimited
-}
-
 func (c *viewClient) MatchingTroubleshoot(_ context.Context, id string) (printago.MatchingTroubleshootResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "troubleshoot")
-	c.troubleIDs = append(c.troubleIDs, id)
 	if c.troubleErr != nil {
 		return printago.MatchingTroubleshootResult{}, c.troubleErr
 	}
@@ -982,12 +941,6 @@ func (c *viewClient) MatchingTroubleshoot(_ context.Context, id string) (printag
 		return printago.MatchingTroubleshootResult{}, nil
 	}
 	return c.troubleByID[id], nil
-}
-
-func (c *viewClient) troubleshootIDCalls() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.troubleIDs...)
 }
 
 func (c *viewClient) RunQueue(context.Context) error {

@@ -979,75 +979,23 @@ func TestPrintersPageMatchError(t *testing.T) {
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-pending", pendingURI, "")}
 		return api
 	}
-	assertMatchBlocks := func(t *testing.T, page, banner string) {
-		t.Helper()
-		assertBannerTexts(t, page, banner)
-		live := outerElementByID(t, page, "printers-live")
-		if !strings.Contains(live, banner) {
-			t.Fatalf("banner is outside #printers-live:\n%s", page)
-		}
-		running := assertRunningBlock(t, page, runID)
-		assertJobThumbnail(t, running, buildURI, "")
-		assertFilamentChip(t, running)
-		idle := assertStatusBlock(t, page, idleID, "unmatched", "#ea580c")
-		assertNoJobPreview(t, idle)
-		if strings.Contains(page, pendingURI) {
-			t.Fatalf("match error showed the pending job:\n%s", page)
-		}
+	api := client()
+	api.groupErr = errors.New("matcher down")
+	api.troubleErr = errors.New("trouble down")
+	api.groupResult = tagsMatchGroup("job-pending", idleID)
+	page := renderPrinters(t, newDisabledPlanServer(t, api))
+	if strings.Contains(page, "Failed to match print jobs") || strings.Contains(page, `class="error"`) {
+		t.Fatalf("printers page built a match banner:\n%s", page)
 	}
-
-	t.Run("group matching", func(t *testing.T) {
-		api := client()
-		api.groupErr = errors.New("matcher down")
-		srv := newDisabledPlanServer(t, api)
-		page := renderPrinters(t, srv)
-		assertMatchBlocks(t, page, "Failed to match print jobs: matcher down")
-		assertGroupCalls(t, api, []string{"job-pending"})
-		again := renderPrinters(t, srv)
-		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
-			t.Fatalf("second view changed the banner or blocks:\n%s", again)
-		}
-		assertGroupCalls(t, api, []string{"job-pending"})
-	})
-
-	t.Run("troubleshoot", func(t *testing.T) {
-		api := client()
-		api.groupResult = tagsMatchGroup("job-pending", idleID)
-		api.troubleErr = errors.New("trouble down")
-		srv := newDisabledPlanServer(t, api)
-		page := renderPrinters(t, srv)
-		assertMatchBlocks(t, page, "Failed to match print jobs: trouble down")
-		assertGroupCalls(t, api, []string{"job-pending"})
-		assertTroubleshootCalls(t, api, "job-pending")
-		again := renderPrinters(t, srv)
-		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
-			t.Fatalf("second view changed the banner or blocks:\n%s", again)
-		}
-		assertGroupCalls(t, api, []string{"job-pending"})
-		assertTroubleshootCalls(t, api, "job-pending")
-	})
-
-	t.Run("truncated page", func(t *testing.T) {
-		api := client()
-		api.groupScript = []printago.GroupMatchingResult{
-			{Truncated: true},
-			{
-				Truncated: true,
-				Groups: []printago.MatchGroup{
-					matchedGroup("job-pending", idleID),
-				},
-			},
-		}
-		srv := newDisabledPlanServer(t, api)
-		page := renderPrinters(t, srv)
-		assertMatchBlocks(t, page, "Failed to match print jobs: group matching truncated")
-		assertGroupCalls(t, api, []string{"job-pending"}, []string{"job-pending"})
-		again := renderPrinters(t, srv)
-		if outerElementByID(t, again, "printers-live") != outerElementByID(t, page, "printers-live") {
-			t.Fatalf("second view changed the banner or blocks:\n%s", again)
-		}
-		assertGroupCalls(t, api, []string{"job-pending"}, []string{"job-pending"})
-	})
+	running := assertRunningBlock(t, page, runID)
+	assertJobThumbnail(t, running, buildURI, "")
+	assertFilamentChip(t, running)
+	idle := assertStatusBlock(t, page, idleID, "unmatched", "#ea580c")
+	assertNoJobPreview(t, idle)
+	if strings.Contains(page, pendingURI) {
+		t.Fatalf("empty plan showed the pending job:\n%s", page)
+	}
+	assertNoGroupMatching(t, api)
 }
 
 func assertDegradedJobPage(t *testing.T, page string) {
@@ -2541,13 +2489,224 @@ func TestPrintersPageErrorOverlay(t *testing.T) {
 	})
 }
 
+func TestPrintersPageAssignmentOrder(t *testing.T) {
+	const (
+		olderURI   = "https://cdn.example/older.png"
+		youngerURI = "https://cdn.example/younger.png"
+	)
+
+	t.Run("switch off shows each assigned job", func(t *testing.T) {
+		api := newAssignedClient(
+			readyPrinter("Alpha", "Alpha", false),
+			readyPrinter("Beta", "Beta", false),
+			readyPrinter("Gamma", "Gamma", false),
+		)
+		api.printers[0].Tags = []string{"build_plate_textured"}
+		child := previewJob("job-child", "https://cdn.example/child.png", 0)
+		parent := "plate"
+		child.ParentJobID = &parent
+		api.jobs = []printago.PrintJob{
+			previewJob("job-young", youngerURI, 2),
+			child,
+			previewJob("job-old", olderURI, 1),
+		}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-old":   assignedRow("Alpha", 1),
+				"job-young": assignedRow("Beta", 2),
+				"job-child": assignedRow("Alpha", 3),
+			},
+		}
+
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+		if strings.Contains(page, `class="error"`) {
+			t.Fatalf("assigned plan rendered a banner:\n%s", page)
+		}
+		alpha := assertStatusBlock(t, page, "Alpha", "ready", "#16a34a")
+		beta := assertStatusBlock(t, page, "Beta", "ready", "#16a34a")
+		gamma := assertStatusBlock(t, page, "Gamma", "unmatched", "#ea580c")
+		assertJobThumbnail(t, alpha, olderURI, "")
+		assertJobThumbnail(t, beta, youngerURI, "")
+		assertNoJobPreview(t, gamma)
+		if strings.Contains(page, "child.png") {
+			t.Fatalf("parented job was shown:\n%s", page)
+		}
+		assertAssignmentChip(t, alpha, "Alpha", "1")
+		assertAssignmentChip(t, beta, "Beta", "2")
+		assertNoAssignmentOrder(t, gamma)
+		assertNextLabel(t, alpha, true)
+		rule := cssRule(t, page, ".assignment-order {")
+		for _, want := range []string{"position: absolute", "top: 6px", "right: 6px"} {
+			if !strings.Contains(rule, want) {
+				t.Fatalf(".assignment-order = %s, want %s", rule, want)
+			}
+		}
+		label := cssRule(t, page, ".next-label {")
+		if !strings.Contains(label, "left: 6px") {
+			t.Fatalf(".next-label = %s, want it to stay top left", label)
+		}
+		assertNoGroupMatching(t, api)
+	})
+
+	t.Run("one job stays on the plate printer", func(t *testing.T) {
+		const uri = "https://cdn.example/only.png"
+		api := newAssignedClient(
+			readyPrinter("Alpha", "Alpha", true),
+			readyPrinter("Beta", "Beta", true),
+		)
+		api.printers[0].Tags = []string{"build_plate_smooth"}
+		api.jobs = []printago.PrintJob{previewJob("job-one", uri, 1)}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-one": assignedRow("Alpha", 1),
+			},
+		}
+
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+		alpha := assertStatusBlock(t, page, "Alpha", "ready", "#16a34a")
+		beta := assertStatusBlock(t, page, "Beta", "unmatched", "#ea580c")
+		assertJobThumbnail(t, alpha, uri, "")
+		assertAssignmentChip(t, alpha, "Alpha", "1")
+		assertNoJobPreview(t, beta)
+		assertNoAssignmentOrder(t, beta)
+		assertNoGroupMatching(t, api)
+	})
+
+	t.Run("running offline error and local have no number", func(t *testing.T) {
+		const nextURI = "https://cdn.example/hidden-next.png"
+		runID := "job-run"
+		failID := "job-fail"
+		api := newAssignedClient(
+			printago.Printer{ID: "Runner", Name: "Runner", IsOnline: true, PrintingJobID: &runID},
+			printago.Printer{ID: "Down", Name: "Down"},
+			printago.Printer{ID: "Failed", Name: "Failed", IsOnline: true, PrintingJobID: &failID},
+			readyPrinter("Local", "Local", false),
+		)
+		api.activeJobs = []printago.PrintJob{
+			{ID: runID, Status: "printing", BuildThumbnailURI: uriPtr("https://cdn.example/run.png")},
+			{ID: failID, Status: "failed", BuildThumbnailURI: uriPtr("https://cdn.example/fail.png")},
+		}
+		api.jobs = []printago.PrintJob{
+			previewJob("job-run-next", nextURI, 1),
+			previewJob("job-off", nextURI, 2),
+			previewJob("job-fail-next", nextURI, 3),
+			previewJob("job-local", nextURI, 4),
+		}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-run-next":  assignedRow("Runner", 1),
+				"job-off":       assignedRow("Down", 2),
+				"job-fail-next": assignedRow("Failed", 3),
+				"job-local":     assignedRow("Local", 4),
+			},
+		}
+		srv := newPrintersPlanServer(t, api, plan)
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			return map[string]realtime.PrinterStat{
+				"Local": {State: "RUNNING", TaskName: "Bench plate"},
+			}
+		})
+
+		page := renderPrinters(t, srv)
+		running := assertStatusBlock(t, page, "Runner", "running", "#2563eb")
+		offline := assertStatusBlock(t, page, "Down", "offline", "#94a3b8")
+		failed := assertStatusBlock(t, page, "Failed", "error", "#dc2626")
+		local := assertStatusBlock(t, page, "Local", "running", "#2563eb")
+		assertNoAssignmentOrder(t, running)
+		assertNoAssignmentOrder(t, offline)
+		assertNoAssignmentOrder(t, failed)
+		assertNoAssignmentOrder(t, local)
+		if strings.Contains(cardFace(local), nextURI) {
+			t.Fatalf("local print showed the next job:\n%s", local)
+		}
+		assertNoGroupMatching(t, api)
+	})
+}
+
+func TestPrintersPagePlanErrorKeepsNextJob(t *testing.T) {
+	const uri = "https://cdn.example/kept.png"
+	api := newAssignedClient(readyPrinter("Alpha", "Alpha", false))
+	api.jobs = []printago.PrintJob{previewJob("job-kept", uri, 1)}
+	plan := &smartqueue.Plan{
+		Enabled: false,
+		Err:     "reservations failed",
+		Rows: map[string]smartqueue.Row{
+			"job-kept": assignedRow("Alpha", 1),
+		},
+	}
+
+	page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+	assertBannerTexts(t, page, plan.Err)
+	if strings.Contains(page, "Failed to match print jobs") {
+		t.Fatalf("plan error was wrapped as a match failure:\n%s", page)
+	}
+	article := assertStatusBlock(t, page, "Alpha", "ready", "#16a34a")
+	assertJobThumbnail(t, article, uri, "")
+	assertAssignmentChip(t, article, "Alpha", "1")
+	assertNoGroupMatching(t, api)
+
+	t.Run("nil plan", func(t *testing.T) {
+		blankAPI := newAssignedClient(readyPrinter("Alpha", "Alpha", false))
+		blankAPI.jobs = []printago.PrintJob{previewJob("job-kept", uri, 1)}
+		blank := renderPrinters(t, newPrintersServer(t, blankAPI))
+		article := assertStatusBlock(t, blank, "Alpha", "unmatched", "#ea580c")
+		assertNoJobPreview(t, article)
+		assertNoAssignmentOrder(t, blank)
+		if strings.Contains(blank, "Failed to match print jobs") || strings.Contains(blank, `class="error"`) {
+			t.Fatalf("nil plan rendered a banner:\n%s", blank)
+		}
+		assertNoGroupMatching(t, blankAPI)
+	})
+}
+
+func cardFace(article string) string {
+	if at := strings.Index(article, "<template"); at >= 0 {
+		return article[:at]
+	}
+	return article
+}
+
+func assertAssignmentChip(t *testing.T, article, printerID, want string) {
+	t.Helper()
+	face := cardFace(article)
+	wrap := strings.Index(face, `class="thumbnail-wrap"`)
+	id := "assignment-order-" + printerID
+	span := strings.Index(face, `id="`+id+`"`)
+	if wrap < 0 || span < wrap {
+		t.Fatalf("#%s is not on the thumbnail:\n%s", id, face)
+	}
+	rest := face[span:]
+	open := strings.Index(rest, ">")
+	end := strings.Index(rest, "</span>")
+	if open < 0 || end < open {
+		t.Fatalf("#%s is not closed:\n%s", id, face)
+	}
+	if got := rest[open+1 : end]; got != want {
+		t.Fatalf("#%s = %q, want %s", id, got, want)
+	}
+}
+
+func assertNoAssignmentOrder(t *testing.T, html string) {
+	t.Helper()
+	if strings.Contains(html, `id="assignment-order-`) {
+		t.Fatalf("assignment order rendered:\n%s", html)
+	}
+}
+
+func assignedRow(printerID string, order int) smartqueue.Row {
+	return smartqueue.Row{PrinterID: printerID, Status: smartqueue.StatusAssigned, Order: order}
+}
+
 func TestPrintersPageSharedNextJobIgnoresBuildPlate(t *testing.T) {
 	const (
 		earlyURI = "https://cdn.example/early.png"
 		lateURI  = "https://cdn.example/late.png"
 	)
 
-	t.Run("shared earliest job", func(t *testing.T) {
+	t.Run("each printer shows its assigned job", func(t *testing.T) {
 		api := newAssignedClient(
 			readyPrinter("p-a", "Alpha", true),
 			readyPrinter("p-b", "Beta", false),
@@ -2560,137 +2719,53 @@ func TestPrintersPageSharedNextJobIgnoresBuildPlate(t *testing.T) {
 			child,
 			previewJob("job-early", earlyURI, 1),
 		}
-		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-			matchedGroup("job-early", "p-a", "p-b"),
-			matchedGroup("job-late", "p-a", "p-b"),
-			matchedGroup("job-child", "p-a", "p-b"),
-		}}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-early": assignedRow("p-a", 1),
+				"job-late":  assignedRow("p-b", 2),
+				"job-child": assignedRow("p-a", 3),
+			},
+		}
 
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
 		if strings.Contains(page, `class="error"`) {
-			t.Fatalf("shared next job rendered a banner:\n%s", page)
+			t.Fatalf("assigned jobs rendered a banner:\n%s", page)
 		}
 		alpha := assertStatusBlock(t, page, "p-a", "ready", "#16a34a")
 		beta := assertStatusBlock(t, page, "p-b", "ready", "#16a34a")
 		assertJobThumbnail(t, alpha, earlyURI, "")
-		assertJobThumbnail(t, beta, earlyURI, "")
+		assertJobThumbnail(t, beta, lateURI, "")
 		assertFilamentChip(t, alpha)
 		assertFilamentChip(t, beta)
-		if strings.Contains(alpha, lateURI) || strings.Contains(beta, lateURI) || strings.Contains(page, "child.png") {
-			t.Fatalf("shared block showed a later or parented job:\n%s", page)
+		if strings.Contains(alpha, lateURI) || strings.Contains(beta, earlyURI) || strings.Contains(page, "child.png") {
+			t.Fatalf("a printer showed the other job or a parented job:\n%s", page)
 		}
-		assertGroupCalls(t, api, []string{"job-early", "job-late"})
-		assertTroubleshootCalls(t, api)
-		limit, ok := api.groupDeadline()
-		if !ok || limit <= 0 || limit > 10*time.Second {
-			t.Fatalf("group matching deadline = %s (set %v), want a 10s timeout", limit, ok)
-		}
-	})
-
-	t.Run("printer id pin", func(t *testing.T) {
-		const (
-			pinURI   = "https://cdn.example/pin.png"
-			laterURI = "https://cdn.example/later.png"
-		)
-		api := newAssignedClient(
-			readyPrinter("p-named", "Named", true),
-			readyPrinter("p-other", "Other", false),
-		)
-		api.jobs = []printago.PrintJob{
-			previewJob("job-later", laterURI, 4),
-			previewJob("job-pin", pinURI, 1),
-		}
-		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-			{
-				MemberPrintJobIDs:        []string{"job-pin"},
-				RepresentativePrintJobID: "job-pin",
-				Printers: []printago.MatchPrinterVerdict{
-					{PrinterID: "p-named", FirstFailedCheck: "tags-match"},
-					{PrinterID: "p-other", FirstFailedCheck: "material-match"},
-				},
-			},
-			matchedGroup("job-later", "p-named", "p-other"),
-		}}
-		api.troubleByID = map[string]printago.MatchingTroubleshootResult{
-			"job-pin": tagTrouble("p-named", printago.TroubleshootComparison{
-				Key: "printer.id", Requirement: "p-named", Matched: false,
-			}),
-		}
-
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		named := assertStatusBlock(t, page, "p-named", "ready", "#16a34a")
-		other := assertStatusBlock(t, page, "p-other", "ready", "#16a34a")
-		assertJobThumbnail(t, named, pinURI, "")
-		assertJobThumbnail(t, other, laterURI, "")
-		if strings.Contains(named, laterURI) || strings.Contains(other, pinURI) {
-			t.Fatalf("printer.id pin leaked onto the other printer:\n%s", page)
-		}
-		assertGroupCalls(t, api, []string{"job-later", "job-pin"})
-		assertTroubleshootCalls(t, api, "job-pin")
-	})
-
-	t.Run("partial filament", func(t *testing.T) {
-		const uri = "https://cdn.example/partial.png"
-		api := newAssignedClient(readyPrinter("p-part", "Partial", true))
-		api.jobs = []printago.PrintJob{previewJob("job-part", uri, 1)}
-		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{{
-			MemberPrintJobIDs:        []string{"job-part"},
-			RepresentativePrintJobID: "job-part",
-			Printers: []printago.MatchPrinterVerdict{
-				{PrinterID: "p-part", FirstFailedCheck: "material-match"},
-			},
-		}}}
-
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		article := assertStatusBlock(t, page, "p-part", "unmatched", "#ea580c")
-		assertNoJobPreview(t, article)
-		if strings.Contains(article, uri) {
-			t.Fatalf("partial filament match showed the job:\n%s", article)
-		}
-		assertGroupCalls(t, api, []string{"job-part"})
-		assertTroubleshootCalls(t, api)
+		assertAssignmentChip(t, alpha, "p-a", "1")
+		assertAssignmentChip(t, beta, "p-b", "2")
+		assertNoGroupMatching(t, api)
 	})
 
 	t.Run("build plate tag", func(t *testing.T) {
 		const uri = "https://cdn.example/plate.png"
-		api := newAssignedClient(readyPrinter("p-plate", "Plate", true))
+		printer := readyPrinter("p-plate", "Plate", true)
+		printer.Tags = []string{"nozzle_0.4"}
+		api := newAssignedClient(printer)
 		api.jobs = []printago.PrintJob{previewJob("job-plate", uri, 1)}
 		api.groupResult = tagsMatchGroup("job-plate", "p-plate")
-		api.troubleByID = map[string]printago.MatchingTroubleshootResult{
-			"job-plate": tagTrouble("p-plate", printago.TroubleshootComparison{
-				Key: "build_plate_textured", Requirement: "build_plate_textured", Matched: false,
-			}),
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-plate": assignedRow("p-plate", 1),
+			},
 		}
 
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
 		article := assertStatusBlock(t, page, "p-plate", "ready", "#16a34a")
 		assertJobThumbnail(t, article, uri, "")
 		assertFilamentChip(t, article)
-		assertGroupCalls(t, api, []string{"job-plate"})
-		assertTroubleshootCalls(t, api, "job-plate")
-	})
-
-	t.Run("user tags missing nozzle", func(t *testing.T) {
-		const uri = "https://cdn.example/nozzle.png"
-		printer := readyPrinter("p-nozzle", "Nozzle", true)
-		printer.Tags = []string{"build_plate_textured"}
-		api := newAssignedClient(printer)
-		api.jobs = []printago.PrintJob{previewJob("job-nozzle", uri, 1)}
-		api.groupResult = tagsMatchGroup("job-nozzle", "p-nozzle")
-		api.troubleByID = map[string]printago.MatchingTroubleshootResult{
-			"job-nozzle": tagTrouble("p-nozzle", printago.TroubleshootComparison{
-				Key: "user.tags", Requirement: "&=build_plate_textured|nozzle_0.4", Matched: false,
-			}),
-		}
-
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		article := assertStatusBlock(t, page, "p-nozzle", "unmatched", "#ea580c")
-		assertNoJobPreview(t, article)
-		if strings.Contains(article, uri) {
-			t.Fatalf("missing nozzle showed the job:\n%s", article)
-		}
-		assertGroupCalls(t, api, []string{"job-nozzle"})
-		assertTroubleshootCalls(t, api, "job-nozzle")
+		assertAssignmentChip(t, article, "p-plate", "1")
+		assertNoGroupMatching(t, api)
 	})
 
 	t.Run("offline printers", func(t *testing.T) {
@@ -2699,13 +2774,18 @@ func TestPrintersPageSharedNextJobIgnoresBuildPlate(t *testing.T) {
 			printago.Printer{ID: "p-off-b", Name: "Off B"},
 		)
 		api.jobs = []printago.PrintJob{previewJob("job-early", earlyURI, 1)}
-		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-			matchedGroup("job-early", "p-off-a", "p-off-b"),
-		}}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-early": assignedRow("p-off-a", 1),
+			},
+		}
 
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		assertStatusBlock(t, page, "p-off-a", "offline", "#94a3b8")
-		assertStatusBlock(t, page, "p-off-b", "offline", "#94a3b8")
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+		offA := assertStatusBlock(t, page, "p-off-a", "offline", "#94a3b8")
+		offB := assertStatusBlock(t, page, "p-off-b", "offline", "#94a3b8")
+		assertNoAssignmentOrder(t, offA)
+		assertNoAssignmentOrder(t, offB)
 		assertNoGroupMatching(t, api)
 	})
 
@@ -2722,56 +2802,22 @@ func TestPrintersPageSharedNextJobIgnoresBuildPlate(t *testing.T) {
 			{ID: jobB, Status: "printing", BuildThumbnailURI: uriPtr(activeURI)},
 		}
 		api.jobs = []printago.PrintJob{previewJob("job-early", earlyURI, 1)}
-		api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-			matchedGroup("job-early", "p-busy-a", "p-busy-b"),
-		}}
+		plan := &smartqueue.Plan{
+			Enabled: false,
+			Rows: map[string]smartqueue.Row{
+				"job-early": assignedRow("p-busy-a", 1),
+			},
+		}
 
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		assertStatusBlock(t, page, "p-busy-a", "running", "#2563eb")
-		assertStatusBlock(t, page, "p-busy-b", "running", "#2563eb")
+		page := renderPrinters(t, newPrintersPlanServer(t, api, plan))
+		busyA := assertStatusBlock(t, page, "p-busy-a", "running", "#2563eb")
+		busyB := assertStatusBlock(t, page, "p-busy-b", "running", "#2563eb")
 		if strings.Contains(page, earlyURI) {
 			t.Fatalf("busy printers showed the pending job:\n%s", page)
 		}
+		assertNoAssignmentOrder(t, busyA)
+		assertNoAssignmentOrder(t, busyB)
 		assertNoGroupMatching(t, api)
-	})
-
-	t.Run("truncated groups", func(t *testing.T) {
-		const (
-			firstURI = "https://cdn.example/truncated-a.png"
-			retryURI = "https://cdn.example/truncated-b.png"
-			childURI = "https://cdn.example/truncated-child.png"
-		)
-		api := newAssignedClient(readyPrinter("p-1", "One", true))
-		child := previewJob("job-child", childURI, 0)
-		parent := "plate"
-		child.ParentJobID = &parent
-		api.jobs = []printago.PrintJob{
-			previewJob("job-b", retryURI, 2),
-			child,
-			previewJob("job-a", firstURI, 1),
-		}
-		api.groupScript = []printago.GroupMatchingResult{
-			{
-				Truncated: true,
-				Groups: []printago.MatchGroup{{
-					MemberPrintJobIDs:        []string{"job-a"},
-					RepresentativePrintJobID: "job-a",
-					Printers: []printago.MatchPrinterVerdict{
-						{PrinterID: "p-1", FirstFailedCheck: "material-match"},
-					},
-				}},
-			},
-			{Groups: []printago.MatchGroup{matchedGroup("job-b", "p-1")}},
-		}
-
-		page := renderPrinters(t, newDisabledPlanServer(t, api))
-		article := assertStatusBlock(t, page, "p-1", "ready", "#16a34a")
-		assertJobThumbnail(t, article, retryURI, "")
-		if strings.Contains(article, firstURI) || strings.Contains(page, "truncated-child") {
-			t.Fatalf("truncated preview used the wrong job:\n%s", page)
-		}
-		assertGroupCalls(t, api, []string{"job-a", "job-b"}, []string{"job-b"})
-		assertTroubleshootCalls(t, api)
 	})
 }
 
@@ -2791,203 +2837,37 @@ func TestPrintersPageMatchKeySkipsSecondCall(t *testing.T) {
 		VariantID:  &variant,
 	}}
 	api.jobs = []printago.PrintJob{previewJob("job-early", earlyURI, 1)}
-	api.groupResult = tagsMatchGroup("job-early", "p-a", "p-b")
-	api.troubleByID = map[string]printago.MatchingTroubleshootResult{
-		"job-early": tagTroubleBoth(
-			printago.TroubleshootComparison{Key: "build_plate_textured", Requirement: "build_plate_textured", Matched: false},
-			"p-a", "p-b",
-		),
+	plan := &smartqueue.Plan{
+		Enabled: false,
+		Rows:    map[string]smartqueue.Row{"job-early": assignedRow("p-a", 1)},
 	}
 
-	srv := newDisabledPlanServer(t, api)
+	srv := newPrintersPlanServer(t, api, plan)
 	ctx := context.Background()
 	first := srv.BuildPrintersView(ctx)
 	second := srv.BuildPrintersView(ctx)
 	if first.HTML == "" || first.HTML != second.HTML {
 		t.Fatalf("second view changed the blocks:\nfirst:\n%s\nsecond:\n%s", first.HTML, second.HTML)
 	}
-	if strings.Count(first.HTML, `data-status="ready"`) != 2 || !strings.Contains(first.HTML, earlyURI) {
-		t.Fatalf("cached blocks = %s, want both printers ready with %s", first.HTML, earlyURI)
+	alphaCard := articleByID(t, first.HTML, "printer-p-a")
+	betaCard := articleByID(t, first.HTML, "printer-p-b")
+	if !strings.Contains(alphaCard, `data-status="ready"`) || !strings.Contains(betaCard, `data-status="unmatched"`) {
+		t.Fatalf("assigned blocks = %s, want Alpha ready and Beta unmatched", first.HTML)
 	}
-	assertGroupCalls(t, api, []string{"job-early"})
-	assertTroubleshootCalls(t, api, "job-early")
+	assertJobThumbnail(t, alphaCard, earlyURI, "")
+	assertNoJobPreview(t, betaCard)
+	assertAssignmentChip(t, alphaCard, "p-a", "1")
+	assertNoGroupMatching(t, api)
 
 	t.Run("variant id", func(t *testing.T) {
 		other := "var-other"
 		api.slots[0].VariantID = &other
-		_ = srv.BuildPrintersView(ctx)
-		assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
-		assertTroubleshootCalls(t, api, "job-early", "job-early")
+		third := srv.BuildPrintersView(ctx)
+		if !strings.Contains(third.HTML, earlyURI) || strings.Count(third.HTML, `data-status="ready"`) != 1 {
+			t.Fatalf("slot change rebuilt the next job:\n%s", third.HTML)
+		}
+		assertNoGroupMatching(t, api)
 	})
-}
-
-func TestPreviewGroupsCanceledCallerRetries(t *testing.T) {
-	const earlyURI = "https://cdn.example/canceled-retry.png"
-	api, result := previewMatchFixture(earlyURI)
-	srv := newDisabledPlanServer(t, api)
-	gate := &gatedMatch{
-		viewClient: api,
-		started:    []chan struct{}{make(chan struct{})},
-		release:    []chan struct{}{make(chan struct{})},
-		result:     result,
-	}
-	srv.client = gate
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan printersView, 1)
-	go func() {
-		done <- srv.BuildPrintersView(ctx)
-	}()
-	<-gate.started[0]
-	cancel()
-	close(gate.release[0])
-	first := <-done
-	if !strings.Contains(first.HTML, "Failed to match print jobs: context canceled") {
-		t.Fatalf("canceled view = %s, want the match failure", first.HTML)
-	}
-
-	srv.client = api
-	second := srv.BuildPrintersView(context.Background())
-	if strings.Contains(second.HTML, "Failed to match print jobs:") {
-		t.Fatalf("canceled match stayed cached:\n%s", second.HTML)
-	}
-	if !strings.Contains(second.HTML, `data-status="ready"`) || !strings.Contains(second.HTML, earlyURI) {
-		t.Fatalf("retry view = %s, want the pending job ready", second.HTML)
-	}
-	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
-}
-
-func TestPreviewGroupsDeadlineExceededStaysCached(t *testing.T) {
-	const cause = "context deadline exceeded"
-	api, _ := previewMatchFixture("https://cdn.example/deadline.png")
-	api.groupErr = context.DeadlineExceeded
-	srv := newDisabledPlanServer(t, api)
-
-	first := srv.BuildPrintersView(context.Background())
-	second := srv.BuildPrintersView(context.Background())
-	want := "Failed to match print jobs: " + cause
-	if !strings.Contains(first.HTML, want) || !strings.Contains(second.HTML, want) {
-		t.Fatalf("deadline views =\n%s\n%s\nwant %s", first.HTML, second.HTML, want)
-	}
-	if !strings.Contains(second.HTML, `data-status="unmatched"`) {
-		t.Fatalf("cached deadline left the printer ready:\n%s", second.HTML)
-	}
-	limit, ok := api.groupDeadline()
-	if !ok || limit <= 0 || limit > 10*time.Second {
-		t.Fatalf("group matching deadline = %s (set %v), want the 10s child timeout", limit, ok)
-	}
-	assertGroupCalls(t, api, []string{"job-early"})
-	assertTroubleshootCalls(t, api)
-}
-
-func TestPreviewGroupsOverlapFailureKeepsGroups(t *testing.T) {
-	const earlyURI = "https://cdn.example/overlap-keep.png"
-	api, result := previewMatchFixture(earlyURI)
-	gate := newOverlapMatch(api, result, nil, errors.New("later failure"))
-	srv := newDisabledPlanServer(t, api)
-	srv.client = gate
-
-	overlapMatchViews(t, srv, gate)
-	third := srv.BuildPrintersView(context.Background())
-	if strings.Contains(third.HTML, "Failed to match print jobs:") || strings.Contains(third.HTML, "later failure") {
-		t.Fatalf("overlapping failure replaced the stored groups:\n%s", third.HTML)
-	}
-	if !strings.Contains(third.HTML, `data-status="ready"`) || !strings.Contains(third.HTML, earlyURI) {
-		t.Fatalf("stored groups view = %s, want the pending job ready", third.HTML)
-	}
-	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
-}
-
-func TestPreviewGroupsOverlapSuccessReplacesError(t *testing.T) {
-	const earlyURI = "https://cdn.example/overlap-replace.png"
-	api, result := previewMatchFixture(earlyURI)
-	gate := newOverlapMatch(api, result, errors.New("match down"), nil)
-	srv := newDisabledPlanServer(t, api)
-	srv.client = gate
-
-	first, _ := overlapMatchViews(t, srv, gate)
-	if !strings.Contains(first.HTML, "Failed to match print jobs: match down") {
-		t.Fatalf("first overlap view = %s, want the stored error", first.HTML)
-	}
-	third := srv.BuildPrintersView(context.Background())
-	if strings.Contains(third.HTML, "Failed to match print jobs:") {
-		t.Fatalf("later success left the stored error:\n%s", third.HTML)
-	}
-	if !strings.Contains(third.HTML, `data-status="ready"`) || !strings.Contains(third.HTML, earlyURI) {
-		t.Fatalf("replaced view = %s, want the pending job ready", third.HTML)
-	}
-	assertGroupCalls(t, api, []string{"job-early"}, []string{"job-early"})
-}
-
-func previewMatchFixture(buildURI string) (*viewClient, printago.GroupMatchingResult) {
-	api := newAssignedClient(readyPrinter("p-1", "One", true))
-	api.jobs = []printago.PrintJob{previewJob("job-early", buildURI, 1)}
-	result := printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-		matchedGroup("job-early", "p-1"),
-	}}
-	api.groupResult = result
-	return api, result
-}
-
-// gatedMatch blocks inside GroupMatching so a test can cancel the caller or overlap two views.
-type gatedMatch struct {
-	*viewClient
-	mu      sync.Mutex
-	n       int
-	started []chan struct{}
-	release []chan struct{}
-	errs    []error
-	result  printago.GroupMatchingResult
-}
-
-func newOverlapMatch(api *viewClient, result printago.GroupMatchingResult, errs ...error) *gatedMatch {
-	gate := &gatedMatch{
-		viewClient: api,
-		started:    make([]chan struct{}, len(errs)),
-		release:    make([]chan struct{}, len(errs)),
-		errs:       errs,
-		result:     result,
-	}
-	for i := range errs {
-		gate.started[i] = make(chan struct{})
-		gate.release[i] = make(chan struct{})
-	}
-	return gate
-}
-
-func (g *gatedMatch) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
-	_, _ = g.viewClient.GroupMatching(ctx, ids)
-	g.mu.Lock()
-	n := g.n
-	g.n++
-	g.mu.Unlock()
-	if n >= len(g.release) {
-		return printago.GroupMatchingResult{}, errors.New("unexpected group matching call")
-	}
-	close(g.started[n])
-	<-g.release[n]
-	if n < len(g.errs) && g.errs[n] != nil {
-		return printago.GroupMatchingResult{}, g.errs[n]
-	}
-	if ctx.Err() != nil {
-		return printago.GroupMatchingResult{}, ctx.Err()
-	}
-	return g.result, nil
-}
-
-func overlapMatchViews(t *testing.T, srv *Server, gate *gatedMatch) (printersView, printersView) {
-	t.Helper()
-	done0 := make(chan printersView, 1)
-	done1 := make(chan printersView, 1)
-	go func() { done0 <- srv.BuildPrintersView(context.Background()) }()
-	<-gate.started[0]
-	go func() { done1 <- srv.BuildPrintersView(context.Background()) }()
-	<-gate.started[1]
-	close(gate.release[0])
-	first := <-done0
-	close(gate.release[1])
-	second := <-done1
-	return first, second
 }
 
 const (
@@ -4580,17 +4460,18 @@ func TestPrintersPageLowPriorityQueue(t *testing.T) {
 		Plates: []printago.PartPlate{{ID: 4, FilamentIDs: []string{"1"}}},
 	}}}
 	api.jobs = []printago.PrintJob{job}
-	api.groupResult = printago.GroupMatchingResult{Groups: []printago.MatchGroup{
-		matchedGroup("job-low", "p-low"),
-	}}
+	plan := &smartqueue.Plan{
+		Enabled: false,
+		Rows:    map[string]smartqueue.Row{"job-low": assignedRow("p-low", 1)},
+	}
 
-	off := renderPrinters(t, newDisabledPlanServer(t, api))
+	off := renderPrinters(t, newPrintersPlanServer(t, api, plan))
 	article := articleByID(t, off, "printer-p-low")
 	assertNoJobPreview(t, article)
 	assertPrinterBadge(t, off, "p-low", "Alpha", "Unmatched", "unmatched")
 
 	api.settings.ProcessLowPriorityJobs = true
-	on := renderPrinters(t, newDisabledPlanServer(t, api))
+	on := renderPrinters(t, newPrintersPlanServer(t, api, plan))
 	shown := articleByID(t, on, "printer-p-low")
 	assertJobThumbnail(t, shown, thumb, "")
 	assertPrinterBadge(t, on, "p-low", "Alpha", "Ready", "ready")
@@ -4632,46 +4513,6 @@ func tagsMatchGroup(id string, printerIDs ...string) printago.GroupMatchingResul
 		RepresentativePrintJobID: id,
 		Printers:                 printers,
 	}}}
-}
-
-func tagTrouble(printerID string, comparisons ...printago.TroubleshootComparison) printago.MatchingTroubleshootResult {
-	return tagTroubleBoth(comparisons[0], printerID)
-}
-
-func tagTroubleBoth(comparison printago.TroubleshootComparison, printerIDs ...string) printago.MatchingTroubleshootResult {
-	printers := make([]printago.TroubleshootPrinter, len(printerIDs))
-	for i, printerID := range printerIDs {
-		printers[i] = printago.TroubleshootPrinter{
-			PrinterID: printerID,
-			Checks: []printago.TroubleshootCheck{{
-				Code:        "tags-match",
-				Passed:      false,
-				Comparisons: []printago.TroubleshootComparison{comparison},
-			}},
-		}
-	}
-	return printago.MatchingTroubleshootResult{Printers: printers}
-}
-
-func assertGroupCalls(t *testing.T, api *viewClient, want ...[]string) {
-	t.Helper()
-	got := api.groupIDCalls()
-	if len(got) != len(want) {
-		t.Fatalf("group matching calls = %v, want %v", got, want)
-	}
-	for i := range want {
-		if !slices.Equal(got[i], want[i]) {
-			t.Fatalf("group matching call %d = %v, want %v", i, got[i], want[i])
-		}
-	}
-}
-
-func assertTroubleshootCalls(t *testing.T, api *viewClient, want ...string) {
-	t.Helper()
-	got := api.troubleshootIDCalls()
-	if !slices.Equal(got, want) {
-		t.Fatalf("troubleshoot calls = %v, want %v", got, want)
-	}
 }
 
 func classText(html, class string) (string, bool) {

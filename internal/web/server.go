@@ -41,11 +41,6 @@ type Server struct {
 	hub          *Hub
 	dataStatus   func() string
 	printerStats func() map[string]realtime.PrinterStat
-	matchMu      sync.Mutex
-	matchKey     string
-	matchGroups  []smartqueue.PlanGroup
-	matchErr     error
-	matchSet     bool
 	articlesMu   sync.Mutex
 	lastArticles []printerCard
 	articlesSet  bool
