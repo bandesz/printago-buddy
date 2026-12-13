@@ -5,7 +5,7 @@
 | Flow | Test |
 |---|---|
 | Flow 1 | `TestQueueAssignmentOrder` and `TestPrintersPageAssignmentOrder` |
-| Flow 2 | `TestBuildPlanPinsPlateOnlyPair` via the assigned row; reservation timing stays covered by smart-queue-reconcile |
+| Flow 2 | `TestBuildPlanIgnoresBuildPlate` assigns the plate-only pair; `TestTagDiff` pins that printer id. Reservation timing stays covered by smart-queue-reconcile |
 | Flow 3 | `TestBuildPlanOrder` (`prioritized before older`) and `TestQueueAssignmentOrder` |
 | Flow 4 | `TestBuildPlanOrder` (`skips unassigned`) and `TestQueueAssignmentOrder` |
 | Flow 5 | `TestBuildPlanPrefersMatchingPlate` and `TestPrintersPageAssignmentOrder` |

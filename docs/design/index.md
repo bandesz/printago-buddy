@@ -9,4 +9,4 @@
 | [printer-panel](printer-panel/) | complete | all 4 batches; review fix `cc344a0` |
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |
 | [home-assistant-plugs](home-assistant-plugs/) | complete | all 2 batches; review fixes `6c14cb7`, `c6df747` |
-| [assignment-sequence](assignment-sequence/) | in progress | implementation review |
+| [assignment-sequence](assignment-sequence/) | complete | Both pages show the setup number from one plan |

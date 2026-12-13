@@ -10,7 +10,7 @@ Tag writes, publish timing, and the ready gate stay with [smart-queue-reconcile]
 
 ## Implementation status
 
-**Status:** in progress — implementation review
+**Status:** complete
 
 ## Read this first
 
