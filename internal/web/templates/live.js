@@ -261,6 +261,20 @@ function fieldValue(form, name) {
 
 function restoreReadyCheckbox(form) {
     restoreChoiceCheckbox(form, "ready");
+    restoreReadyMark(form);
+}
+
+function restoreReadyMark(form) {
+    var value = fieldValue(form, "ready");
+    if (value !== "on" && value !== "off") return;
+    var els = form.elements;
+    for (var i = 0; i < els.length; i++) {
+        var type = String(els[i].type || "").toLowerCase();
+        if (type !== "submit" && type !== "button") continue;
+        if (String(els[i].id || "").indexOf("ready-") !== 0) continue;
+        els[i].className = value === "off" ? "ready-on" : "ready-off";
+        return;
+    }
 }
 
 function restoreStateCheckbox(form) {

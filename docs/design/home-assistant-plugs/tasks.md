@@ -147,10 +147,10 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - UI flow: Flow 1, Flow 3 precondition, Flow 6, Flow 7
 - Verify: `go test ./internal/web/ -count=1 -run TestPrinterPlugIcons`
 - Acceptance:
-  - With plugs `up`, printer `A01-P1S` whose state is `off` renders `#plug-{id}` before `#ready-{id}`, `class="plug-off"`, `data-state="off"`, `action="/printers/power"`, hidden `state=on`, and `onsubmit="return confirm('Turn on A01-P1S?')"`
+  - With plugs `up`, printer `A01-P1S` whose state is `off` renders `#plug-{id}` before `#ready-{id}`, `class="plug-off"`, `data-state="off"`, `action="/printers/power"`, hidden `state=on`, and no confirm
   - State `on` renders `class="plug-on"`, `data-state="on"`, hidden `state=off`, and `confirm('Turn off A01-P1S?')`
   - A missing entity renders a disabled `data-state="unavailable"` button with `aria-label="No plug for A01-P1S"` and no `<form action="/printers/power">` around it
-  - The button is outside `<template id="panel-{id}">` and contains the plug SVG from `public-surface.md` (`width="16"` and `fill="currentColor"`)
+  - The button is outside `<template id="panel-{id}">` and contains the power SVG from `public-surface.md` (`width="20"` and `stroke="currentColor"`)
   - A name `A&B` does not appear as the raw substring `A&B` in the plug markup
   - `data-ha="up"` is on `#printers-live`. Status `connecting` renders `data-ha="connecting"` and every plug unavailable, with no toast markup filled in
   - Status `down` renders `data-ha="down"` and every plug unavailable
@@ -196,6 +196,7 @@ No `printago.ClientInterface` method is added. The existing fakes stay as they a
 - Acceptance:
   - Submitting the off form is prevented when `confirm` returns false, and `fetch` is not called
   - When `confirm` returns true, the fetch URL path is `/printers/power`, the method is `POST`, and `X-Buddy-Inline` is `1`
+  - Submitting the on form posts `state=on` without calling `confirm`
   - A 422 body `Failed to set printer power: nope` sets `#ha-error` to that text and does not add `.error` inside `#printers-live`
   - 3000ms later `#ha-error` is hidden and empty
   - A second 422 before the timer fires replaces the text and restarts the 3000ms timer

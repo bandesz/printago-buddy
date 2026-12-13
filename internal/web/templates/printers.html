@@ -20,15 +20,17 @@
 </div>
 {{end}}
 
-{{define "plug-svg"}}<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M5 1.5v3h1.2v3.2a1.8 1.8 0 0 0 1.3 1.73V14h1v-4.57a1.8 1.8 0 0 0 1.3-1.73V4.5H11v-3H9.5v3h-3v-3H5z"/></svg>{{end}}
+{{define "plug-svg"}}<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>{{end}}
 
-{{define "plug-button"}}{{if .Plug}}{{if eq .PlugState "on"}}<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off {{.Name}}?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="off"><button type="submit" id="plug-{{.ID}}" data-state="on" class="plug-on" aria-label="Turn off {{.Name}}">{{template "plug-svg"}}</button></form>{{else if eq .PlugState "off"}}<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on {{.Name}}?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="on"><button type="submit" id="plug-{{.ID}}" data-state="off" class="plug-off" aria-label="Turn on {{.Name}}">{{template "plug-svg"}}</button></form>{{else}}<button type="button" id="plug-{{.ID}}" data-state="unavailable" class="plug-unavailable" disabled aria-label="No plug for {{.Name}}">{{template "plug-svg"}}</button>{{end}}{{end}}{{end}}
+{{define "plug-button"}}{{if .Plug}}{{if eq .PlugState "on"}}<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off {{.Name}}?')"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="off"><button type="submit" id="plug-{{.ID}}" data-state="on" class="plug-on" aria-label="Turn off {{.Name}}">{{template "plug-svg"}}</button></form>{{else if eq .PlugState "off"}}<form method="POST" action="/printers/power"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="state" value="on"><button type="submit" id="plug-{{.ID}}" data-state="off" class="plug-off" aria-label="Turn on {{.Name}}">{{template "plug-svg"}}</button></form>{{else}}<button type="button" id="plug-{{.ID}}" data-state="unavailable" class="plug-unavailable" disabled aria-label="No plug for {{.Name}}">{{template "plug-svg"}}</button>{{end}}{{end}}{{end}}
 
-{{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><input id="ready-{{.ID}}" type="checkbox"{{if eq .Status "running"}} disabled{{else}} onchange="this.form.submit()"{{end}}{{if .ReadyChecked}} checked{{end}}></form>{{end}}
+{{define "ready-mark"}}<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>{{end}}
+
+{{define "ready-toggle"}}<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="ready" value="{{if .ReadyChecked}}off{{else}}on{{end}}"><button type="submit" id="ready-{{.ID}}" class="ready-{{if .ReadyChecked}}on{{else}}off{{end}}" aria-label="{{if .ReadyChecked}}Ready{{else}}Not ready{{end}}"{{if eq .Status "running"}} disabled{{end}}>{{template "ready-mark"}}</button></form>{{end}}
 
 {{define "chamber-light"}}<form method="POST" action="/printers/light"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="light" value="chamber"><input type="hidden" name="state" value="{{if .ChamberOn}}off{{else}}on{{end}}"><label>Chamber<input id="light-chamber" type="checkbox" onchange="this.form.submit()"{{if .ChamberOn}} checked{{end}}></label></form>{{end}}
 
-{{define "printer-head"}}<div class="printer-head"><div class="printer-name">{{.Name}}</div><span class="status-badge">{{.Badge}}</span>{{template "plug-button" .}}{{template "ready-toggle" .}}</div>{{end}}
+{{define "printer-head"}}<div class="printer-head"><div class="printer-title"><div class="printer-name">{{.Name}}</div>{{template "plug-button" .}}</div><span class="status-badge">{{.Badge}}</span>{{template "ready-toggle" .}}</div>{{end}}
 
 {{define "job-actions"}}<form method="POST" action="/printers/jobs/pause"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="pause-print"{{if and (ne .Badge "Printing") (ne .Badge "Sending")}} disabled{{end}}>Pause</button></form><form method="POST" action="/printers/jobs/resume"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="resume-print"{{if ne .Badge "Paused"}} disabled{{end}}>Resume</button></form><form method="POST" action="/printers/jobs/cancel" onsubmit="return confirm('Cancel this job?')"><input type="hidden" name="id" value="{{.JobID}}"><button type="submit" id="stop-print">Stop</button></form>{{end}}
 
@@ -61,6 +63,7 @@
     }
     .page-status #data-status { order: 1; }
     .page-status #live-status { order: 2; }
+    .page-status #ha-error { order: 3; }
     .error {
         background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
         padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px;
@@ -82,18 +85,31 @@
     article.printer.status-error::before { background: #dc2626; }
     .printer-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 12px; }
     .printer-head form { display: flex; align-items: center; margin: 0; }
+    .plug-on, .plug-off, .plug-unavailable {
+        appearance: none; border: 0; background: transparent; padding: 0;
+        line-height: 0; cursor: pointer;
+    }
+    .plug-on svg, .plug-off svg, .plug-unavailable svg { display: block; }
     .plug-on { color: #16a34a; }
     .plug-off { color: #2563eb; }
-    .plug-unavailable { color: #94a3b8; }
-    .printer-head input[type="checkbox"] { margin: 0; }
-    .printer-head input[type="checkbox"]:disabled { opacity: 0.45; }
-    .printer-name { flex: 1; min-width: 0; color: #0f172a; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .plug-unavailable { color: #94a3b8; cursor: default; }
+    .printer-title { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+    .printer-name { flex: 0 1 auto; min-width: 0; color: #0f172a; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ready-on, .ready-off {
+        appearance: none; border: 0; background: transparent; padding: 0;
+        line-height: 0; cursor: pointer;
+    }
+    .ready-on svg, .ready-off svg { display: block; }
+    .ready-on { color: #16a34a; }
+    .ready-off { color: #dc2626; }
+    .ready-on:disabled, .ready-off:disabled { opacity: 0.45; cursor: default; }
     .status-badge {
         flex-shrink: 0;
         font-size: 12px; font-weight: 700; line-height: 1.2;
         color: #1e293b; background: #f1f5f9;
         border-radius: 999px; padding: 2px 8px;
     }
+    .printer-head .status-badge { font-size: 10px; padding: 1px 6px; }
     .job-thumbnail, .job-thumbnail-placeholder {
         display: block; width: 216px; height: 148px; margin: 4px 12px 0;
         background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; object-fit: contain;

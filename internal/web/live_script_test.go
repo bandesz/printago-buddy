@@ -34,10 +34,10 @@ const livePrintersHTML = `<body data-live-page="printers" data-live-root="printe
 	`<div id="printers-live"><div id="printers">` +
 	`<article id="printer-aaa" data-status="unmatched"><div class="printer-name">Alpha</div>` +
 	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on">` +
-	`<input id="ready-aaa" type="checkbox" onchange="this.form.submit()"></form></article>` +
+	`<button type="submit" id="ready-aaa" class="ready-off"></button></form></article>` +
 	`<article id="printer-bbb" data-status="running"><div class="printer-name">Beta</div>` +
 	`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="bbb"><input type="hidden" name="ready" value="on">` +
-	`<input id="ready-bbb" type="checkbox" disabled="disabled"></form></article>` +
+	`<button type="submit" id="ready-bbb" class="ready-off" disabled></button></form></article>` +
 	`</div></div></body>`
 
 const livePrintersPanelHTML = `<body data-live-page="printers" data-live-root="printers-live">` +
@@ -564,7 +564,7 @@ func TestPrintersLiveScript(t *testing.T) {
 		jsEqual(t, vm, "inlineHeader()", "1")
 		jsEqual(t, vm, "fetchBody()", "id=bbb&ready=on")
 
-		jsRun(t, vm, `document.getElementById('ready-aaa').checked = true`)
+		jsRun(t, vm, `document.getElementById('ready-aaa').className = 'ready-on'`)
 		jsEqual(t, vm, "readyChecked('aaa')", "yes")
 		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsEqual(t, vm, "fetchCount()", "2")
@@ -594,7 +594,7 @@ func TestPrintersLiveScript(t *testing.T) {
 		jsEqual(t, vm, "printerMarks()", "printer-aaa,printer-bbb")
 
 		jsRun(t, vm, `var readyInputs = document.getElementById('printer-aaa').querySelector('form').elements; for (var i = 0; i < readyInputs.length; i++) { if (readyInputs[i].name === 'ready') readyInputs[i].value = 'off'; }`)
-		jsRun(t, vm, `document.getElementById('ready-aaa').checked = false`)
+		jsRun(t, vm, `document.getElementById('ready-aaa').className = 'ready-off'`)
 		jsRun(t, vm, `document.getElementById('printer-aaa').querySelector('form').submit()`)
 		jsEqual(t, vm, "fetchBody()", "id=aaa&ready=off")
 		jsRun(t, vm, `resolveFetch(422, 'Failed to update printer ready: rejected')`)
@@ -968,7 +968,7 @@ func livePrinterPowerPage(ha string) string {
 		`<div id="printers-live"` + attr + `><div id="printers">` +
 		`<article class="printer" id="printer-aaa">` +
 		`<form method="POST" action="/printers/power" onsubmit="return confirm('Turn off A01-P1S?')"><input type="hidden" name="id" value="aaa"><input type="hidden" name="state" value="off"><button type="submit" id="plug-aaa">off</button></form>` +
-		`<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on A01-P1S?')"><input type="hidden" name="id" value="aaa"><input type="hidden" name="state" value="on"><button type="submit" id="plug-on">on</button></form>` +
+		`<form method="POST" action="/printers/power"><input type="hidden" name="id" value="aaa"><input type="hidden" name="state" value="on"><button type="submit" id="plug-on">on</button></form>` +
 		`<form method="POST" action="/printers/ready"><input type="hidden" name="id" value="aaa"><input type="hidden" name="ready" value="on"><input id="ready-aaa" type="checkbox"></form>` +
 		`</article></div></div></body>`
 }
@@ -998,16 +998,12 @@ func TestLiveScriptPrinterPower(t *testing.T) {
 		jsRun(t, vm, `resolveFetch(204, '')`)
 		jsRun(t, vm, `setConfirm(false)`)
 		jsRun(t, vm, `document.getElementById('plug-on').parentElement.submit()`)
-		jsEqual(t, vm, "fetchCount()", "1")
-		jsEqual(t, vm, "confirmText()", "Turn on A01-P1S?")
-
-		jsRun(t, vm, `setConfirm(true)`)
-		jsRun(t, vm, `document.getElementById('plug-on').parentElement.submit()`)
 		jsEqual(t, vm, "fetchCount()", "2")
 		jsEqual(t, vm, "fetchURL()", "/printers/power")
 		jsEqual(t, vm, "fetchMethod()", "POST")
 		jsEqual(t, vm, "inlineHeader()", "1")
 		jsEqual(t, vm, "fetchBody()", "id=aaa&state=on")
+		jsEqual(t, vm, "confirmText()", "Turn off A01-P1S?")
 	})
 
 	t.Run("power error", func(t *testing.T) {
@@ -1327,7 +1323,7 @@ Object.defineProperty(El.prototype, 'elements', {
     function walk(node) {
       for (var i = 0; i < node.children.length; i++) {
         var child = node.children[i];
-        if (child.tag === 'input' || child.tag === 'select' || child.tag === 'textarea') list.push(child);
+        if (child.tag === 'input' || child.tag === 'select' || child.tag === 'textarea' || child.tag === 'button') list.push(child);
         if (child.children) walk(child);
       }
     }
@@ -1751,7 +1747,11 @@ function hasPrinter(id) { return document.getElementById('printer-' + id) ? 'yes
 
 function readyChecked(id) {
   var el = document.getElementById('ready-' + id);
-  return el && el.checked ? 'yes' : 'no';
+  if (!el) return 'no';
+  var cls = el.className ? String(el.className) : '';
+  if (cls.indexOf('ready-on') >= 0) return 'yes';
+  if (cls.indexOf('ready-off') >= 0) return 'no';
+  return el.checked ? 'yes' : 'no';
 }
 
 function printersText() {

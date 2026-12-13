@@ -65,7 +65,7 @@ func TestPrinterPlugIcons(t *testing.T) {
 	const (
 		printerID = "a01"
 		name      = "A01-P1S"
-		plugSVG   = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M5 1.5v3h1.2v3.2a1.8 1.8 0 0 0 1.3 1.73V14h1v-4.57a1.8 1.8 0 0 0 1.3-1.73V4.5H11v-3H9.5v3h-3v-3H5z"/></svg>`
+		plugSVG   = `<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>`
 	)
 	entity := homeassistant.EntityID(name)
 
@@ -73,7 +73,7 @@ func TestPrinterPlugIcons(t *testing.T) {
 		plugs := &fakePlugs{status: "up", states: map[string]string{entity: "off"}}
 		page := renderPrinters(t, plugServer(t, plugs, printago.Printer{ID: printerID, Name: name, IsOnline: true}))
 		article := articleByID(t, page, "printer-"+printerID)
-		want := `<form method="POST" action="/printers/power" onsubmit="return confirm('Turn on A01-P1S?')"><input type="hidden" name="id" value="a01"><input type="hidden" name="state" value="on"><button type="submit" id="plug-a01" data-state="off" class="plug-off" aria-label="Turn on A01-P1S">` + plugSVG + `</button></form>`
+		want := `<form method="POST" action="/printers/power"><input type="hidden" name="id" value="a01"><input type="hidden" name="state" value="on"><button type="submit" id="plug-a01" data-state="off" class="plug-off" aria-label="Turn on A01-P1S">` + plugSVG + `</button></form>`
 		assertPlugBeforeReady(t, article, printerID, want)
 		assertPlugOutsidePanel(t, article, printerID)
 		assertDataHA(t, page, "up")
@@ -277,9 +277,9 @@ func assertPlugBeforeReady(t *testing.T, article, id, want string) {
 	if plug < 0 || ready < plug {
 		t.Fatalf("#plug-%s is not before #ready-%s:\n%s", id, id, article)
 	}
-	readyForm := strings.Index(article, `<form method="POST" action="/printers/ready">`)
-	if readyForm != at+len(want) {
-		t.Fatalf("plug is not immediately before the ready form:\n%s", article)
+	nameClose := strings.Index(article, "</div>")
+	if nameClose < 0 || !strings.HasPrefix(article[nameClose:], "</div>"+want) {
+		t.Fatalf("plug is not immediately after the printer name:\n%s", article)
 	}
 }
 
@@ -290,7 +290,7 @@ func assertPlugOutsidePanel(t *testing.T, article, id string) {
 	if panel < 0 || plug < 0 || plug > panel {
 		t.Fatalf("#plug-%s is inside <template id=\"panel-%s\">:\n%s", id, id, article)
 	}
-	if svg := strings.Index(article, `<svg width="16"`); svg < 0 || svg > panel {
+	if svg := strings.Index(article, `<svg width="20"`); svg < 0 || svg > panel {
 		t.Fatalf("plug svg is inside the panel template:\n%s", article)
 	}
 }
@@ -344,9 +344,11 @@ func assertHAError(t *testing.T, page string) {
 func assertPlugColors(t *testing.T, page string) {
 	t.Helper()
 	for _, rule := range []string{
+		".plug-on, .plug-off, .plug-unavailable {\n        appearance: none; border: 0; background: transparent; padding: 0;",
 		".plug-on { color: #16a34a",
 		".plug-off { color: #2563eb",
-		".plug-unavailable { color: #94a3b8",
+		".plug-unavailable { color: #94a3b8; cursor: default;",
+		".page-status #ha-error { order: 3; }",
 	} {
 		if !strings.Contains(page, rule) {
 			t.Fatalf("css missing %s", rule)
@@ -2320,18 +2322,18 @@ func assertPrinterBadge(t *testing.T, pageHTML, id, name, word, status string) {
 	default:
 		t.Fatalf("status %q", status)
 	}
-	head := `<div class="printer-head"><div class="printer-name">` + html.EscapeString(name) + `</div><span class="status-badge">` + html.EscapeString(word) + `</span>`
+	head := `<div class="printer-head"><div class="printer-title"><div class="printer-name">` + html.EscapeString(name) + `</div>`
 	at := strings.Index(article, head)
 	if at < 0 {
 		t.Fatalf("#printer-%s = %s, want %s", id, article, head)
 	}
-	rest := article[at+len(head):]
-	end := strings.Index(rest, "</div>")
-	if end < 0 || !strings.Contains(rest[:end], `id="ready-`+id+`"`) {
-		t.Fatalf("#printer-%s ready checkbox is outside the printer head:\n%s", id, article)
-	}
-	if strings.Index(article, `class="status-badge"`) > strings.Index(article, `id="ready-`+id+`"`) {
+	badgeAt := strings.Index(article, `<span class="status-badge">`+html.EscapeString(word)+`</span>`)
+	readyAt := strings.Index(article, `id="ready-`+id+`"`)
+	if badgeAt < at || readyAt < badgeAt {
 		t.Fatalf("#printer-%s badge is not left of #ready-%s:\n%s", id, id, article)
+	}
+	if panel := strings.Index(article, "<template"); panel >= 0 && readyAt > panel {
+		t.Fatalf("#printer-%s ready mark is outside the printer head:\n%s", id, article)
 	}
 	if status != "running" {
 		tag := readyInput(t, article, id)
@@ -2350,9 +2352,15 @@ func assertBadgeChrome(t *testing.T, pageHTML string) {
 			t.Fatalf("article.printer = %s, want %s", card, want)
 		}
 	}
+	title := cssRule(t, pageHTML, ".printer-title {")
+	for _, want := range []string{"display: flex", "align-items: center", "flex: 1", "min-width: 0"} {
+		if !strings.Contains(title, want) {
+			t.Fatalf(".printer-title = %s, want %s", title, want)
+		}
+	}
 	name := cssRule(t, pageHTML, ".printer-name {")
 	for _, want := range []string{
-		"flex: 1",
+		"flex: 0 1 auto",
 		"min-width: 0",
 		"white-space: nowrap",
 		"overflow: hidden",
@@ -2370,11 +2378,16 @@ func assertBadgeChrome(t *testing.T, pageHTML string) {
 	}
 	badge := cssRule(t, pageHTML, ".status-badge {")
 	if !strings.Contains(badge, "flex-shrink: 0") || strings.Contains(badge, "position: absolute") {
-		t.Fatalf(".status-badge = %s, want a flex item to the left of the checkbox", badge)
+		t.Fatalf(".status-badge = %s, want a flex item to the left of the ready mark", badge)
 	}
-	box := cssRule(t, pageHTML, `.printer-head input[type="checkbox"] {`)
-	if strings.Contains(box, "position: absolute") || !strings.Contains(box, "margin: 0") {
-		t.Fatalf("ready checkbox = %s, want it centered with the status text", box)
+	cardBadge := cssRule(t, pageHTML, ".printer-head .status-badge {")
+	if !strings.Contains(cardBadge, "font-size: 10px") {
+		t.Fatalf("card status = %s, want a 10px font", cardBadge)
+	}
+	readyOn := cssRule(t, pageHTML, ".ready-on { color")
+	readyOff := cssRule(t, pageHTML, ".ready-off { color")
+	if !strings.Contains(readyOn, "#16a34a") || !strings.Contains(readyOff, "#dc2626") {
+		t.Fatalf("ready colors on=%s off=%s", readyOn, readyOff)
 	}
 	form := cssRule(t, pageHTML, ".printer-head form {")
 	if !strings.Contains(form, "align-items: center") {
@@ -2883,11 +2896,11 @@ func TestPrintersReadyToggle(t *testing.T) {
 	idle := articleByID(t, page, "printer-"+readyToggleID)
 	status := articleStatus(t, idle)
 	id, ready, tag := readyForm(t, idle, readyToggleID)
-	if id != readyToggleID || ready != "on" || strings.Contains(tag, "checked") || strings.Contains(tag, "disabled") || strings.Contains(tag, "name=") {
-		t.Fatalf("#ready-%s form id=%s ready=%s tag=%s, want hidden ready=on and an unchecked checkbox", readyToggleID, id, ready, tag)
+	if id != readyToggleID || ready != "on" || strings.Contains(tag, "ready-on") || strings.Contains(tag, "disabled") || strings.Contains(tag, "name=") {
+		t.Fatalf("#ready-%s form id=%s ready=%s tag=%s, want hidden ready=on and a red check", readyToggleID, id, ready, tag)
 	}
-	if !strings.Contains(tag, `onchange="this.form.submit()"`) {
-		t.Fatalf("#ready-%s = %s, want onchange to submit the form", readyToggleID, tag)
+	if !strings.Contains(tag, `type="submit"`) || !strings.Contains(tag, `class="ready-off"`) {
+		t.Fatalf("#ready-%s = %s, want a submit button", readyToggleID, tag)
 	}
 
 	running := articleByID(t, page, "printer-"+readyRunID)
@@ -2914,8 +2927,8 @@ func TestPrintersReadyToggle(t *testing.T) {
 		t.Fatalf("data-status = %s, want %s after ready=on", articleStatus(t, idle), status)
 	}
 	id, ready, tag = readyForm(t, idle, readyToggleID)
-	if id != readyToggleID || ready != "off" || !strings.Contains(tag, "checked") {
-		t.Fatalf("checked form id=%s ready=%s tag=%s, want ready=off", id, ready, tag)
+	if id != readyToggleID || ready != "off" || !strings.Contains(tag, `class="ready-on"`) {
+		t.Fatalf("checked form id=%s ready=%s tag=%s, want ready=off and a green check", id, ready, tag)
 	}
 
 	rec := postPrinterReady(t, srv, url.Values{"id": {id}, "ready": {ready}}, true, nil)
@@ -4225,17 +4238,17 @@ func assertReadyDisabled(t *testing.T, article, id string) {
 	if i < 0 {
 		t.Fatalf("#ready-%s missing:\n%s", id, article)
 	}
-	start := strings.LastIndex(article[:i], "<input")
+	start := strings.LastIndex(article[:i], "<")
 	if start < 0 {
-		t.Fatalf("#ready-%s is not an input:\n%s", id, article)
+		t.Fatalf("#ready-%s tag is missing:\n%s", id, article)
 	}
 	end := strings.Index(article[start:], ">")
 	if end < 0 {
 		t.Fatalf("#ready-%s tag is not closed:\n%s", id, article)
 	}
 	tag := article[start : start+end+1]
-	if !strings.Contains(tag, `type="checkbox"`) || !strings.Contains(tag, "disabled") {
-		t.Fatalf("#ready-%s = %s, want a disabled checkbox", id, tag)
+	if !strings.Contains(tag, "<button") || !strings.Contains(tag, "disabled") {
+		t.Fatalf("#ready-%s = %s, want a disabled check", id, tag)
 	}
 }
 
@@ -4401,11 +4414,15 @@ func assertJobThumbnail(t *testing.T, article, buildURI, partURI string) {
 func assertReadyToggle(t *testing.T, article, id string, checked bool) {
 	t.Helper()
 	tag := readyInput(t, article, id)
-	if !strings.Contains(tag, `type="checkbox"`) || strings.Contains(tag, "disabled") {
-		t.Fatalf("#ready-%s = %s, want an enabled checkbox", id, tag)
+	if !strings.Contains(tag, "<button") || strings.Contains(tag, "disabled") {
+		t.Fatalf("#ready-%s = %s, want an enabled check", id, tag)
 	}
-	if strings.Contains(tag, "checked") != checked {
-		t.Fatalf("#ready-%s checked = %v, want %v: %s", id, strings.Contains(tag, "checked"), checked, tag)
+	wantClass := `class="ready-off"`
+	if checked {
+		wantClass = `class="ready-on"`
+	}
+	if !strings.Contains(tag, wantClass) {
+		t.Fatalf("#ready-%s = %s, want %s", id, tag, wantClass)
 	}
 }
 
@@ -4416,9 +4433,9 @@ func readyInput(t *testing.T, article, id string) string {
 	if i < 0 {
 		t.Fatalf("#ready-%s missing:\n%s", id, article)
 	}
-	start := strings.LastIndex(article[:i], "<input")
+	start := strings.LastIndex(article[:i], "<")
 	if start < 0 {
-		t.Fatalf("#ready-%s is not an input:\n%s", id, article)
+		t.Fatalf("#ready-%s tag is missing:\n%s", id, article)
 	}
 	end := strings.Index(article[start:], ">")
 	if end < 0 {

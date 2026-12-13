@@ -11,7 +11,7 @@ UI markup and the live-script behaviour ship in batch 2, together with the route
 | Flow 1 steps 1–4, panel omits the plug | `TestPrinterPlugIcons` |
 | Flow 1 step 5 | `TestPrinterPlugIcons` live upsert, plus `TestSessionStateChanged` |
 | Flow 1 step 6 | `TestPrinterPlugIcons` when status is `connecting` |
-| Flow 2 confirm and cancel | `TestLiveScriptPrinterPower` |
+| Flow 2 posts without a confirm | `TestLiveScriptPrinterPower` |
 | Flow 2 success | `TestPrinterPowerPost` `on` |
 | Flow 3 confirm, including a running printer | `TestPrinterPlugIcons` and `TestLiveScriptPrinterPower` |
 | Flow 3 success | `TestPrinterPowerPost` `off` |

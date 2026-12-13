@@ -21,14 +21,14 @@ The printer page turns a printer's mains plug on or off. Each plug is a Home Ass
 
 ## Problem
 
-Printers sit on smart plugs that Home Assistant already controls. The operator has to leave the printer page to switch a plug. Buddy should show that plug on the printer card and send `turn_on` / `turn_off` after a confirmation.
+Printers sit on smart plugs that Home Assistant already controls. The operator has to leave the printer page to switch a plug. Buddy should show that plug on the printer card. Turning on sends `turn_on` immediately. Turning off sends `turn_off` after a confirmation.
 
 The page already posts printer actions to buddy and renders cards from `printago.Store`. Home Assistant is a second system. The Docker service has a 64MB memory limit, so buddy cannot keep Home Assistant's full state list.
 
 ## Decisions
 
 1. **Manual switches only.** A click sends one `switch.turn_on` or `switch.turn_off`. The smart queue, printer tags, and matching settings stay as they are.
-2. **Both directions confirm.** The browser asks `Turn on {name}?` or `Turn off {name}?` before the post. Cancel sends nothing. This includes a printer that is Printing, Sending, or Paused.
+2. **Only turning off confirms.** The browser asks `Turn off {name}?` before that post. Cancel sends nothing. This includes a printer that is Printing, Sending, or Paused. Turning on posts immediately.
 3. **The name is the mapping.** `A01-P1S` controls `switch.a01_p1s_plug`. There is no mapping file and no mapping screen.
 4. **One WebSocket.** Buddy dials Home Assistant, authenticates with a long-lived token, loads states, and subscribes to `state_changed`. The printer page never calls Home Assistant itself.
 5. **Grey means "do not toggle".** A missing entity, a state other than `on` or `off`, an empty slug, a first connection still in progress, and a dropped socket all render a disabled grey plug. Only a dropped socket, or a first attempt that has failed, shows the disappearing error.

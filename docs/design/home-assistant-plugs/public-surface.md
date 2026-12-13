@@ -73,7 +73,7 @@ Each card header includes the plug immediately before the ready form.
 <form method="POST" action="/printers/power" onsubmit="return confirm('Turn off A01-P1S?')"><input type="hidden" name="id" value="{id}"><input type="hidden" name="state" value="off"><button type="submit" id="plug-{id}" data-state="on" class="plug-on" aria-label="Turn off A01-P1S">{plug svg}</button></form>
 ```
 
-`off` posts `state=on`, uses `class="plug-off"` and `data-state="off"`, and confirms `Turn on A01-P1S?`.
+`off` posts `state=on`, uses `class="plug-off"` and `data-state="off"`, and has no confirm.
 
 `unavailable`:
 
@@ -84,7 +84,7 @@ Each card header includes the plug immediately before the ready form.
 The SVG is this element, and the button `color` is `#16a34a`, `#2563eb`, or `#94a3b8`:
 
 ```html
-<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M5 1.5v3h1.2v3.2a1.8 1.8 0 0 0 1.3 1.73V14h1v-4.57a1.8 1.8 0 0 0 1.3-1.73V4.5H11v-3H9.5v3h-3v-3H5z"/></svg>
+<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
 ```
 
 The button is outside `<template id="panel-{id}">`.

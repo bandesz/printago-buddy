@@ -292,7 +292,7 @@ func TestReadyRefresh(t *testing.T) {
 		api.setActiveHook(nil)
 		api.printersErr = errors.New("disk full")
 		kept := fx.hub.server.BuildPrintersView(context.Background())
-		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") || !strings.Contains(kept.HTML, "checked") {
+		if !strings.Contains(kept.HTML, "Failed to load printers: disk full") || !strings.Contains(kept.HTML, `class="ready-on"`) {
 			t.Fatalf("canceled ready refresh was not the kept articles:\n%s", kept.HTML)
 		}
 		assertReadyToggle(t, articleByID(t, kept.HTML, "printer-"+readyToggleID), readyToggleID, true)

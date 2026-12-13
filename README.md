@@ -29,7 +29,7 @@ A lightweight web server runs alongside the cron jobs and exposes a read/write q
 
 ### Printer plugs
 
-The printer page can turn each printer's mains plug on or off through Home Assistant. Buddy opens a WebSocket to `HOME_ASSISTANT_URL` and authenticates with `HOME_ASSISTANT_TOKEN`. The plug id comes from the printer name: `A01-P1S` controls `switch.a01_p1s_plug`. Turning a plug on and turning it off both ask for confirmation. A missing plug is a grey icon. An empty `HOME_ASSISTANT_URL` or an empty `HOME_ASSISTANT_TOKEN` leaves the printer page without plug buttons, and the daemon still starts.
+The printer page can turn each printer's mains plug on or off through Home Assistant. Buddy opens a WebSocket to `HOME_ASSISTANT_URL` and authenticates with `HOME_ASSISTANT_TOKEN`. The plug id comes from the printer name: `A01-P1S` controls `switch.a01_p1s_plug`. Turning a plug off asks for confirmation. Turning it on does not. A missing plug is a grey icon. An empty `HOME_ASSISTANT_URL` or an empty `HOME_ASSISTANT_TOKEN` leaves the printer page without plug buttons, and the daemon still starts.
 
 ## Requirements
 

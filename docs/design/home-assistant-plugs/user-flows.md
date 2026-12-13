@@ -12,7 +12,7 @@ The slug is the printer name in lowercase. Each run of characters outside `a-z` 
 **Steps:**
 1. The page is showing → each printer card header has `#plug-{printerId}` immediately before `#ready-{printerId}`.
 2. The derived switch state is `on` → the button is green (`class="plug-on"`, `data-state="on"`), and its confirm is `Turn off {name}?`.
-3. The derived switch state is `off` → the button is blue (`class="plug-off"`, `data-state="off"`), and its confirm is `Turn on {name}?`.
+3. The derived switch state is `off` → the button is blue (`class="plug-off"`, `data-state="off"`), and the form has no confirm.
 4. Home Assistant has no such entity, the state is neither `on` nor `off`, or the slug is empty → the button is grey (`class="plug-unavailable"`, `data-state="unavailable"`), disabled, and has no confirm.
 5. Someone changes that plug in Home Assistant → the open page updates that button to green or blue with no reload and no toast.
 6. The first connection attempt has not finished → every plug button is grey, `data-ha="connecting"`, and `#ha-error` stays hidden.
@@ -27,9 +27,7 @@ The slug is the printer name in lowercase. Each run of characters outside `a-z` 
 **Precondition:** Flow 1 step 3. The button is blue. The URL is `/printers`.
 
 **Steps:**
-1. Click `#plug-{printerId}` → the browser asks `Turn on {name}?`.
-2. Confirm → `POST /printers/power` with `state=on` returns 204, the button becomes green, and the URL stays `/printers`.
-3. Cancel → the button stays blue. Buddy does not call Home Assistant.
+1. Click `#plug-{printerId}` → `POST /printers/power` with `state=on` returns 204, the button becomes green, and the URL stays `/printers`. The browser does not ask for confirmation.
 
 **Error paths:**
 - The service call fails → Flow 5. The button stays blue.
@@ -64,7 +62,7 @@ The slug is the printer name in lowercase. Each run of characters outside `a-z` 
 ## Flow 5: A confirmed click fails
 
 **Actor:** operator
-**Precondition:** the button is green or blue, so `data-ha` is `up`. The operator confirms the dialog.
+**Precondition:** the button is green or blue, so `data-ha` is `up`. Turning off was confirmed. Turning on posted on the click.
 
 **Steps:**
 1. Home Assistant rejects the call, or the 10s deadline ends → `#ha-error` shows `Failed to set printer power: {reason}` for 3000ms, the button keeps its previous colour, and the URL stays `/printers`.
