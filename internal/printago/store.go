@@ -530,10 +530,6 @@ func (s *Store) Connected(ctx context.Context) {
 		activePrinters = s.storedPrinters()
 	}
 	activeJobs, activeErr := s.readActivePrintJobs(ctx, activePrinters)
-	var fetched map[string]telemetryResult
-	if activeErr == nil {
-		fetched = s.fetchTelemetry(ctx, activeJobs)
-	}
 
 	var partIDs []string
 	switch {
@@ -582,7 +578,6 @@ func (s *Store) Connected(ctx context.Context) {
 		s.activeJobs = s.applyActiveHolds(mergeJobMap(s.activeJobs, activeJobs, map[string]struct{}{}), nil)
 		s.restAt[activePrintJobsEntity] = now
 		s.activeKnown = true
-		s.storeTelemetry(s.activeJobs, fetched)
 	}
 	s.rememberRead(activePrintJobsEntity, activeErr)
 	if assignmentsErr == nil {
@@ -605,9 +600,8 @@ func (s *Store) Connected(ctx context.Context) {
 
 // RefreshActivePrintJobs reads printing, paused, and sending-to-printer jobs,
 // then one job per stored printingJobId missing from that result. A 404 omits
-// that id. Any other error keeps the previous active map, clock, and telemetry.
-// On success it caches telemetry for printing, paused, sending-to-printer, and
-// failed jobs. One id's error keeps that id's previous sample.
+// that id. Any other error keeps the previous active map and clock.
+// It does not call GetPrintJobTelemetry.
 func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	stamp, printers := s.beginActiveRead()
 	jobs, err := s.readActivePrintJobs(ctx, printers)
@@ -626,16 +620,6 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	s.restAt[activePrintJobsEntity] = s.now()
 	s.activeKnown = true
 	s.rememberRead(activePrintJobsEntity, nil)
-	targets := jobSlice(s.activeJobs)
-	committed := readStamp{generation: s.generation, epoch: s.epoch}
-	s.mu.Unlock()
-
-	fetched := s.fetchTelemetry(ctx, targets)
-
-	s.mu.Lock()
-	if !s.staleRead(committed) {
-		s.storeTelemetry(s.activeJobs, fetched)
-	}
 	s.mu.Unlock()
 	s.changed()
 }
@@ -697,68 +681,6 @@ func (s *Store) readActivePrintJobs(ctx context.Context, printers []Printer) ([]
 		jobs = append(jobs, job)
 	}
 	return jobs, nil
-}
-
-type telemetryResult struct {
-	sample PrintTelemetry
-	err    error
-}
-
-func telemetryStatus(status string) bool {
-	switch status {
-	case "printing", "paused", "sending-to-printer", "failed":
-		return true
-	default:
-		return false
-	}
-}
-
-func jobSlice(jobs map[string]PrintJob) []PrintJob {
-	out := make([]PrintJob, 0, len(jobs))
-	for _, job := range jobs {
-		out = append(out, job)
-	}
-	return out
-}
-
-// fetchTelemetry reads the latest sample for each qualifying job. The caller
-// does not hold s.mu. A per-id error is returned with that id and does not
-// stop the others.
-func (s *Store) fetchTelemetry(ctx context.Context, jobs []PrintJob) map[string]telemetryResult {
-	latest := make(map[string]PrintJob, len(jobs))
-	for _, job := range jobs {
-		latest[job.ID] = job
-	}
-	ids := make([]string, 0, len(latest))
-	for id, job := range latest {
-		if telemetryStatus(job.Status) {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	out := make(map[string]telemetryResult, len(ids))
-	for _, id := range ids {
-		sample, err := s.inner.GetPrintJobTelemetry(ctx, id)
-		out[id] = telemetryResult{sample: sample, err: err}
-	}
-	return out
-}
-
-// storeTelemetry keeps a current id's new sample, or its previous sample when
-// that read failed. An id that is no longer current is dropped. The caller holds s.mu.
-func (s *Store) storeTelemetry(current map[string]PrintJob, fetched map[string]telemetryResult) {
-	next := make(map[string]PrintTelemetry, len(current))
-	for id := range current {
-		result, ok := fetched[id]
-		if ok && result.err == nil {
-			next[id] = copyPrintTelemetry(result.sample)
-			continue
-		}
-		if prev, exists := s.telemetry[id]; exists {
-			next[id] = prev
-		}
-	}
-	s.telemetry = next
 }
 
 func copyPrintTelemetry(in PrintTelemetry) PrintTelemetry {

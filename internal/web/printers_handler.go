@@ -424,7 +424,7 @@ func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) 
 }
 
 // BuildPrintersView reads the store and returns the live fragment.
-// It stops at the first collection error. GetPrintJobTelemetry is the cache read.
+// It stops at the first collection error. Progress comes from printer-stats.
 // A canceled build does not replace the kept articles. A build that read printers
 // before the latest successful confirm does not either. The ready-post refresh
 // keeps reading after its caller is canceled once that read saw the posted confirm.
@@ -694,14 +694,7 @@ func (s *Server) printerCard(
 	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady}
 	card.Temps = s.heaterLines(printer.ID)
 	current := CurrentJob(printer, active)
-	var sample printago.PrintTelemetry
-	if current != nil {
-		got, err := s.client.GetPrintJobTelemetry(ctx, current.ID)
-		if err == nil {
-			sample = got
-		}
-	}
-	card.Status = Classify(printer.IsOnline, current, sample.Event, next)
+	card.Status = Classify(printer.IsOnline, current, next)
 	stat := s.printerStat(printer.ID)
 	activity := ""
 	if current == nil {
@@ -722,20 +715,20 @@ func (s *Server) printerCard(
 	case card.LocalPrint:
 		card.JobName = localJobName(stat.TaskName)
 		card.ShowPlaceholder = true
-		card.Progress, card.TimeLeft = runningProgress(printago.PrintTelemetry{}, stat)
+		card.Progress, card.TimeLeft = runningProgress(stat)
 	case card.Status == "running":
 		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
-		card.Progress, card.TimeLeft = runningProgress(sample, s.printStat(printer.ID, current.ID))
+		card.Progress, card.TimeLeft = runningProgress(s.printStat(printer.ID, current.ID))
 	case card.Status == "error":
 		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.Thumbnail = current.PreviewURI()
 		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
-		card.Overlay = ErrorOverlay(current, sample.Event)
+		card.Overlay = ErrorOverlay(current)
 	case card.Status == "ready":
 		card.Order = order
 		card.JobName = panelJobName(next)
@@ -799,24 +792,17 @@ func localJobName(task string) string {
 	return "Local print"
 }
 
-// runningProgress prefers the live printer-stat percent. timeRemaining on that
-// stat is minutes. The telemetry sample's time remaining is seconds.
-func runningProgress(sample printago.PrintTelemetry, stat realtime.PrinterStat) (string, string) {
-	if stat.PrintPercent != nil {
-		left := ""
-		if stat.PrintMinutesLeft != nil {
-			left = FormatTimeLeft(*stat.PrintMinutesLeft * 60)
-		}
-		return FormatPercent(*stat.PrintPercent), left
-	}
-	if sample.Percent == nil {
+// runningProgress formats the printer-stat percent and the time left from that
+// stat's minutes. A nil percent returns empty strings.
+func runningProgress(stat realtime.PrinterStat) (string, string) {
+	if stat.PrintPercent == nil {
 		return "", ""
 	}
 	left := ""
-	if sample.TimeRemaining != nil {
-		left = FormatTimeLeft(*sample.TimeRemaining)
+	if stat.PrintMinutesLeft != nil {
+		left = FormatTimeLeft(*stat.PrintMinutesLeft * 60)
 	}
-	return FormatPercent(*sample.Percent), left
+	return FormatPercent(*stat.PrintPercent), left
 }
 
 func (s *Server) jobMaterials(

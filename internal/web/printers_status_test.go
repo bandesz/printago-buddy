@@ -20,31 +20,23 @@ func jobError(message string) *printago.PrintJob {
 	return job
 }
 
-func telemetryEvent(severity, message string) *printago.TelemetryEvent {
-	return &printago.TelemetryEvent{Severity: severity, Message: message}
-}
-
 func TestClassify(t *testing.T) {
 	printing := jobStatus("printing")
 	paused := jobStatus("paused")
 	sending := jobStatus("sending-to-printer")
 	failed := jobStatus("failed")
 	next := &printago.PrintJob{ID: "job-next"}
-	clog := telemetryEvent("error", "nozzle clog")
-	info := telemetryEvent("info", "heating")
 
 	tests := []struct {
 		name    string
 		online  bool
 		current *printago.PrintJob
-		event   *printago.TelemetryEvent
 		next    *printago.PrintJob
 		want    string
 	}{
 		{
-			name:    "offline wins over a current job and an error event",
-			current: printing,
-			event:   clog,
+			name:    "offline wins over a failed job",
+			current: failed,
 			next:    next,
 			want:    "offline",
 		},
@@ -55,42 +47,14 @@ func TestClassify(t *testing.T) {
 			want:    "error",
 		},
 		{
-			name:    "error event while paused",
+			name:    "failed job ahead of a next job",
 			online:  true,
-			current: paused,
-			event:   clog,
+			current: failed,
+			next:    next,
 			want:    "error",
 		},
 		{
-			name:    "error event with an empty message while paused",
-			online:  true,
-			current: paused,
-			event:   telemetryEvent("error", ""),
-			want:    "error",
-		},
-		{
-			name:   "error event without a current job",
-			online: true,
-			event:  clog,
-			next:   next,
-			want:   "error",
-		},
-		{
-			name:    "printing with an error event",
-			online:  true,
-			current: printing,
-			event:   clog,
-			want:    "error",
-		},
-		{
-			name:    "non-error event while paused",
-			online:  true,
-			current: paused,
-			event:   info,
-			want:    "running",
-		},
-		{
-			name:    "paused without an event",
+			name:    "paused job is running",
 			online:  true,
 			current: paused,
 			want:    "running",
@@ -129,7 +93,7 @@ func TestClassify(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := web.Classify(tt.online, tt.current, tt.event, tt.next)
+			got := web.Classify(tt.online, tt.current, tt.next)
 			if got != tt.want {
 				t.Errorf("Classify() = %q, want %q", got, tt.want)
 			}
@@ -556,63 +520,35 @@ func floatPtr(v float64) *float64 {
 }
 
 func TestErrorOverlay(t *testing.T) {
-	withMessage := jobError("filament runout")
-	emptyMessage := &printago.PrintJob{ErrorMessage: ptr("")}
-
 	tests := []struct {
-		name  string
-		job   *printago.PrintJob
-		event *printago.TelemetryEvent
-		want  string
+		name string
+		job  *printago.PrintJob
+		want string
 	}{
 		{
-			name:  "error event message",
-			job:   withMessage,
-			event: telemetryEvent("error", "nozzle clog"),
-			want:  "nozzle clog",
-		},
-		{
-			name:  "empty error event message uses the job error",
-			job:   withMessage,
-			event: telemetryEvent("error", ""),
-			want:  "filament runout",
-		},
-		{
-			name:  "non-error event uses the job error",
-			job:   withMessage,
-			event: telemetryEvent("info", "heating"),
-			want:  "filament runout",
-		},
-		{
-			name: "nil event uses the job error",
-			job:  withMessage,
+			name: "errorMessage",
+			job:  jobError("filament runout"),
 			want: "filament runout",
 		},
 		{
-			name:  "error event message without a job",
-			event: telemetryEvent("error", "nozzle clog"),
-			want:  "nozzle clog",
+			name: "empty errorMessage",
+			job:  &printago.PrintJob{ErrorMessage: ptr("")},
+			want: "Error",
 		},
 		{
-			name:  "non-error event and empty job message",
-			job:   emptyMessage,
-			event: telemetryEvent("warning", "slow"),
-			want:  "Error",
-		},
-		{
-			name: "nil event and nil error message",
+			name: "nil errorMessage",
 			job:  &printago.PrintJob{},
 			want: "Error",
 		},
 		{
-			name: "nil job and nil event",
+			name: "nil job",
 			want: "Error",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := web.ErrorOverlay(tt.job, tt.event)
+			got := web.ErrorOverlay(tt.job)
 			if got != tt.want {
 				t.Errorf("ErrorOverlay() = %q, want %q", got, tt.want)
 			}

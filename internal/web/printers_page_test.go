@@ -1048,10 +1048,12 @@ func TestPrintersPageRunningJob(t *testing.T) {
 
 	t.Run("printing", func(t *testing.T) {
 		api := newRunningClient(runningJob("printing", buildURI, partURI), &printago.PrintTelemetry{
-			Percent:       float64Ptr(42.5),
-			TimeRemaining: float64Ptr(4332),
+			Percent:       float64Ptr(99),
+			TimeRemaining: float64Ptr(1),
 		})
-		page := renderPrinters(t, newPrintersServer(t, api))
+		srv := newPrintersServer(t, api)
+		setJobProgress(t, srv, printerID, "job-run", 42.5, float64Ptr(72.2))
+		page := renderPrinters(t, srv)
 		article := assertRunningBlock(t, page, printerID)
 		if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
 			t.Fatalf("thumbnail src = %s, want %s", article, buildURI)
@@ -1062,7 +1064,7 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		assertFilamentChip(t, article)
 		assertClassText(t, article, "progress", "43%")
 		assertClassText(t, article, "time-left", "1h 12m")
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("thumbnail uri", func(t *testing.T) {
@@ -1074,20 +1076,22 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		if !strings.Contains(article, `<img class="job-thumbnail" src="`+partURI+`"`) {
 			t.Fatalf("thumbnail src = %s, want %s", article, partURI)
 		}
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("null time remaining", func(t *testing.T) {
 		api := newRunningClient(runningJob("printing", buildURI, ""), &printago.PrintTelemetry{
-			Percent: float64Ptr(10.2),
+			TimeRemaining: float64Ptr(4332),
 		})
-		page := renderPrinters(t, newPrintersServer(t, api))
+		srv := newPrintersServer(t, api)
+		setJobProgress(t, srv, printerID, "job-run", 10.2, nil)
+		page := renderPrinters(t, srv)
 		article := assertRunningBlock(t, page, printerID)
 		assertClassText(t, article, "progress", "10%")
 		if strings.Contains(article, `class="time-left"`) {
 			t.Fatalf("null timeRemaining rendered .time-left:\n%s", article)
 		}
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("missing sample", func(t *testing.T) {
@@ -1100,11 +1104,12 @@ func TestPrintersPageRunningJob(t *testing.T) {
 			t.Fatalf("missing sample dropped the thumbnail:\n%s", article)
 		}
 		assertFilamentChip(t, article)
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("null percent", func(t *testing.T) {
 		api := newRunningClient(runningJob("printing", buildURI, ""), &printago.PrintTelemetry{
+			Percent:       float64Ptr(42.5),
 			TimeRemaining: float64Ptr(90),
 		})
 		page := renderPrinters(t, newPrintersServer(t, api))
@@ -1114,7 +1119,7 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		if !strings.Contains(article, `<img class="job-thumbnail" src="`+buildURI+`"`) {
 			t.Fatalf("null percent dropped the thumbnail:\n%s", article)
 		}
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("empty preview", func(t *testing.T) {
@@ -1129,7 +1134,7 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		if strings.Contains(article, "<img") {
 			t.Fatalf("empty preview rendered img.job-thumbnail:\n%s", article)
 		}
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("paused", func(t *testing.T) {
@@ -1139,7 +1144,7 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		})
 		page := renderPrinters(t, newPrintersServer(t, api))
 		assertRunningBlock(t, page, printerID)
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 
 	t.Run("printer stats", func(t *testing.T) {
@@ -1177,18 +1182,22 @@ func TestPrintersPageRunningJob(t *testing.T) {
 		})
 		page := renderPrinters(t, srv)
 		article := assertRunningBlock(t, page, printerID)
-		assertClassText(t, article, "progress", "43%")
-		assertClassText(t, article, "time-left", "1h 12m")
+		assertNoProgress(t, article)
+		if strings.Contains(article, "8%") || strings.Contains(article, "43%") {
+			t.Fatalf("other job or telemetry supplied progress:\n%s", article)
+		}
 	})
 
 	t.Run("sending-to-printer", func(t *testing.T) {
 		api := newRunningClient(runningJob("sending-to-printer", buildURI, ""), &printago.PrintTelemetry{
-			Percent: float64Ptr(0),
+			Percent: float64Ptr(50),
 		})
-		page := renderPrinters(t, newPrintersServer(t, api))
+		srv := newPrintersServer(t, api)
+		setJobProgress(t, srv, printerID, "job-run", 0, nil)
+		page := renderPrinters(t, srv)
 		article := assertRunningBlock(t, page, printerID)
 		assertClassText(t, article, "progress", "0%")
-		assertCachedTelemetry(t, api)
+		assertNoTelemetryRead(t, api)
 	})
 }
 
@@ -1379,7 +1388,10 @@ func TestPrintersPageBadge(t *testing.T) {
 			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
 		})
 		page := renderPrinters(t, newPrintersServer(t, api))
-		assertPrinterBadge(t, page, "p-run", "Runner", "Error", "error")
+		assertPrinterBadge(t, page, "p-run", "Runner", "Paused", "running")
+		if strings.Contains(page, "nozzle clog") {
+			t.Fatalf("telemetry message rendered:\n%s", page)
+		}
 	})
 
 	t.Run("degraded running", func(t *testing.T) {
@@ -1560,10 +1572,9 @@ func TestPrintersPagePanel(t *testing.T) {
 		if strings.Contains(frag, partURI) {
 			t.Fatalf("thumbnail used thumbnailUri:\n%s", frag)
 		}
-		assertClassText(t, frag, "progress", "43%")
-		assertClassText(t, frag, "time-left", "1h 12m")
-		if strings.Contains(frag, "8%") {
-			t.Fatalf("stat for another print job supplied progress:\n%s", frag)
+		assertNoPanelProgress(t, frag)
+		if strings.Contains(frag, "8%") || strings.Contains(frag, "43%") {
+			t.Fatalf("stat for another print job or telemetry supplied progress:\n%s", frag)
 		}
 		if strings.Contains(frag, `id="panel-job-error"`) {
 			t.Fatalf("printing fragment has #panel-job-error:\n%s", frag)
@@ -1574,8 +1585,10 @@ func TestPrintersPagePanel(t *testing.T) {
 		t.Run("label", func(t *testing.T) {
 			job := runningJob("printing", buildURI, "")
 			job.Label = "Plate 1"
-			api := newRunningClient(job, &printago.PrintTelemetry{Percent: float64Ptr(1), TimeRemaining: float64Ptr(30)})
-			frag := panelFragment(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+			api := newRunningClient(job, &printago.PrintTelemetry{Percent: float64Ptr(40), TimeRemaining: float64Ptr(4332)})
+			srv := newPrintersServer(t, api)
+			setJobProgress(t, srv, "p-run", "job-run", 1, float64Ptr(0.5))
+			frag := panelFragment(t, renderPrinters(t, srv), "p-run")
 			assertPanelHeading(t, frag, "Runner", "Printing")
 			assertPanelJob(t, frag, "Plate 1", buildURI, true)
 			assertClassText(t, frag, "progress", "1%")
@@ -1600,10 +1613,12 @@ func TestPrintersPagePanel(t *testing.T) {
 		job := runningJob("sending-to-printer", buildURI, partURI)
 		job.PartName = "Widget"
 		api := newRunningClient(job, &printago.PrintTelemetry{
-			Percent:       float64Ptr(0),
-			TimeRemaining: float64Ptr(90),
+			Percent:       float64Ptr(40),
+			TimeRemaining: float64Ptr(4332),
 		})
-		frag := panelFragment(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
+		srv := newPrintersServer(t, api)
+		setJobProgress(t, srv, "p-run", "job-run", 0, float64Ptr(1.5))
+		frag := panelFragment(t, renderPrinters(t, srv), "p-run")
 		assertPanelHeading(t, frag, "Runner", "Sending")
 		assertPanelJob(t, frag, "Widget", buildURI, true)
 		if strings.Contains(frag, partURI) {
@@ -1622,28 +1637,35 @@ func TestPrintersPagePanel(t *testing.T) {
 		job.ErrorMessage = &stored
 		const full = "nozzle clog on the left extruder and then the right"
 		api := newRunningClient(job, &printago.PrintTelemetry{
-			Percent:       float64Ptr(42.5),
-			TimeRemaining: float64Ptr(4332),
+			Percent:       float64Ptr(99),
+			TimeRemaining: float64Ptr(1),
 			Event:         &printago.TelemetryEvent{Severity: "error", Message: full},
 		})
 		srv := newPrintersServer(t, api)
 		current := 210.0
+		percent := 42.5
+		minutes := 72.2
 		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
 			return map[string]realtime.PrinterStat{
-				"p-run": {Heaters: []realtime.Heater{{Kind: "nozzle", Index: 0, Current: &current}}},
+				"p-run": {
+					PrintJobID:       "job-run",
+					PrintPercent:     &percent,
+					PrintMinutesLeft: &minutes,
+					Heaters:          []realtime.Heater{{Kind: "nozzle", Index: 0, Current: &current}},
+				},
 			}
 		})
 		frag := panelFragment(t, renderPrinters(t, srv), "p-run")
-		assertPanelHeading(t, frag, "Runner", "Error")
+		assertPanelHeading(t, frag, "Runner", "Paused")
 		assertPanelJob(t, frag, "Bracket", "", true)
-		if strings.Contains(frag, "not shown") || strings.Contains(frag, stored) {
-			t.Fatalf("error fragment used the label or errorMessage:\n%s", frag)
+		if strings.Contains(frag, "not shown") || strings.Contains(frag, stored) || strings.Contains(frag, full) {
+			t.Fatalf("paused fragment showed the label, errorMessage, or telemetry message:\n%s", frag)
 		}
-		want := `<div id="panel-job-error">` + full + `</div>`
-		if !strings.Contains(frag, want) {
-			t.Fatalf("#panel-job-error = want %q\n%s", full, frag)
+		if strings.Contains(frag, `id="panel-job-error"`) {
+			t.Fatalf("paused fragment has #panel-job-error:\n%s", frag)
 		}
-		assertNoPanelProgress(t, frag)
+		assertClassText(t, frag, "progress", "43%")
+		assertClassText(t, frag, "time-left", "1h 12m")
 		assertPanelTemps(t, frag, "Nozzle 210°")
 	})
 
@@ -1776,7 +1798,10 @@ func TestPrintersPageJobControls(t *testing.T) {
 			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
 		})
 		frag := panelTemplate(t, renderPrinters(t, newPrintersServer(t, api)), "p-run")
-		assertJobActions(t, frag, jobID, false, false)
+		assertJobActions(t, frag, jobID, false, true)
+		if strings.Contains(frag, "nozzle clog") {
+			t.Fatalf("telemetry message rendered:\n%s", frag)
+		}
 	})
 
 	t.Run("ready", func(t *testing.T) {
@@ -1867,7 +1892,10 @@ func TestPrintersPagePrinterControls(t *testing.T) {
 			Event: &printago.TelemetryEvent{Severity: "error", Message: "nozzle clog"},
 		}
 		page := renderJobChamber(t, "paused", sample, "")
-		assertCurrentJobCommands(t, page, "p-run", "job-run", false, false, false)
+		assertCurrentJobCommands(t, page, "p-run", "job-run", false, true, false)
+		if strings.Contains(page, "nozzle clog") {
+			t.Fatalf("telemetry message rendered:\n%s", page)
+		}
 	})
 
 	t.Run("degraded running", func(t *testing.T) {
@@ -2475,29 +2503,29 @@ func TestPrintersPageErrorOverlay(t *testing.T) {
 		})
 
 		page := renderPrinters(t, newPrintersServer(t, api))
-		article := assertStatusBlock(t, page, printerID, "error", "#dc2626")
-		assertClassText(t, article, "error-overlay", "nozzle clog")
-		assertOverlayTitleEqualsText(t, article)
-		if strings.Contains(article, "filament runout") {
-			t.Fatalf("overlay used the job errorMessage:\n%s", article)
+		article := assertRunningBlock(t, page, printerID)
+		if strings.Contains(article, "error-overlay") {
+			t.Fatalf("paused error event rendered .error-overlay:\n%s", article)
+		}
+		if strings.Contains(article, "nozzle clog") || strings.Contains(article, "filament runout") {
+			t.Fatalf("paused error event showed a telemetry or job message:\n%s", article)
 		}
 		assertJobThumbnail(t, article, buildURI, partURI)
 		assertFilamentChip(t, article)
-		assertOverlayOnThumbnail(t, article)
 		assertNoProgress(t, article)
-		assertReadyToggle(t, article, printerID, false)
 	})
 
 	t.Run("paused info event", func(t *testing.T) {
-		// The cache stores only the latest event, so an older error is this info event.
 		job := runningJob("paused", buildURI, partURI)
 		api := newRunningClient(job, &printago.PrintTelemetry{
-			Percent:       float64Ptr(42.5),
-			TimeRemaining: float64Ptr(4332),
+			Percent:       float64Ptr(1),
+			TimeRemaining: float64Ptr(30),
 			Event:         &printago.TelemetryEvent{Severity: "info", Message: "heating"},
 		})
+		srv := newPrintersServer(t, api)
+		setJobProgress(t, srv, printerID, "job-run", 42.5, float64Ptr(72.2))
 
-		page := renderPrinters(t, newPrintersServer(t, api))
+		page := renderPrinters(t, srv)
 		article := assertRunningBlock(t, page, printerID)
 		if strings.Contains(article, "error-overlay") {
 			t.Fatalf("info event rendered .error-overlay:\n%s", article)
@@ -4094,6 +4122,19 @@ func articleByID(t *testing.T, pageHTML, id string) string {
 	return pageHTML[start : i+endRel+len("</article>")]
 }
 
+func setJobProgress(t *testing.T, srv *Server, printerID, jobID string, percent float64, minutes *float64) {
+	t.Helper()
+	srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+		return map[string]realtime.PrinterStat{
+			printerID: {
+				PrintJobID:       jobID,
+				PrintPercent:     &percent,
+				PrintMinutesLeft: minutes,
+			},
+		}
+	})
+}
+
 func newPrintersServer(t *testing.T, api *viewClient) *Server {
 	t.Helper()
 	return newPrintersPlanServer(t, api, nil)
@@ -4353,23 +4394,16 @@ func assertNoTelemetryBanner(t *testing.T, pageHTML string) {
 	}
 }
 
-func assertCachedTelemetry(t *testing.T, api *viewClient) {
+func assertNoTelemetryRead(t *testing.T, api *viewClient) {
 	t.Helper()
 	if api.telemetryREST != 0 {
 		t.Fatalf("GetPrintJobTelemetry REST calls = %d, want 0", api.telemetryREST)
 	}
 	calls := api.callList()
-	cached := false
 	for _, call := range calls {
-		if call == "get-print-job-telemetry" {
-			t.Fatalf("calls = %v, want no GetPrintJobTelemetry REST call", calls)
+		if call == "get-print-job-telemetry" || call == "get-telemetry" {
+			t.Fatalf("calls = %v, want no GetPrintJobTelemetry", calls)
 		}
-		if call == "get-telemetry" {
-			cached = true
-		}
-	}
-	if !cached {
-		t.Fatalf("calls = %v, want the cached get-telemetry read", calls)
 	}
 }
 

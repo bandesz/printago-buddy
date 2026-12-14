@@ -67,13 +67,12 @@ func countdownMinutes(stat realtime.PrinterStat) (int, bool) {
 
 // Classify returns offline, error, running, ready, or unmatched.
 // online false is offline. current is the known current job, or nil when
-// there is none. event is the latest cached telemetry event, or nil.
-// next is the printer's next job, or nil when there is none.
-func Classify(online bool, current *printago.PrintJob, event *printago.TelemetryEvent, next *printago.PrintJob) string {
+// there is none. next is the printer's next job, or nil when there is none.
+func Classify(online bool, current *printago.PrintJob, next *printago.PrintJob) string {
 	if !online {
 		return "offline"
 	}
-	if (current != nil && current.Status == "failed") || (event != nil && event.Severity == "error") {
+	if current != nil && current.Status == "failed" {
 		return "error"
 	}
 	if current != nil && runningStatus(current.Status) {
@@ -173,12 +172,9 @@ func FormatTimeLeft(seconds float64) string {
 	return fmt.Sprintf("%dh %dm", hours, minutes)
 }
 
-// ErrorOverlay returns the latest error event message when that message is
-// non-empty, then the job errorMessage, then Error.
-func ErrorOverlay(job *printago.PrintJob, event *printago.TelemetryEvent) string {
-	if event != nil && event.Severity == "error" && event.Message != "" {
-		return event.Message
-	}
+// ErrorOverlay returns the job errorMessage when that string is non-empty,
+// otherwise Error.
+func ErrorOverlay(job *printago.PrintJob) string {
 	if job != nil && job.ErrorMessage != nil && *job.ErrorMessage != "" {
 		return *job.ErrorMessage
 	}

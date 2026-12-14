@@ -119,7 +119,7 @@ func parsePageTemplate(base *template.Template, file, label, liveJS string) (*te
 }
 
 // SetPrinterStats stores the function the printers page reads for live print
-// progress. A nil function leaves progress on the telemetry cache.
+// progress. A nil function leaves progress empty.
 func (s *Server) SetPrinterStats(fn func() map[string]realtime.PrinterStat) {
 	s.printerStats = fn
 }

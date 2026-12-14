@@ -1601,6 +1601,7 @@ func TestStoreConnectedAppliesBufferAfterSnapshot(t *testing.T) {
 		t.Fatalf("job = partName %q status %q label %q, want before, queued, from-during", job.PartName, job.Status, job.Label)
 	}
 	assertSnapshotFieldsKept(t, job, "build-rest", buildURI, partURI)
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreConnectedEmptyBufferCallsOnChange(t *testing.T) {
@@ -1609,6 +1610,7 @@ func TestStoreConnectedEmptyBufferCallsOnChange(t *testing.T) {
 	release := make(chan struct{})
 	client := &snapshotClient{
 		jobs:             []printago.PrintJob{{ID: "job1", PartName: "from-rest"}},
+		activeJobs:       []printago.PrintJob{{ID: "job-printing", Status: "printing", QueueOrder: 1}},
 		blockGetPrinters: blockFirstCall(entered, release),
 	}
 	store := printago.NewStore(client)
@@ -1641,6 +1643,10 @@ func TestStoreConnectedEmptyBufferCallsOnChange(t *testing.T) {
 	}
 	if store.PrintJobs()["job1"].PartName != "from-rest" {
 		t.Fatalf("job = %+v, want the snapshot", store.PrintJobs()["job1"])
+	}
+	assertNoTelemetryFetch(t, client)
+	if active := activeByID(t, store); active["job-printing"].Status != "printing" {
+		t.Fatalf("active jobs = %+v, want the printing row", active)
 	}
 }
 
@@ -1676,6 +1682,7 @@ func TestStoreConnectedGenerationMismatchSkipsOnChange(t *testing.T) {
 	if !store.ApplyPaused() {
 		t.Fatal("apply was unpaused after the generation changed")
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshStartedBeforeConnectedDoesNotWrite(t *testing.T) {
@@ -4352,6 +4359,7 @@ func TestStoreRefreshActivePrintJobs(t *testing.T) {
 	if callCount(client.snapshotCalls(), "GetActivePrintJobs") != 1 {
 		t.Fatalf("GetActivePrintJobs calls = %d, want 1", callCount(client.snapshotCalls(), "GetActivePrintJobs"))
 	}
+	assertNoTelemetryFetch(t, client)
 
 	client.mu.Lock()
 	client.calls = nil
@@ -4368,6 +4376,7 @@ func TestStoreRefreshActivePrintJobs(t *testing.T) {
 	if active[failedID].Status != "failed" || active[printingID].PartName != "live" {
 		t.Fatalf("snapshot active jobs = %+v, want both rows", active)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsUsesStoredPrinterWhenReadFails(t *testing.T) {
@@ -4392,6 +4401,7 @@ func TestStoreRefreshActivePrintJobsUsesStoredPrinterWhenReadFails(t *testing.T)
 	if store.Printers()["p1"].Name != "A" {
 		t.Fatalf("printer = %+v, want the stored printer kept", store.Printers()["p1"])
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsNotFound(t *testing.T) {
@@ -4426,6 +4436,7 @@ func TestStoreRefreshActivePrintJobsNotFound(t *testing.T) {
 	if len(printCalls) != 1 || printCalls[0] != missingAPI {
 		t.Fatalf("GetPrintJob calls = %v, want %s", printCalls, missingAPI)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsNon404Containing404KeepsPrevious(t *testing.T) {
@@ -4479,6 +4490,7 @@ func TestStoreRefreshActivePrintJobsNon404Containing404KeepsPrevious(t *testing.
 			if got := store.RESTAt("active_print_jobs"); !got.Equal(loadedAt) {
 				t.Errorf("RESTAt(active_print_jobs) = %s, want previous %s", got, loadedAt)
 			}
+			assertNoTelemetryFetch(t, client)
 		})
 	}
 }
@@ -4600,6 +4612,7 @@ func TestStoreRefreshActivePrintJobsErrorKeepsPrevious(t *testing.T) {
 	if got := store.RESTAt("active_print_jobs"); !got.Equal(emptyAt) {
 		t.Errorf("RESTAt(active_print_jobs) = %s, want %s", got, emptyAt)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsKeepsTouchedDuringRead(t *testing.T) {
@@ -4682,6 +4695,7 @@ func TestStoreRefreshActivePrintJobsKeepsTouchedDuringRead(t *testing.T) {
 	if _, ok := store.PrintJobs()["job-drop"]; !ok {
 		t.Fatal("pending merge removed an active id from the pending map before the pending refresh")
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsPendingMergeKeepsRows(t *testing.T) {
@@ -4700,6 +4714,7 @@ func TestStoreRefreshActivePrintJobsPendingMergeKeepsRows(t *testing.T) {
 	if active["active-1"].PartName != "plate" || active["active-1"].Status != "printing" {
 		t.Fatalf("active jobs = %+v, want active-1 kept", active)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsPartIDs(t *testing.T) {
@@ -4782,6 +4797,7 @@ func TestStoreRefreshActivePrintJobsPartIDs(t *testing.T) {
 	if got := store.RESTAt("part_material_assignments"); !got.Equal(first) {
 		t.Errorf("assignment RESTAt = %s, want previous %s", got, first)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsConnectUnionsActivePartIDs(t *testing.T) {
@@ -4814,6 +4830,7 @@ func TestStoreRefreshActivePrintJobsConnectUnionsActivePartIDs(t *testing.T) {
 	if store.PartMaterialAssignments()["a-active"].PartID != partActive {
 		t.Fatalf("assignments = %+v, want the active-only assignment", store.PartMaterialAssignments())
 	}
+	assertNoTelemetryFetch(t, client)
 
 	client.mu.Lock()
 	client.calls = nil
@@ -4835,6 +4852,7 @@ func TestStoreRefreshActivePrintJobsConnectUnionsActivePartIDs(t *testing.T) {
 	if _, ok := store.PartMaterialAssignments()["a-active"]; ok {
 		t.Fatal("second connect kept the first active-only assignment")
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshActivePrintJobsConnectUsesStoredActivePartIDs(t *testing.T) {
@@ -4856,6 +4874,7 @@ func TestStoreRefreshActivePrintJobsConnectUsesStoredActivePartIDs(t *testing.T)
 	if store.PartMaterialAssignments()["a-active"].MaterialID != "m-old" {
 		t.Fatalf("assignments = %+v, want the stored active assignment", store.PartMaterialAssignments())
 	}
+	assertNoTelemetryFetch(t, client)
 
 	client.mu.Lock()
 	client.calls = nil
@@ -4878,6 +4897,7 @@ func TestStoreRefreshActivePrintJobsConnectUsesStoredActivePartIDs(t *testing.T)
 	if active["active-only"].PartID == nil || *active["active-only"].PartID != partActive {
 		t.Fatalf("active jobs = %+v, want the stored active job kept", active)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func partAssignmentCalls(client *snapshotClient) map[string]int {
@@ -4924,6 +4944,7 @@ func TestStoreRefreshActivePrintJobsStaleReadDoesNotWrite(t *testing.T) {
 	if got := store.RESTAt("active_print_jobs"); !got.IsZero() {
 		t.Errorf("RESTAt(active_print_jobs) = %s, want unset", got)
 	}
+	assertNoTelemetryFetch(t, client)
 }
 
 func TestStoreRefreshLoopSkipsActivePrintJobs(t *testing.T) {
@@ -6050,6 +6071,13 @@ func assertNotLoaded(t *testing.T, err error, want string) {
 	}
 }
 
+func assertNoTelemetryFetch(t *testing.T, client *snapshotClient) {
+	t.Helper()
+	if sawCall(client, "GetPrintJobTelemetry") {
+		t.Fatal("GetPrintJobTelemetry was called")
+	}
+}
+
 func sawCall(client *snapshotClient, method string) bool {
 	for _, call := range client.snapshotCalls() {
 		if call.method == method {
@@ -6137,9 +6165,9 @@ func assertSnapshotCallOrder(t *testing.T, calls []snapshotCall, want []snapshot
 	}
 	for _, call := range calls[len(prefix):] {
 		switch call.method {
-		case "GetPartMaterialAssignments", "GetActivePrintJobs", "GetPrintJob", "GetPrintJobTelemetry":
+		case "GetPartMaterialAssignments", "GetActivePrintJobs", "GetPrintJob":
 		default:
-			t.Fatalf("call %s after print jobs, want active jobs, telemetry, or part assignments", call.method)
+			t.Fatalf("call %s after print jobs, want active jobs or part assignments", call.method)
 		}
 	}
 	if want == nil {
@@ -6165,7 +6193,6 @@ func assertSnapshotReadsOnly(t *testing.T, calls []snapshotCall) {
 		"GetPrintJobs":               true,
 		"GetActivePrintJobs":         true,
 		"GetPrintJob":                true,
-		"GetPrintJobTelemetry":       true,
 		"GetPartMaterialAssignments": true,
 	}
 	for _, call := range calls {
@@ -6572,7 +6599,7 @@ func (c *snapshotClient) RunQueue(context.Context) error {
 	return errors.New("unexpected RunQueue")
 }
 
-func TestStoreTelemetryCacheFetchesQualifyingJobs(t *testing.T) {
+func TestStoreTelemetryDoesNotFetch(t *testing.T) {
 	for _, refresh := range []struct {
 		name string
 		run  func(*printago.Store)
@@ -6587,35 +6614,27 @@ func TestStoreTelemetryCacheFetchesQualifyingJobs(t *testing.T) {
 		t.Run(refresh.name, func(t *testing.T) {
 			ctx := context.Background()
 			store, client := newTelemetryStore()
-			var seen *float64
-			store.SetOnChange(func() {
-				sample, err := store.GetPrintJobTelemetry(ctx, "job-printing")
-				if err != nil {
-					t.Errorf("GetPrintJobTelemetry: %v", err)
-				}
-				seen = sample.Percent
-			})
-
 			refresh.run(store)
 
-			assertTelemetryIDs(t, client, []string{"job-failed", "job-paused", "job-printing", "job-sending"})
-			assertCachedTelemetry(t, store, "job-printing", floatPtr(11), nil, nil)
-			assertCachedTelemetry(t, store, "job-paused", nil, floatPtr(15), nil)
-			assertCachedTelemetry(t, store, "job-sending", floatPtr(33), floatPtr(30), nil)
-			assertCachedTelemetry(t, store, "job-failed", floatPtr(44), nil, &printago.TelemetryEvent{
-				Severity: "error", Message: "jam", At: "2026-01-01T00:00:00Z",
-			})
-			if seen == nil || *seen != 11 {
-				t.Fatalf("OnChange saw percent %v, want 11", seen)
+			if telemetryCallCount(client) != 0 {
+				t.Fatalf("GetPrintJobTelemetry calls = %d, want 0", telemetryCallCount(client))
 			}
-
+			active := activeByID(t, store)
+			for _, id := range []string{"job-printing", "job-paused", "job-sending", "job-failed", "job-done"} {
+				if _, ok := active[id]; !ok {
+					t.Fatalf("active jobs missing %s: %+v", id, active)
+				}
+			}
+			if active["job-printing"].Status != "printing" || active["job-failed"].Status != "failed" {
+				t.Fatalf("active jobs = %+v, want the snapshot rows", active)
+			}
 			before := telemetryCallCount(client)
-			missing, err := store.GetPrintJobTelemetry(ctx, "missing")
+			missing, err := store.GetPrintJobTelemetry(ctx, "job-printing")
 			if err != nil {
 				t.Fatalf("GetPrintJobTelemetry: %v", err)
 			}
 			if missing != (printago.PrintTelemetry{}) {
-				t.Fatalf("missing telemetry = %+v, want the zero value", missing)
+				t.Fatalf("cached telemetry = %+v, want the zero value", missing)
 			}
 			if telemetryCallCount(client) != before {
 				t.Fatal("GetPrintJobTelemetry called the inner client")
@@ -6624,60 +6643,52 @@ func TestStoreTelemetryCacheFetchesQualifyingJobs(t *testing.T) {
 	}
 }
 
-func TestStoreTelemetryCacheKeepsPreviousSample(t *testing.T) {
-	ctx := context.Background()
-	store, client := newTelemetryStore()
-	calls := countChanges(store)
-	store.RefreshActivePrintJobs(ctx)
-
-	client.mu.Lock()
-	client.calls = nil
-	client.telemetryErr = map[string]error{"job-printing": errors.New("telemetry down")}
-	client.telemetry["job-paused"] = printago.PrintTelemetry{Percent: floatPtr(80), TimeRemaining: floatPtr(7)}
-	client.mu.Unlock()
-	before := calls()
-
-	store.RefreshActivePrintJobs(ctx)
-
-	if calls() != before+1 {
-		t.Fatalf("OnChange calls = %d, want %d", calls(), before+1)
-	}
-	assertTelemetryIDs(t, client, []string{"job-failed", "job-paused", "job-printing", "job-sending"})
-	assertCachedTelemetry(t, store, "job-printing", floatPtr(11), nil, nil)
-	assertCachedTelemetry(t, store, "job-paused", floatPtr(80), floatPtr(7), nil)
-	assertCachedTelemetry(t, store, "job-sending", floatPtr(33), floatPtr(30), nil)
-}
-
-func TestStoreTelemetryCacheDropsInactiveID(t *testing.T) {
-	ctx := context.Background()
-	store, client := newTelemetryStore()
-	store.RefreshActivePrintJobs(ctx)
-
-	client.mu.Lock()
-	client.activeJobs = []printago.PrintJob{
-		{ID: "job-printing", Status: "printing", QueueOrder: 1},
-	}
-	client.mu.Unlock()
-
-	store.RefreshActivePrintJobs(ctx)
-
-	assertCachedTelemetry(t, store, "job-printing", floatPtr(11), nil, nil)
-	got, err := store.GetPrintJobTelemetry(ctx, "job-paused")
-	if err != nil {
-		t.Fatalf("GetPrintJobTelemetry: %v", err)
-	}
-	if got != (printago.PrintTelemetry{}) {
-		t.Fatalf("dropped telemetry = %+v, want the zero value", got)
-	}
-}
-
-func TestStoreTelemetryCacheActiveErrorKeepsSample(t *testing.T) {
+func TestStoreTelemetryRefreshReplacesActiveRows(t *testing.T) {
 	ctx := context.Background()
 	store, client := newTelemetryStore()
 	calls := countChanges(store)
 	store.RefreshActivePrintJobs(ctx)
 	if calls() != 1 {
 		t.Fatalf("OnChange calls = %d, want 1", calls())
+	}
+
+	client.mu.Lock()
+	client.calls = nil
+	client.activeJobs = []printago.PrintJob{
+		{ID: "job-printing", Status: "printing", QueueOrder: 1, PartName: "still"},
+	}
+	client.telemetry["job-paused"] = printago.PrintTelemetry{Percent: floatPtr(80), TimeRemaining: floatPtr(7)}
+	client.mu.Unlock()
+
+	store.RefreshActivePrintJobs(ctx)
+
+	if calls() != 2 {
+		t.Fatalf("OnChange calls = %d, want 2", calls())
+	}
+	assertNoTelemetryFetch(t, client)
+	active := activeByID(t, store)
+	if len(active) != 1 || active["job-printing"].PartName != "still" {
+		t.Fatalf("active jobs = %+v, want the replaced printing row", active)
+	}
+	got, err := store.GetPrintJobTelemetry(ctx, "job-printing")
+	if err != nil {
+		t.Fatalf("GetPrintJobTelemetry: %v", err)
+	}
+	if got != (printago.PrintTelemetry{}) {
+		t.Fatalf("cached telemetry = %+v, want the zero value", got)
+	}
+}
+
+func TestStoreTelemetryActiveErrorKeepsRows(t *testing.T) {
+	ctx := context.Background()
+	store, client := newTelemetryStore()
+	calls := countChanges(store)
+	store.RefreshActivePrintJobs(ctx)
+	if calls() != 1 {
+		t.Fatalf("OnChange calls = %d, want 1", calls())
+	}
+	if telemetryCallCount(client) != 0 {
+		t.Fatalf("GetPrintJobTelemetry calls = %d, want 0", telemetryCallCount(client))
 	}
 
 	client.mu.Lock()
@@ -6692,20 +6703,24 @@ func TestStoreTelemetryCacheActiveErrorKeepsSample(t *testing.T) {
 	if calls() != 1 {
 		t.Fatalf("OnChange calls = %d, want 1 after the failed refresh", calls())
 	}
-	if sawCall(client, "GetPrintJobTelemetry") {
-		t.Fatal("GetPrintJobTelemetry ran after the active read failed")
+	assertNoTelemetryFetch(t, client)
+	active := activeByID(t, store)
+	if active["job-printing"].Status != "printing" {
+		t.Fatalf("active jobs = %+v, want the previous printing row", active)
 	}
-	assertCachedTelemetry(t, store, "job-printing", floatPtr(11), nil, nil)
-	got, err := store.GetPrintJobTelemetry(ctx, "job-2")
+	if _, ok := active["job-2"]; ok {
+		t.Fatalf("active jobs = %+v, want job-2 omitted", active)
+	}
+	got, err := store.GetPrintJobTelemetry(ctx, "job-printing")
 	if err != nil {
 		t.Fatalf("GetPrintJobTelemetry: %v", err)
 	}
 	if got != (printago.PrintTelemetry{}) {
-		t.Fatalf("job-2 telemetry = %+v, want none", got)
+		t.Fatalf("cached telemetry = %+v, want the zero value", got)
 	}
 }
 
-func TestStoreTelemetryCacheAgeDoesNotChangeDataStatus(t *testing.T) {
+func TestStoreTelemetryAgeDoesNotChangeDataStatus(t *testing.T) {
 	start := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	client := loadedClient()
 	client.activeJobs = []printago.PrintJob{{
@@ -6724,25 +6739,34 @@ func TestStoreTelemetryCacheAgeDoesNotChangeDataStatus(t *testing.T) {
 	refreshExcept(store, "")
 	store.RefreshActivePrintJobs(context.Background())
 	if got := store.DataStatusText(); got != "" {
-		t.Fatalf("DataStatusText = %q, want empty when the telemetry event is old", got)
+		t.Fatalf("DataStatusText = %q, want empty when the client holds an old telemetry sample", got)
+	}
+	if telemetryCallCount(client) != 0 {
+		t.Fatalf("GetPrintJobTelemetry calls = %d, want 0", telemetryCallCount(client))
 	}
 
 	setClock(clock, start.Add(2*time.Minute))
 	client.mu.Lock()
+	client.calls = nil
 	client.telemetryErr = map[string]error{"job-active": errors.New("telemetry down")}
 	client.mu.Unlock()
 	refreshExcept(store, "")
 	store.RefreshActivePrintJobs(context.Background())
 
 	if got := store.DataStatusText(); got != "" {
-		t.Fatalf("DataStatusText = %q, want empty when only the cached sample is old", got)
+		t.Fatalf("DataStatusText = %q, want empty after the second refresh", got)
 	}
-	assertCachedTelemetry(t, store, "job-active", floatPtr(42.5), nil, &printago.TelemetryEvent{
-		Severity: "info", Message: "old", At: "2020-01-01T00:00:00Z",
-	})
+	assertNoTelemetryFetch(t, client)
+	got, err := store.GetPrintJobTelemetry(context.Background(), "job-active")
+	if err != nil {
+		t.Fatalf("GetPrintJobTelemetry: %v", err)
+	}
+	if got != (printago.PrintTelemetry{}) {
+		t.Fatalf("cached telemetry = %+v, want the zero value", got)
+	}
 }
 
-func TestStoreTelemetryCacheOnChangeWhenSampleChanges(t *testing.T) {
+func TestStoreTelemetryOnChangeIgnoresClientSample(t *testing.T) {
 	ctx := context.Background()
 	client := &snapshotClient{
 		activeJobs: []printago.PrintJob{{
@@ -6753,17 +6777,13 @@ func TestStoreTelemetryCacheOnChangeWhenSampleChanges(t *testing.T) {
 		},
 	}
 	store := printago.NewStore(client)
-	var seen []float64
+	var seen []bool
 	store.SetOnChange(func() {
 		sample, err := store.GetPrintJobTelemetry(ctx, "job-1")
 		if err != nil {
 			t.Errorf("GetPrintJobTelemetry: %v", err)
 		}
-		if sample.Percent == nil {
-			t.Errorf("OnChange percent = nil, want a sample")
-			return
-		}
-		seen = append(seen, *sample.Percent)
+		seen = append(seen, sample == printago.PrintTelemetry{})
 	})
 
 	store.RefreshActivePrintJobs(ctx)
@@ -6779,8 +6799,11 @@ func TestStoreTelemetryCacheOnChangeWhenSampleChanges(t *testing.T) {
 	if len(jobs) != 1 || jobs[0].ID != "job-1" || jobs[0].PartName != "same" {
 		t.Fatalf("jobs = %+v, want the same active row", jobs)
 	}
-	if !reflect.DeepEqual(seen, []float64{10, 80}) {
-		t.Fatalf("OnChange percents = %v, want [10 80]", seen)
+	if telemetryCallCount(client) != 0 {
+		t.Fatalf("GetPrintJobTelemetry calls = %d, want 0", telemetryCallCount(client))
+	}
+	if len(seen) != 2 || !seen[0] || !seen[1] {
+		t.Fatalf("OnChange cache empty = %v, want [true true]", seen)
 	}
 }
 
@@ -6811,41 +6834,4 @@ func newTelemetryStore() (*printago.Store, *snapshotClient) {
 
 func telemetryCallCount(client *snapshotClient) int {
 	return callCount(client.snapshotCalls(), "GetPrintJobTelemetry")
-}
-
-func assertTelemetryIDs(t *testing.T, client *snapshotClient, want []string) {
-	t.Helper()
-	got := map[string]int{}
-	for _, call := range client.snapshotCalls() {
-		if call.method == "GetPrintJobTelemetry" {
-			got[call.partID]++
-		}
-	}
-	if len(got) != len(want) {
-		t.Fatalf("GetPrintJobTelemetry calls = %+v, want %v", client.snapshotCalls(), want)
-	}
-	for _, id := range want {
-		if got[id] != 1 {
-			t.Fatalf("GetPrintJobTelemetry calls = %+v, want %v once each", client.snapshotCalls(), want)
-		}
-	}
-}
-
-func assertCachedTelemetry(t *testing.T, store *printago.Store, id string, percent, remain *float64, event *printago.TelemetryEvent) {
-	t.Helper()
-	got, err := store.GetPrintJobTelemetry(context.Background(), id)
-	if err != nil {
-		t.Fatalf("GetPrintJobTelemetry(%s): %v", id, err)
-	}
-	assertFloatPtr(t, id+" percent", got.Percent, percent)
-	assertFloatPtr(t, id+" timeRemaining", got.TimeRemaining, remain)
-	if event == nil {
-		if got.Event != nil {
-			t.Fatalf("%s event = %+v, want nil", id, *got.Event)
-		}
-		return
-	}
-	if got.Event == nil || *got.Event != *event {
-		t.Fatalf("%s event = %+v, want %+v", id, got.Event, *event)
-	}
 }

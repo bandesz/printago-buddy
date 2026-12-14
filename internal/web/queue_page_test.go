@@ -266,18 +266,11 @@ func TestQueuePageDataStatusStale(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetPrintJobTelemetry: %v", err)
 		}
-		if sample.Event == nil || sample.Event.At != "2020-01-01T00:00:00Z" {
-			t.Fatalf("telemetry = %+v, want the sample from 2020", sample)
-		}
-		eventAt, err := time.Parse(time.RFC3339, sample.Event.At)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cs.now.Sub(eventAt) <= time.Minute {
-			t.Fatalf("telemetry age = %s, want older than one minute", cs.now.Sub(eventAt))
+		if sample != (printago.PrintTelemetry{}) {
+			t.Fatalf("telemetry = %+v, want the cache left empty", sample)
 		}
 		if got := cs.store.DataStatusText(); got != "" {
-			t.Fatalf("DataStatusText = %q, want empty when only the telemetry sample is old", got)
+			t.Fatalf("DataStatusText = %q, want empty when the client holds an old telemetry sample", got)
 		}
 
 		srv := newViewServer(t, api, nil)
