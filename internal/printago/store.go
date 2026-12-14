@@ -22,7 +22,7 @@ const (
 	partAssignmentsEntity  = "part_material_assignments"
 	applyIdleWait          = 200 * time.Millisecond
 	refreshShortInterval   = time.Minute
-	refreshLongInterval    = 5 * time.Minute
+	pendingReadTimeout     = 10 * time.Second
 	refreshStatusInterval  = time.Second
 	dataStaleText          = "Data is stale"
 )
@@ -80,7 +80,6 @@ type Store struct {
 	idleWait      time.Duration
 	onChange      func()
 	shortEvery    time.Duration
-	longEvery     time.Duration
 	statusEvery   time.Duration
 	announced     string
 	wake          chan struct{}
@@ -129,7 +128,6 @@ func NewStore(inner ClientInterface) *Store {
 		paused:        true,
 		idleWait:      applyIdleWait,
 		shortEvery:    refreshShortInterval,
-		longEvery:     refreshLongInterval,
 		statusEvery:   refreshStatusInterval,
 		wake:          make(chan struct{}, 1),
 		touched:       map[string]map[string]struct{}{},
@@ -1013,17 +1011,14 @@ func (s *Store) SetOnChange(fn func()) {
 	s.mu.Unlock()
 }
 
-// SetRefreshEvery sets how often Run refreshes short-lived collections,
-// long-lived collections, and checks DataStatusText. A non-positive duration
-// keeps the current interval. Call it before Run.
+// SetRefreshEvery sets how often Run reads pending print jobs and checks
+// DataStatusText. The long duration is ignored. A non-positive duration keeps
+// the current interval. Call it before Run.
 func (s *Store) SetRefreshEvery(short, long, status time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if short > 0 {
 		s.shortEvery = short
-	}
-	if long > 0 {
-		s.longEvery = long
 	}
 	if status > 0 {
 		s.statusEvery = status
@@ -1054,25 +1049,20 @@ func (s *Store) DataStatusText() string {
 	return ""
 }
 
-// Run refreshes printers, slots, print jobs, active print jobs, and part
-// assignments on the short interval, and materials and variants on the long
-// interval. It checks DataStatusText on the status interval and calls OnChange
-// when that text changes. It returns when ctx is canceled. Refreshes start
-// after one interval.
+// Run reads pending print jobs on the short interval. It checks DataStatusText
+// on the status interval and calls OnChange when that text changes. It returns
+// when ctx is canceled. The pending read starts after one short interval and
+// uses a 10 second timeout derived from ctx.
 func (s *Store) Run(ctx context.Context) {
 	s.mu.Lock()
-	short, long, status := s.shortEvery, s.longEvery, s.statusEvery
+	short, status := s.shortEvery, s.statusEvery
 	s.mu.Unlock()
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		s.every(ctx, short, s.refreshShort)
-	}()
-	go func() {
-		defer wg.Done()
-		s.every(ctx, long, s.refreshLong)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1095,16 +1085,9 @@ func (s *Store) every(ctx context.Context, interval time.Duration, fn func(conte
 }
 
 func (s *Store) refreshShort(ctx context.Context) {
-	s.RefreshPrinters(ctx)
-	s.RefreshPrinterSlots(ctx)
-	s.RefreshPrintJobs(ctx)
-	s.RefreshActivePrintJobs(ctx)
-	s.RefreshPartAssignments(ctx)
-}
-
-func (s *Store) refreshLong(ctx context.Context) {
-	s.RefreshMaterials(ctx)
-	s.RefreshMaterialVariants(ctx)
+	readCtx, cancel := context.WithTimeout(ctx, pendingReadTimeout)
+	defer cancel()
+	s.RefreshPrintJobs(readCtx)
 }
 
 func (s *Store) announceStatus() {
