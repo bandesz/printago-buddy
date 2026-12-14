@@ -8,7 +8,7 @@ This supersedes the background-refresh and stale-clock rules in [mqtt-store](../
 
 ## Implementation status
 
-**Status:** not started
+**Status:** complete
 
 ## Read this first
 

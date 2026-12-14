@@ -10,4 +10,4 @@
 | [mqtt-store](mqtt-store/) | complete | all 3 batches |
 | [home-assistant-plugs](home-assistant-plugs/) | complete | all 2 batches; review fixes `6c14cb7`, `c6df747` |
 | [assignment-sequence](assignment-sequence/) | complete | Both pages show the setup number from one plan |
-| [mqtt-refresh](mqtt-refresh/) | not started | Drop periodic REST the websocket already covers |
+| [mqtt-refresh](mqtt-refresh/) | complete | all 3 batches — `a690fbe`, `272c2f6`, `22182aa` |
