@@ -4986,6 +4986,7 @@ func TestStoreDataStatusEmptyUntilEachCollectionSucceeds(t *testing.T) {
 		t.Run(skip, func(t *testing.T) {
 			store := printago.NewStore(loadedClient())
 			clock := newClock(store, start)
+			store.ConnectionLost()
 			refreshExcept(store, skip)
 			setClock(clock, start.Add(10*time.Minute))
 			if got := store.DataStatusText(); got != "" {
@@ -5028,7 +5029,10 @@ func TestStoreDataStatusActiveClockOlderThanMinute(t *testing.T) {
 	client.activeJobs = []printago.PrintJob{{ID: "job-active", PartName: "plate", Status: "printing", QueueOrder: 1}}
 	store := printago.NewStore(client)
 	clock := newClock(store, start)
-	refreshExcept(store, "")
+	store.Connected(context.Background())
+	if store.ApplyPaused() {
+		t.Fatal("apply stayed paused")
+	}
 	store.RefreshActivePrintJobs(context.Background())
 	if got := store.DataStatusText(); got != "" {
 		t.Fatalf("DataStatusText = %q, want empty just after the active refresh", got)
@@ -5041,8 +5045,8 @@ func TestStoreDataStatusActiveClockOlderThanMinute(t *testing.T) {
 		t.Fatalf("DataStatusText = %q at exactly one minute, want empty", got)
 	}
 	setClock(clock, boundary.Add(time.Nanosecond))
-	if got := store.DataStatusText(); got != dataIsStale {
-		t.Fatalf("DataStatusText = %q, want %q from the active clock", got, dataIsStale)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when the active clock is past one minute", got)
 	}
 
 	freshMQTT := boundary.Add(time.Minute)
@@ -5055,7 +5059,7 @@ func TestStoreDataStatusActiveClockOlderThanMinute(t *testing.T) {
 	}`)
 	refreshExcept(store, "")
 	if got := store.DataStatusText(); got != "" {
-		t.Fatalf("DataStatusText = %q, want empty when the active mqtt clock is newer", got)
+		t.Fatalf("DataStatusText = %q, want empty after an active mqtt apply", got)
 	}
 
 	mqttBoundary := freshMQTT.Add(time.Minute)
@@ -5065,12 +5069,12 @@ func TestStoreDataStatusActiveClockOlderThanMinute(t *testing.T) {
 		t.Fatalf("DataStatusText = %q at exactly one minute after the active mqtt clock, want empty", got)
 	}
 	setClock(clock, mqttBoundary.Add(time.Nanosecond))
-	if got := store.DataStatusText(); got != dataIsStale {
-		t.Fatalf("DataStatusText = %q, want %q from the active mqtt clock", got, dataIsStale)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when the active mqtt clock is past one minute", got)
 	}
 }
 
-func TestStoreDataStatusStaleWhenClockExceedsInterval(t *testing.T) {
+func TestStoreDataStatusUnpausedClocksStayEmpty(t *testing.T) {
 	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name     string
@@ -5088,7 +5092,10 @@ func TestStoreDataStatusStaleWhenClockExceedsInterval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := printago.NewStore(loadedClient())
 			clock := newClock(store, start)
-			refreshExcept(store, "")
+			store.Connected(context.Background())
+			if store.ApplyPaused() {
+				t.Fatal("apply stayed paused")
+			}
 			boundary := start.Add(tc.interval)
 			setClock(clock, boundary)
 			refreshExcept(store, tc.skip)
@@ -5096,8 +5103,8 @@ func TestStoreDataStatusStaleWhenClockExceedsInterval(t *testing.T) {
 				t.Fatalf("DataStatusText = %q at exactly %s, want empty", got, tc.interval)
 			}
 			setClock(clock, boundary.Add(time.Nanosecond))
-			if got := store.DataStatusText(); got != dataIsStale {
-				t.Fatalf("DataStatusText = %q one nanosecond past %s, want %q", got, tc.interval, dataIsStale)
+			if got := store.DataStatusText(); got != "" {
+				t.Fatalf("DataStatusText = %q one nanosecond past %s, want empty", got, tc.interval)
 			}
 		})
 	}
@@ -5116,8 +5123,8 @@ func TestStoreDataStatusIgnoresUnsetPartAssignmentClock(t *testing.T) {
 		t.Fatalf("DataStatusText = %q, want empty before a minute", got)
 	}
 	setClock(clock, start.Add(time.Minute+time.Nanosecond))
-	if got := store.DataStatusText(); got != dataIsStale {
-		t.Fatalf("DataStatusText = %q, want stale from the other clocks while part assignments are unset", got)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty while part assignments have no clock", got)
 	}
 }
 
@@ -5125,7 +5132,10 @@ func TestStoreDataStatusPartAssignmentMQTTClock(t *testing.T) {
 	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	store := printago.NewStore(loadedClient())
 	clock := newClock(store, start)
-	refreshExcept(store, "part_material_assignments")
+	store.Connected(context.Background())
+	if store.ApplyPaused() {
+		t.Fatal("apply stayed paused")
+	}
 	applyEntity(t, store, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"a-live": {"id": "a-live", "partId": "part-1", "materialId": "m-live"}`, ""))
 
 	boundary := start.Add(time.Minute)
@@ -5135,8 +5145,8 @@ func TestStoreDataStatusPartAssignmentMQTTClock(t *testing.T) {
 		t.Fatalf("DataStatusText = %q, want empty when the part-assignment mqtt clock equals a minute", got)
 	}
 	setClock(clock, boundary.Add(time.Nanosecond))
-	if got := store.DataStatusText(); got != dataIsStale {
-		t.Fatalf("DataStatusText = %q, want stale from the part-assignment mqtt clock", got)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when the part-assignment mqtt clock is past one minute", got)
 	}
 }
 
@@ -5145,13 +5155,20 @@ func TestStoreDataStatusUsesNewerClock(t *testing.T) {
 	t.Run("mqtt newer than rest", func(t *testing.T) {
 		store := printago.NewStore(loadedClient())
 		clock := newClock(store, start)
-		refreshExcept(store, "")
+		store.Connected(context.Background())
+		if store.ApplyPaused() {
+			t.Fatal("apply stayed paused")
+		}
 		later := start.Add(2 * time.Minute)
 		setClock(clock, later)
 		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "MQTT"}`, ""))
 		refreshExcept(store, "printers")
 		if got := store.DataStatusText(); got != "" {
 			t.Fatalf("DataStatusText = %q, want empty when mqttAt is newer than restAt", got)
+		}
+		setClock(clock, later.Add(time.Minute+time.Nanosecond))
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty when the mqtt clock is past one minute", got)
 		}
 	})
 
@@ -5161,7 +5178,10 @@ func TestStoreDataStatusUsesNewerClock(t *testing.T) {
 		applyEntity(t, store, printerTopic, entityEnvelope("INSERT", "printers", `"p-mqtt": {"id": "p-mqtt", "name": "Old"}`, ""))
 		restAt := start.Add(30 * time.Second)
 		setClock(clock, restAt)
-		refreshExcept(store, "")
+		store.Connected(context.Background())
+		if store.ApplyPaused() {
+			t.Fatal("apply stayed paused")
+		}
 		boundary := restAt.Add(time.Minute)
 		setClock(clock, boundary)
 		refreshExcept(store, "printers")
@@ -5169,8 +5189,8 @@ func TestStoreDataStatusUsesNewerClock(t *testing.T) {
 			t.Fatalf("DataStatusText = %q, want empty when the newer REST clock equals a minute", got)
 		}
 		setClock(clock, boundary.Add(time.Nanosecond))
-		if got := store.DataStatusText(); got != dataIsStale {
-			t.Fatalf("DataStatusText = %q, want stale from the newer REST clock", got)
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty when the newer REST clock is past one minute", got)
 		}
 	})
 }
@@ -5179,7 +5199,10 @@ func TestStoreDataStatusPartBuildIgnoresPrintJobMQTT(t *testing.T) {
 	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	store := printago.NewStore(loadedClient())
 	clock := newClock(store, start)
-	refreshExcept(store, "")
+	store.Connected(context.Background())
+	if store.ApplyPaused() {
+		t.Fatal("apply stayed paused")
+	}
 	later := start.Add(time.Minute + time.Nanosecond)
 	setClock(clock, later)
 	refreshExcept(store, "part_build")
@@ -5189,8 +5212,274 @@ func TestStoreDataStatusPartBuildIgnoresPrintJobMQTT(t *testing.T) {
 		"entities": {"job1": {"partName": "from-mqtt"}},
 		"changes": {}
 	}`)
-	if got := store.DataStatusText(); got != dataIsStale {
-		t.Fatalf("DataStatusText = %q, want stale partBuildAt despite a newer print-job mqttAt", got)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when partBuildAt is past one minute", got)
+	}
+}
+
+func TestStoreDataStatusBrokerDown(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	t.Run("later drop", func(t *testing.T) {
+		store := printago.NewStore(loadedClient())
+		clock := newClock(store, start)
+		store.Connected(ctx)
+		store.ConnectionLost()
+		later := start.Add(10 * time.Second)
+		setClock(clock, later)
+		store.ConnectionLost()
+		setClock(clock, later.Add(time.Minute))
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q at exactly one minute after the later drop, want empty", got)
+		}
+		setClock(clock, later.Add(time.Minute+time.Nanosecond))
+		if got := store.DataStatusText(); got != dataIsStale {
+			t.Fatalf("DataStatusText = %q, want %q more than one minute after the later drop", got, dataIsStale)
+		}
+	})
+
+	t.Run("snapshot commit clears", func(t *testing.T) {
+		client := loadedClient()
+		store := printago.NewStore(client)
+		clock := newClock(store, start)
+		store.Connected(ctx)
+		if store.Printers()["p1"].Name != "Alpha" {
+			t.Fatalf("printer = %q, want Alpha", store.Printers()["p1"].Name)
+		}
+		store.ConnectionLost()
+		aged := start.Add(time.Minute + time.Nanosecond)
+		setClock(clock, aged)
+		refreshExcept(store, "printers")
+		client.mu.Lock()
+		client.printersErr = errors.New("printers down")
+		client.printers = []printago.Printer{{ID: "p1", Name: "Replacement"}}
+		client.mu.Unlock()
+		store.Connected(ctx)
+		if store.ApplyPaused() {
+			t.Fatal("snapshot left apply paused")
+		}
+		if store.Printers()["p1"].Name != "Alpha" {
+			t.Fatalf("printer = %q, want the previous row", store.Printers()["p1"].Name)
+		}
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty after the snapshot commits", got)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		client.blockGetPrinters = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		client.mu.Lock()
+		client.printersErr = nil
+		client.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			store.Connected(ctx)
+		}()
+		waitSnapshot(t, entered)
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty during the next snapshot pause", got)
+		}
+		close(release)
+		waitSnapshot(t, done)
+		if store.ApplyPaused() {
+			t.Fatal("snapshot left apply paused")
+		}
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty after the next snapshot", got)
+		}
+	})
+
+	t.Run("mismatch keeps the drop", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var gate func()
+		client := loadedClient()
+		client.blockGetPrinters = func() {
+			if gate != nil {
+				gate()
+			}
+		}
+		store := printago.NewStore(client)
+		clock := newClock(store, start)
+		store.Connected(ctx)
+		store.ConnectionLost()
+		later := start.Add(20 * time.Second)
+		setClock(clock, later)
+		var once sync.Once
+		gate = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			store.Connected(ctx)
+		}()
+		waitSnapshot(t, entered)
+		store.ConnectionLost()
+		close(release)
+		waitSnapshot(t, done)
+		if !store.ApplyPaused() {
+			t.Fatal("mismatched snapshot unpaused apply")
+		}
+		mark := later.Add(time.Minute)
+		setClock(clock, mark)
+		refreshExcept(store, "")
+		store.RefreshActivePrintJobs(ctx)
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q at exactly one minute after the later drop, want empty", got)
+		}
+		setClock(clock, mark.Add(time.Nanosecond))
+		if got := store.DataStatusText(); got != dataIsStale {
+			t.Fatalf("DataStatusText = %q, want %q; the mismatched snapshot left the drop in place", got, dataIsStale)
+		}
+	})
+
+	t.Run("snapshot pause still stale", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var gate func()
+		client := loadedClient()
+		client.blockGetPrinters = func() {
+			if gate != nil {
+				gate()
+			}
+		}
+		store := printago.NewStore(client)
+		clock := newClock(store, start)
+		store.Connected(ctx)
+		store.ConnectionLost()
+		aged := start.Add(time.Minute + time.Nanosecond)
+		setClock(clock, aged)
+		refreshExcept(store, "")
+		store.RefreshActivePrintJobs(ctx)
+		if got := store.DataStatusText(); got != dataIsStale {
+			t.Fatalf("DataStatusText = %q before the snapshot, want %q", got, dataIsStale)
+		}
+		var once sync.Once
+		gate = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			store.Connected(ctx)
+		}()
+		waitSnapshot(t, entered)
+		if !store.ApplyPaused() {
+			t.Fatal("apply was not paused during the snapshot")
+		}
+		if got := store.DataStatusText(); got != dataIsStale {
+			t.Fatalf("DataStatusText = %q during the snapshot, want %q", got, dataIsStale)
+		}
+		close(release)
+		waitSnapshot(t, done)
+		if store.ApplyPaused() {
+			t.Fatal("snapshot left apply paused")
+		}
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q after the snapshot, want empty", got)
+		}
+	})
+
+	t.Run("opening pause is not a drop", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var gate func()
+		client := loadedClient()
+		client.blockGetPrinters = func() {
+			if gate != nil {
+				gate()
+			}
+		}
+		store := printago.NewStore(client)
+		clock := newClock(store, start)
+		refreshExcept(store, "")
+		if !store.ApplyPaused() {
+			t.Fatal("NewStore left apply running")
+		}
+		setClock(clock, start.Add(10*time.Minute))
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty while only the opening pause is set", got)
+		}
+		store.Connected(ctx)
+		if store.ApplyPaused() {
+			t.Fatal("snapshot left apply paused")
+		}
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty after the snapshot with no drop", got)
+		}
+		var once sync.Once
+		gate = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			store.Connected(ctx)
+		}()
+		waitSnapshot(t, entered)
+		setClock(clock, start.Add(30*time.Minute))
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty during the snapshot pause with no drop", got)
+		}
+		close(release)
+		waitSnapshot(t, done)
+		if got := store.DataStatusText(); got != "" {
+			t.Fatalf("DataStatusText = %q, want empty after the second snapshot", got)
+		}
+	})
+}
+
+func TestStoreDataStatusRefreshesDoNotChangeText(t *testing.T) {
+	start := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	client := loadedClient()
+	client.activeJobs = []printago.PrintJob{{ID: "job-active", PartName: "plate", Status: "printing"}}
+	store := printago.NewStore(client)
+	clock := newClock(store, start)
+	ctx := context.Background()
+	store.Connected(ctx)
+	store.RefreshActivePrintJobs(ctx)
+	if store.ApplyPaused() {
+		t.Fatal("apply stayed paused")
+	}
+	aged := start.Add(5*time.Minute + time.Nanosecond)
+	setClock(clock, aged)
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q after the clocks aged, want empty", got)
+	}
+	store.RefreshPrintJobs(ctx)
+	store.RefreshPrinters(ctx)
+	store.RefreshPrinterSlots(ctx)
+	store.RefreshMaterials(ctx)
+	store.RefreshMaterialVariants(ctx)
+	store.RefreshPartAssignments(ctx)
+	store.RefreshActivePrintJobs(ctx)
+	applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "MQTT"}`, ""))
+	if !store.PartBuildAt().Equal(aged) {
+		t.Fatalf("partBuildAt = %s, want %s", store.PartBuildAt(), aged)
+	}
+	if !store.MQTTAt("printers").Equal(aged) {
+		t.Fatalf("printer mqttAt = %s, want %s", store.MQTTAt("printers"), aged)
+	}
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q after refresh and mqtt, want empty", got)
 	}
 }
 
@@ -5401,6 +5690,13 @@ func TestStoreRefreshLoopStatusAnnouncesTextChange(t *testing.T) {
 	store := printago.NewStore(loadedClient())
 	clock := newClock(store, start)
 	refreshExcept(store, "")
+	store.ConnectionLost()
+	boundary := start.Add(time.Minute)
+	setClock(clock, boundary)
+	refreshExcept(store, "")
+	if got := store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q at exactly one minute, want empty", got)
+	}
 	calls := countChanges(store)
 	store.SetRefreshEvery(time.Hour, time.Hour, 15*time.Millisecond)
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -5415,7 +5711,7 @@ func TestStoreRefreshLoopStatusAnnouncesTextChange(t *testing.T) {
 	if got := calls(); got != 0 {
 		t.Fatalf("OnChange calls = %d, want 0 while the text stays empty", got)
 	}
-	setClock(clock, start.Add(time.Minute+time.Nanosecond))
+	setClock(clock, boundary.Add(time.Nanosecond))
 	waitCalls(t, calls, 1)
 	if got := store.DataStatusText(); got != dataIsStale {
 		t.Fatalf("DataStatusText = %q, want %q", got, dataIsStale)
@@ -5426,15 +5722,15 @@ func TestStoreRefreshLoopStatusAnnouncesTextChange(t *testing.T) {
 	}
 
 	before := calls()
-	refreshExcept(store, "")
+	store.Connected(context.Background())
 	if got := store.DataStatusText(); got != "" {
-		t.Fatalf("DataStatusText = %q after refresh, want empty", got)
+		t.Fatalf("DataStatusText = %q after the snapshot, want empty", got)
 	}
-	// Six refreshes notify, then the status loop notifies when the text clears.
-	waitCalls(t, calls, before+7)
+	// Connected notifies once, then the status loop notifies when the text clears.
+	waitCalls(t, calls, before+2)
 	time.Sleep(40 * time.Millisecond)
-	if got := calls(); got != before+7 {
-		t.Fatalf("OnChange calls = %d, want %d after the text cleared", got, before+7)
+	if got := calls(); got != before+2 {
+		t.Fatalf("OnChange calls = %d, want %d after the text cleared", got, before+2)
 	}
 	cancel()
 	select {

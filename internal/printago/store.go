@@ -73,6 +73,7 @@ type Store struct {
 	loadErr       map[string]error
 	partBuildAt   time.Time
 	paused        bool
+	lostAt        time.Time
 	generation    uint64
 	epoch         uint64
 	queue         []queuedMessage
@@ -111,6 +112,7 @@ type entityMessage struct {
 
 // NewStore returns an empty store that reads snapshots from inner.
 // The apply loop stays paused until Connected stores a snapshot.
+// That opening pause does not record a broker drop.
 func NewStore(inner ClientInterface) *Store {
 	s := &Store{
 		jobs:          map[string]PrintJob{},
@@ -509,6 +511,8 @@ func copyMaterialAssignments(in MaterialAssignments) MaterialAssignments {
 
 // Connected pauses apply, reads each collection outside the lock, and stores
 // every read that succeeded when this call's generation is still current.
+// The pause at entry does not record or clear a broker drop. A commit
+// unpauses and clears that drop.
 func (s *Store) Connected(ctx context.Context) {
 	s.mu.Lock()
 	s.paused = true
@@ -589,6 +593,7 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	s.epoch++
 	s.paused = false
+	s.lostAt = time.Time{}
 	var notify func()
 	if len(s.queue) == 0 {
 		notify = s.onChange
@@ -975,11 +980,13 @@ func mergeJobMap(stored map[string]PrintJob, jobs []PrintJob, touched map[string
 	return next
 }
 
-// ConnectionLost pauses apply and discards an in-flight snapshot.
+// ConnectionLost pauses apply, records the drop from the store clock, and
+// discards an in-flight snapshot. A later call replaces that drop time.
 func (s *Store) ConnectionLost() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.paused = true
+	s.lostAt = s.now()
 	s.generation++
 	s.signal()
 }
@@ -1024,9 +1031,9 @@ func (s *Store) SetRefreshEvery(short, long, status time.Duration) {
 }
 
 // DataStatusText is empty until print jobs, printers, slots, materials, and
-// variants have each succeeded. It is "Data is stale" when a started clock
-// is older than its interval. The active-job clock is ignored until that
-// collection has succeeded once. Telemetry age does not change this text.
+// variants have each succeeded. After that it is "Data is stale" when apply
+// is paused for a broker drop more than one minute old. An age of one minute
+// stays empty. Collection clocks and telemetry age do not change this text.
 func (s *Store) DataStatusText() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1041,44 +1048,10 @@ func (s *Store) DataStatusText() string {
 			return ""
 		}
 	}
-	now := s.now()
-	activeStale := !s.restAt[activePrintJobsEntity].IsZero() &&
-		clockStale(s.restAt[activePrintJobsEntity], s.mqttAt[activePrintJobsEntity], now, refreshShortInterval)
-	if clockStale(s.restAt[printersEntity], s.mqttAt[printersEntity], now, refreshShortInterval) ||
-		clockStale(s.restAt[printerSlotsEntity], s.mqttAt[printerSlotsEntity], now, refreshShortInterval) ||
-		clockStale(s.restAt[partAssignmentsEntity], s.mqttAt[partAssignmentsEntity], now, refreshShortInterval) ||
-		clockStale(s.restAt[materialsEntity], s.mqttAt[materialsEntity], now, refreshLongInterval) ||
-		clockStale(s.restAt[materialVariantsEntity], s.mqttAt[materialVariantsEntity], now, refreshLongInterval) ||
-		timeStale(s.partBuildAt, now, refreshShortInterval) ||
-		activeStale {
+	if s.paused && !s.lostAt.IsZero() && s.now().Sub(s.lostAt) > refreshShortInterval {
 		return dataStaleText
 	}
 	return ""
-}
-
-func clockStale(rest, mqtt time.Time, now time.Time, limit time.Duration) bool {
-	at, ok := newerClock(rest, mqtt)
-	if !ok {
-		return false
-	}
-	return now.Sub(at) > limit
-}
-
-func newerClock(rest, mqtt time.Time) (time.Time, bool) {
-	if rest.IsZero() && mqtt.IsZero() {
-		return time.Time{}, false
-	}
-	if mqtt.After(rest) {
-		return mqtt, true
-	}
-	return rest, true
-}
-
-func timeStale(at, now time.Time, limit time.Duration) bool {
-	if at.IsZero() {
-		return false
-	}
-	return now.Sub(at) > limit
 }
 
 // Run refreshes printers, slots, print jobs, active print jobs, and part

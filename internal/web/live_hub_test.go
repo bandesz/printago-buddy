@@ -680,21 +680,28 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 			t.Fatalf("snapshot = %s, want the printer article", snap.HTML)
 		}
 
-		cs.staleFromActiveClock(t)
+		cs.ageActiveClock(t)
 		fx.hub.Refresh(context.Background())
-		got = awaitRawFrames(t, frames)
-		for _, raw := range got {
-			var msg LiveMessage
-			if err := json.Unmarshal([]byte(raw), &msg); err != nil {
-				t.Fatalf("frame %s: %v", raw, err)
-			}
-			if msg.Type == "snapshot" || msg.Type == "upsert" || msg.Type == "remove" {
-				t.Fatalf("frames = %q, want no snapshot, upsert, or remove", got)
-			}
-		}
+		expectRawQuiet(t, frames)
+	})
+
+	t.Run("broker down", func(t *testing.T) {
+		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", true)}}
+		cs := newCountedStore(t, api)
+		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetDataStatus(cs.store.DataStatusText)
+		frames := dialLivePageRaw(t, fx, "printers")
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		cs.brokerDownPastMinute(t)
+		fx.hub.Refresh(context.Background())
+		got := awaitRawFrames(t, frames)
 		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
 			t.Fatalf("frames = %q, want one stale data-status", got)
 		}
+
+		second := dialLivePageRaw(t, fx, "printers")
+		assertOpeningStatus(t, awaitRawFrames(t, second), `{"type":"data-status","text":"Data is stale"}`)
 	})
 }
 
@@ -1137,6 +1144,29 @@ func TestLiveHubDataStatus(t *testing.T) {
 		if status := hubDataStatus(fx.hub); status != "Data is stale" {
 			t.Fatalf("dataStatus = %q, want Data is stale after refresh", status)
 		}
+	})
+
+	t.Run("store text", func(t *testing.T) {
+		api := &viewClient{jobs: []printago.PrintJob{liveJob("job-a", "Alpha")}}
+		cs := newCountedStore(t, api)
+		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetDataStatus(cs.store.DataStatusText)
+		frames := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+
+		cs.ageActiveClock(t)
+		fx.hub.Refresh(context.Background())
+		expectRawQuiet(t, frames)
+
+		cs.brokerDownPastMinute(t)
+		fx.hub.Refresh(context.Background())
+		got := awaitRawFrames(t, frames)
+		if len(got) != 1 || got[0] != `{"type":"data-status","text":"Data is stale"}` {
+			t.Fatalf("frames = %q, want one stale data-status", got)
+		}
+
+		second := dialLiveRaw(t, fx)
+		assertOpeningStatus(t, awaitRawFrames(t, second), `{"type":"data-status","text":"Data is stale"}`)
 	})
 
 	t.Run("unknown page", func(t *testing.T) {

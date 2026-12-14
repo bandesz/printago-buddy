@@ -207,13 +207,40 @@ func TestQueuePageDataStatusStale(t *testing.T) {
 		fresh := renderQueue(t, srv)
 		assertDataStatus(t, fresh, "")
 
-		cs.staleFromActiveClock(t)
+		cs.ageActiveClock(t)
 		html := renderQueue(t, srv)
 		if !strings.Contains(html, "No pending print jobs.") {
 			t.Fatalf("empty queue text missing:\n%s", html)
 		}
 		assertConnecting(t, html)
+		assertDataStatus(t, html, "")
+	})
+
+	t.Run("broker down", func(t *testing.T) {
+		api := &viewClient{jobs: []printago.PrintJob{{ID: "job-1", PartName: "Widget"}}}
+		cs := newCountedStore(t, api)
+		srv := newViewServer(t, api, nil)
+		srv.SetDataStatus(cs.store.DataStatusText)
+
+		cs.brokerDownPastMinute(t)
+		html := renderQueue(t, srv)
+		if !strings.Contains(html, `id="job-job-1"`) {
+			t.Fatalf("last row missing:\n%s", html)
+		}
+		assertConnecting(t, html)
 		assertDataStatus(t, html, "Data is stale")
+
+		emptyAPI := &viewClient{}
+		emptyCS := newCountedStore(t, emptyAPI)
+		emptySrv := newViewServer(t, emptyAPI, nil)
+		emptySrv.SetDataStatus(emptyCS.store.DataStatusText)
+		emptyCS.brokerDownPastMinute(t)
+		empty := renderQueue(t, emptySrv)
+		if !strings.Contains(empty, "No pending print jobs.") {
+			t.Fatalf("empty queue text missing:\n%s", empty)
+		}
+		assertConnecting(t, empty)
+		assertDataStatus(t, empty, "Data is stale")
 	})
 
 	t.Run("telemetry age", func(t *testing.T) {

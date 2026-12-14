@@ -720,7 +720,12 @@ func TestPrintersPageDataStatusStale(t *testing.T) {
 	assertPrintersStatus(t, fresh, "")
 	assertPrinterName(t, fresh, "printer-alpha", "Alpha")
 
-	cs.staleFromActiveClock(t)
+	cs.ageActiveClock(t)
+	aged := renderPrinters(t, srv)
+	assertPrintersStatus(t, aged, "")
+	assertPrinterName(t, aged, "printer-alpha", "Alpha")
+
+	cs.brokerDownPastMinute(t)
 	stale := renderPrinters(t, srv)
 	assertPrintersStatus(t, stale, "Data is stale")
 	assertPrinterName(t, stale, "printer-alpha", "Alpha")
@@ -4558,8 +4563,8 @@ func classText(html, class string) (string, bool) {
 	return html[contentStart : contentStart+closeAt], true
 }
 
-// countedStore loads every collection the stale line counts, including one
-// successful active-job refresh, on a clock the test moves.
+// countedStore loads the five gating collections and one successful active-job
+// refresh, on a clock the test moves.
 type countedStore struct {
 	store *printago.Store
 	now   time.Time
@@ -4592,20 +4597,50 @@ func (cs *countedStore) refreshCounted(t *testing.T) {
 	cs.store.RefreshPartAssignments(ctx)
 }
 
-// staleFromActiveClock leaves the active-job clock one nanosecond past one
-// minute and refreshes every other counted clock inside its interval.
-func (cs *countedStore) staleFromActiveClock(t *testing.T) {
+func (cs *countedStore) ensureUnpaused(t *testing.T) {
 	t.Helper()
+	if !cs.store.ApplyPaused() {
+		return
+	}
+	cs.store.Connected(context.Background())
+	if cs.store.ApplyPaused() {
+		t.Fatal("apply stayed paused")
+	}
+}
+
+// ageActiveClock leaves the active-job clock one nanosecond past one minute
+// while apply is unpaused. The status line stays empty.
+func (cs *countedStore) ageActiveClock(t *testing.T) {
+	t.Helper()
+	cs.ensureUnpaused(t)
 	activeAt := cs.store.RESTAt("active_print_jobs")
 	cs.now = activeAt.Add(time.Minute)
 	cs.refreshCounted(t)
 	cs.now = activeAt.Add(time.Minute + time.Nanosecond)
-	if got := cs.store.DataStatusText(); got != "Data is stale" {
-		t.Fatalf("DataStatusText = %q, want Data is stale from the active clock", got)
+	if got := cs.store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q, want empty when the active clock is past one minute", got)
 	}
 	cs.assertOthersFresh(t)
 	if age := cs.now.Sub(cs.store.RESTAt("active_print_jobs")); age <= time.Minute {
 		t.Fatalf("active clock age = %s, want older than one minute", age)
+	}
+}
+
+// brokerDownPastMinute records a drop, refreshes the counted clocks at exactly
+// one minute, then moves the store clock one nanosecond past that minute.
+func (cs *countedStore) brokerDownPastMinute(t *testing.T) {
+	t.Helper()
+	drop := cs.now
+	cs.store.ConnectionLost()
+	cs.now = drop.Add(time.Minute)
+	cs.refreshCounted(t)
+	cs.store.RefreshActivePrintJobs(context.Background())
+	if got := cs.store.DataStatusText(); got != "" {
+		t.Fatalf("DataStatusText = %q at exactly one minute, want empty", got)
+	}
+	cs.now = drop.Add(time.Minute + time.Nanosecond)
+	if got := cs.store.DataStatusText(); got != "Data is stale" {
+		t.Fatalf("DataStatusText = %q, want Data is stale after the broker has been down for more than one minute", got)
 	}
 }
 
