@@ -83,6 +83,8 @@ type Store struct {
 	statusEvery   time.Duration
 	announced     string
 	wake          chan struct{}
+	stopApply     bool
+	applyDone     chan struct{}
 	touched       map[string]map[string]struct{}
 	readyHold     map[string]bool
 	jobStatusHold map[string]string
@@ -136,6 +138,7 @@ func NewStore(inner ClientInterface) *Store {
 		shortEvery:    refreshShortInterval,
 		statusEvery:   refreshStatusInterval,
 		wake:          make(chan struct{}, 1),
+		applyDone:     make(chan struct{}),
 		touched:       map[string]map[string]struct{}{},
 		readyHold:     map[string]bool{},
 		jobStatusHold: map[string]string{},
@@ -1048,7 +1051,8 @@ func (s *Store) DataStatusText() string {
 
 // Run reads pending print jobs on the short interval. It checks DataStatusText
 // on the status interval and calls OnChange when that text changes. It returns
-// when ctx is canceled. The pending read starts after one short interval and
+// after cancellation stops both tickers and the apply worker permanently.
+// The pending read starts after one short interval and
 // uses a 10 second timeout derived from ctx.
 func (s *Store) Run(ctx context.Context) {
 	s.mu.Lock()
@@ -1065,6 +1069,13 @@ func (s *Store) Run(ctx context.Context) {
 		defer wg.Done()
 		s.every(ctx, status, func(context.Context) { s.announceStatus() })
 	}()
+	<-ctx.Done()
+	s.mu.Lock()
+	s.stopApply = true
+	s.generation++ // Interrupt an in-flight batch or coalescing wait.
+	s.mu.Unlock()
+	s.signal()
+	<-s.applyDone
 	wg.Wait()
 }
 
@@ -1113,8 +1124,12 @@ func (s *Store) changed() {
 }
 
 func (s *Store) runApply() {
+	defer close(s.applyDone)
 	for {
 		batch, gen := s.waitBatch()
+		if batch == nil {
+			return
+		}
 		s.applyQueued(batch, gen)
 		if s.coalesce(gen) {
 			s.fireOnChange(gen)
@@ -1125,10 +1140,13 @@ func (s *Store) runApply() {
 func (s *Store) waitBatch() ([]queuedMessage, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.paused || len(s.queue) == 0 {
+	for !s.stopApply && (s.paused || len(s.queue) == 0) {
 		s.mu.Unlock()
 		<-s.wake
 		s.mu.Lock()
+	}
+	if s.stopApply {
+		return nil, 0
 	}
 	batch := s.queue
 	s.queue = nil

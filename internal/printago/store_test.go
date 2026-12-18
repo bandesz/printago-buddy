@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -5787,6 +5788,38 @@ func TestStoreRefreshLoopDirectReadsStillFetch(t *testing.T) {
 		if callCount(after, method) <= callCount(before, method) {
 			t.Fatalf("direct refresh did not call %s", method)
 		}
+	}
+}
+
+func TestStoreRunStopsApplyWorker(t *testing.T) {
+	for _, state := range []string{"paused", "idle", "coalescing"} {
+		t.Run(state, func(t *testing.T) {
+			// synctest also fails if a worker remains blocked after Run exits.
+			synctest.Test(t, func(t *testing.T) {
+				store := printago.NewStore(loadedClient())
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					store.Run(ctx)
+					close(done)
+				}()
+				if state != "paused" {
+					store.Connected(ctx)
+				}
+				if state == "coalescing" {
+					store.SetIdleWait(time.Hour)
+					store.Enqueue(printerTopic, []byte(`{"action":"delete","entities":{"p":{}}}`))
+				}
+				synctest.Wait()
+				start := time.Now()
+				cancel()
+				<-done
+				if time.Since(start) != 0 {
+					t.Fatal("shutdown waited for a timer")
+				}
+			})
+		})
 	}
 }
 
