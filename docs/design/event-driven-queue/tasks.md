@@ -1,0 +1,64 @@
+# Implementation tasks
+
+**Status — planned.** Follow the [decisions, intervals and flows](index.md). Work in batch order. Each checkbox is a reviewable change including its tests. Write failing regression tests first for changed behavior. Use fake clocks, an instrumented fake Printago server, controlled MQTT delivery and temporary state files. No live printer actions are needed.
+
+## Batch 1 — Establish the baseline and stop unsafe writes
+
+- [ ] **1.1 Count requests.** In `internal/printago/client.go` record method, endpoint template, outcome and duration. Count actual pages and retries. Add test counters for cache hits, planner passes, view builds and writes. Capture current idle, burst and reconnect traffic. Avoid IDs, tokens and payloads in metric labels.
+- [ ] **1.2 Order and validate the stream.** In `internal/realtime/session.go` preserve delivery order using lightweight callbacks. Check subscription acknowledgments including rejected topics. Retry failures. Fence callbacks and queued batches by connection generation. Test a disconnect during subscribe and during snapshot load.
+- [ ] **1.3 Gate automation.** Wire store health through `cmd/printago-buddy/main.go`, `internal/smartqueue/scheduler.go` and `internal/jobs/filament_tagger.go`. Start paused. Cancel obsolete work and check health before each automated settings, reservation, dispatch or tag write. Preserve manual actions and defer automatic follow-up until recovery. F4 must pass even between tag batches and immediately before dispatch.
+
+Verify with `go test -count=1 ./cmd/... ./internal/{printago,realtime,smartqueue,jobs}`.
+
+## Batch 2 — Make the store authoritative
+
+- [ ] **2.1 Correct membership.** In `internal/printago/{types,store}.go` implement one job transition path for snapshots, full entities, partial updates, deletes and successful local actions. Index visible pending and relevant active jobs separately. Preserve omitted build/thumbnail fields and respect explicit nulls. Recover unknown partial rows without inserting incomplete jobs. Replace tests that currently accept dual membership. Cover F1, hidden jobs, failed jobs, cancellation and stale REST responses.
+- [ ] **2.2 Publish coherent snapshots.** Add an immutable read snapshot, collection revisions and typed changes. Protect newer MQTT updates and deletions during REST reads, including overlapping active and pending reads. Drain buffered events before declaring readiness. Report malformed updates and schedule scoped repair. Test duplicate events, disconnect/reconnect races and unchanged refreshes.
+- [ ] **2.3 Index assignments.** Replace per-job scans and goroutines with lookups by part ID. Deduplicate concurrent misses, handle assignment moves/deletes, retain successful results on partial failure and retry failed parts. Evaluate paginated bulk loading against distinct-part cost before adopting it. Cover F7.
+- [ ] **2.4 Share settings.** Replace per-view and repeated scheduler GETs with one synchronized settings snapshot. Use the same value for planning, signatures and both pages. Preserve the fresh merging snapshot required at enable. Invalidate on writes, coalesce concurrent requests and test failed reads before and after first success.
+- [ ] **2.5 Schedule reconciliation.** Implement the interval table with per-collection timeout, bounded backoff and cancellation. Retry failed startup collections without a broker reconnect. Maintain last good values and explicit health. Verify with a simulated six-hour clock. Keep the current pending safety interval during development until F1 and recovery tests pass.
+
+Verify with `go test -race -count=1 ./internal/{printago,realtime,web,smartqueue}`.
+
+## Batch 3 — Replace weighting with deterministic selection
+
+- [ ] **3.1 Define compatibility.** In `internal/smartqueue/{edges,plan,scheduler}.go` normalize required plate tags from direct keys and compound user tags. Ignore only plate requirements and Buddy's own reservations when selecting candidates. Preserve all original operator requirements on writes. Treat missing checks, missing group members or incomplete retries as unknown. Test mixed nozzle/plate tags and missing evidence.
+- [ ] **3.2 Select jobs.** Replace age weights in `matching.go` and `plan.go` with ordered augmenting paths. Process jobs in lane, creation time and ID order. Accept a job if an alternating path reaches a free printer while retaining all previous selections. Allow paths across lanes. Skip jobs without edges and stop once capacity is full. Reuse this order for numbering.
+- [ ] **3.3 Optimize printer placement.** Re-pair only selected jobs on allowed edges. Optimize the total number of plate matches, then earlier jobs, then stable IDs. Keep the optimization matrix bounded by printer capacity. Test F2 and compare small generated graphs to exhaustive enumeration, including shuffled input, equal ages, very old jobs and disabled low priority. Benchmark 100, 500, 1,000 and 5,000 jobs with 20 printers.
+- [ ] **3.4 Remove half-life end to end.** Delete weight code and obsolete tests. Remove state fields, parsing, scheduler APIs, signature inputs, web routes, form, JavaScript and associated tests. Round-trip a legacy state fixture through a real switch or priority update. Confirm all unrelated fields survive.
+
+Verify with `go test -count=1 ./internal/{smartqueue,web}` and `go test -run '^$' -bench . -benchmem ./internal/smartqueue`.
+
+## Batch 4 — Replace polling with event-driven planning
+
+- [ ] **4.1 Schedule changes.** Connect store changes to `Scheduler.Run`. Debounce relevant bursts by 500 ms with bounded delay under continuous traffic. Coalesce concurrent work, retain changes arriving during a pass and keep retry timers independent. Preserve immediate switch handling. Reuse the plan for readiness-only dispatch when compatibility remains valid.
+- [ ] **4.2 Avoid remote work before matching.** Compute a local input revision before API calls. Track job membership, parent, requirements, priorities, printer and slot state, material dependencies and settings. Separate local-only preferences from remote compatibility changes. Skip empty matching calls, cache group results and troubleshoot only affected groups. Invalidate on reconnect, relevant changes and scheduled revalidation.
+- [ ] **4.3 Validate before execution.** In `signature.go` preserve job/group-to-printer associations and readiness per pair. Test swapped verdicts with identical aggregate checks. Reject obsolete responses. Keep reservation diffing, backoff, truncated-response handling and dispatch retries. Ignore reservation echoes for replanning but detect drift. Never dispatch after incomplete writes. Re-evaluate on plate and ready changes. Verify F3, F4 and F8.
+- [ ] **4.4 Remove the legacy ticker.** Update `internal/config`, main wiring, tests and `mise.toml`. Verify preview mode performs no automatic writes after cleanup and never wakes on the former poll interval.
+
+Verify with `go test -race -count=1 ./cmd/... ./internal/{config,printago,smartqueue,jobs}`.
+
+## Batch 5 — Make both pages agree
+
+- [ ] **5.1 Share presentation data.** In `internal/web/{live_hub,live_view,printers_handler,printers_next,handlers}.go` render a consistent store snapshot and matching plan revision. Resolve current printer names by ID. Suppress obsolete pairs during replanning. Use the same job presentation and setup number on both pages. Remove the web settings cache and per-job assignment fan-out.
+- [ ] **5.2 Update templates.** Implement F3 and F5 in `templates/{base,queue,printers}.html` and `live.js`. Keep plate and priority distinctions when grouping copies. Display remaining counts by status. Preserve per-job action targets. Skip filament ranking while enabled. Test switch transitions, renamed printers and grouped jobs.
+- [ ] **5.3 Share health and availability.** Implement F4 and F6 in `printers_status.go` and the hub. Invalidate stale telemetry on reconnect. Distinguish missing activity from confirmed idle. Test missing countdowns, paused/offline printers and recovery.
+- [ ] **5.4 Limit rendering work.** Route typed changes to affected views. Progress updates affect the relevant card and shared badge. Heater, light and plug changes affect only the card. Preserve reconnect snapshots, ordering and slow-client isolation. Assert zero queue rebuilds and zero Printago requests for telemetry alone.
+
+Verify with `go test -race -count=1 ./internal/web`. Exercise initial HTTP, WebSocket diffs and browser-side updates with the existing httptest, WebSocket and goja harnesses. Check both desktop and narrow layouts with fixtures.
+
+## Batch 6 — Integration and rollout
+
+- [ ] **6.1 Prove the request budget.** After warm-up simulate (0, 60 minutes] with one page per status, stable healthy data, no missing IDs, no tag failures, no manual actions and no retries. Expect 60 settings GETs, 12 pending GETs, 12 active-status GETs, two printer GETs and two slot GETs. That is 88 GETs excluding any independently due six-hour refresh. Expect 12 matching POSTs for a stable eligible queue or zero for an empty queue. Repeat in both modes. Page opens and extra viewers must add zero Printago calls. Test pagination, troubleshooting, failures and reconnect separately.
+- [ ] **6.2 Replay real sequences with fixtures.** Exercise F1–F8 through the wired system. Include a 100-job burst, broker loss mid-write, failed subscription, partial snapshot, recovery, disable cleanup and restart with legacy state. Confirm no duplicate dispatch or stale publication. Compare request counts and matching benchmarks with the baseline.
+- [ ] **6.3 Document and release.** Update README, AGENTS.md, configuration examples and design catalogue. Document intervals, permissions, retired settings, outage behavior and migration. Mark prior design sections superseded. Verify the build, tests, race detector, vet and lint. Validate in preview with a test store before enabling automatic writes. Keep a state backup and verify actual Printago settings and reservations before any rollback.
+
+Final checks
+
+```sh
+go test -count=1 ./...
+go test -race -count=1 ./...
+go vet ./...
+golangci-lint run ./...
+go build -o bin/printago-buddy ./cmd/printago-buddy
+```
