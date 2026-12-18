@@ -28,8 +28,17 @@ func (s *trafficStore) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, e
 	return jobs, err
 }
 
+func (s *trafficStore) Snapshot() printago.Snapshot {
+	s.calls++
+	snap := s.Store.Snapshot()
+	if snap.Ready {
+		s.hits++
+	}
+	return snap
+}
+
 // Drive one minute of 15s polls, a settled burst and a reconnect explicitly.
-// Each phase includes one queue view. Only successful pending-cache reads count as hits.
+// Each phase includes one queue view. Only ready snapshots and successful pending reads count as hits.
 func TestQueueTrafficBaseline(t *testing.T) {
 	var reads, matches, writes atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +52,7 @@ func TestQueueTrafficBaseline(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if err := json.NewEncoder(w).Encode(printago.GroupMatchingResult{Groups: []printago.MatchGroup{{MemberPrintJobIDs: body.IDs, RepresentativePrintJobID: "seed"}}}); err != nil {
+			if err := json.NewEncoder(w).Encode(printago.GroupMatchingResult{Groups: []printago.MatchGroup{{MemberPrintJobIDs: body.IDs, RepresentativePrintJobID: body.IDs[0]}}}); err != nil {
 				t.Error(err)
 			}
 		case r.Method != http.MethodGet:
@@ -52,7 +61,7 @@ func TestQueueTrafficBaseline(t *testing.T) {
 			reads.Add(1)
 			switch {
 			case r.URL.Query().Get("status") == "pending":
-				_, _ = fmt.Fprint(w, `[{"id":"seed","status":"pending","partId":"part"}]`)
+				_, _ = fmt.Fprint(w, `[{"id":"seed","createdAt":"2026-12-01T12:00:00Z","status":"pending","partId":"part"}]`)
 			case r.URL.Path == "/v1/settings/store":
 				_, _ = fmt.Fprint(w, `{}`)
 			default:
@@ -63,7 +72,7 @@ func TestQueueTrafficBaseline(t *testing.T) {
 	defer api.Close()
 	ctx := t.Context()
 	store := printago.NewStore(printago.NewClientWithBaseURL("key", "store", api.URL))
-	// Each pass and view build starts with a pending read. Observe each consumer independently.
+	// Passes read a snapshot and validate its revision after matching.
 	planner, viewer := &trafficStore{Store: store}, &trafficStore{Store: store}
 	scheduler := smartqueue.NewScheduler(planner, smartqueue.Config{StateFile: filepath.Join(t.TempDir(), "queue.json")})
 	server, err := NewServer(viewer, scheduler, 0)
@@ -71,8 +80,8 @@ func TestQueueTrafficBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	type counts struct {
-		reads, matches, writes int32
-		hits, passes, views    int
+		reads, matches, writes          int32
+		hits, plannerReads, viewerReads int
 	}
 
 	poll := func() {
@@ -96,12 +105,12 @@ func TestQueueTrafficBaseline(t *testing.T) {
 	}
 	store.Connected(ctx)
 	poll()
-	check("cold", counts{10, 1, 0, 2, 1, 1})
+	check("cold", counts{10, 1, 0, 3, 2, 1})
 	store.RefreshPrintJobs(ctx)
 	for range 4 {
 		poll()
 	}
-	check("idle", counts{1, 4, 0, 5, 4, 1})
+	check("idle", counts{1, 0, 0, 9, 8, 1})
 	for i := range 100 {
 		payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j%d":{
 			"id":"j%d","status":"pending","partId":"part","partName":"clip",
@@ -114,11 +123,11 @@ func TestQueueTrafficBaseline(t *testing.T) {
 		t.Fatalf("burst: %d jobs, %v", len(jobs), err)
 	}
 	poll()
-	check("burst", counts{0, 1, 0, 2, 1, 1})
+	check("burst", counts{0, 1, 0, 3, 2, 1})
 	store.ConnectionLost()
 	store.Connected(ctx)
 	poll()
-	check("reconnect", counts{10, 1, 0, 2, 1, 1})
+	check("reconnect", counts{10, 1, 0, 3, 2, 1})
 	for range 2 {
 		server.BuildPrintersView(ctx)
 	}

@@ -42,6 +42,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			if urgent || !now.Before(next) {
 				if !now.Before(scheduled) {
 					scheduled = now.Add(matchingInterval)
+					s.revalidate = true
 				}
 				urgent = false
 				settle, limit = time.Time{}, time.Time{}

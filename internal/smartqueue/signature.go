@@ -9,6 +9,7 @@ import (
 
 // SignatureJob is a managed job or a merged-plate child in the signature input.
 type SignatureJob struct {
+	ParentJobID  string
 	ID           string
 	Priority     int
 	CreatedAt    string
@@ -62,6 +63,7 @@ type digestDoc struct {
 }
 
 type digestJob struct {
+	ParentJobID  string            `json:"parentJobId,omitempty"`
 	ID           string            `json:"id"`
 	Priority     int               `json:"priority"`
 	CreatedAt    string            `json:"createdAt"`
@@ -106,7 +108,7 @@ func assignmentDoc(in SignatureInput) digestDoc {
 	return doc
 }
 
-func signatureDigest(doc digestDoc) string {
+func signatureDigest(doc any) string {
 	buf, err := json.Marshal(doc)
 	if err != nil {
 		panic(err)
@@ -119,6 +121,7 @@ func digestJobs(jobs []SignatureJob) []digestJob {
 	out := make([]digestJob, len(jobs))
 	for i, job := range jobs {
 		out[i] = digestJob{
+			ParentJobID:  job.ParentJobID,
 			ID:           job.ID,
 			Priority:     job.Priority,
 			CreatedAt:    job.CreatedAt,

@@ -39,6 +39,8 @@ type Scheduler struct {
 	client          printago.ClientInterface
 	cfg             Config
 	cache           PlanCache
+	evidence        matchingEvidence // owned by the active pass
+	revalidate      bool
 	mu              sync.Mutex
 	settingsBusy    bool
 	settingsReady   chan struct{}
@@ -265,6 +267,9 @@ func (s *Scheduler) recompute(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	if source, ok := s.client.(snapshotSource); ok {
+		return ignoreEnded(s.pollSnapshot(ctx, gen, state, source))
+	}
 	jobs, err := s.client.GetPrintJobs(ctx)
 	if err != nil {
 		return err
@@ -316,6 +321,9 @@ func (s *Scheduler) poll(ctx context.Context) (result error) {
 	}
 	if err = s.stopped(ctx, gen); err != nil {
 		return err
+	}
+	if source, ok := s.client.(snapshotSource); ok {
+		return s.pollSnapshot(ctx, gen, state, source)
 	}
 	jobs, err := s.client.GetPrintJobs(ctx)
 	if notLoaded(err) {
@@ -422,6 +430,7 @@ type settingsResult struct {
 	err     error
 	resumed bool
 	ready   bool
+	low     *bool
 }
 
 func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prepared settingsResult) error {
@@ -437,7 +446,13 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, printago.ProcessLowPriority(s.client))
+	var low bool
+	if prepared.low != nil {
+		low = *prepared.low
+	} else {
+		low = printago.ProcessLowPriority(s.client)
+	}
+	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, low)
 	assignSig := AssignmentSignature(input)
 	dispatchSig := DispatchSignature(input)
 
@@ -1228,6 +1243,7 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 			// A reconnect may have interrupted dispatch after signatures were saved.
 			if done := printago.ConnectionDone(ctx); done != s.streamDone {
 				s.streamDone = done
+				s.revalidate = true
 				s.hasSig = false
 				s.pendingPlan = nil
 			}
@@ -1319,6 +1335,9 @@ func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago
 }
 
 func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, printers []printago.Printer) ([]PlanGroup, error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
 	ids := jobIDs(jobs)
 	result, err := s.client.GroupMatching(ctx, ids)
 	if err != nil {
@@ -1432,6 +1451,7 @@ func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots
 	sigJobs := make([]SignatureJob, len(jobs))
 	for i, job := range jobs {
 		sigJobs[i] = SignatureJob{
+			ParentJobID:  derefString(job.ParentJobID),
 			ID:           job.ID,
 			Priority:     job.Priority,
 			CreatedAt:    job.CreatedAt,
