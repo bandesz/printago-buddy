@@ -28,7 +28,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 
 	scheduled := time.Now().Add(matchingInterval)
-	var settle, limit, retry time.Time
+	var settle, limit, retry, tagRetry time.Time
 	urgent := true
 	var running <-chan error
 	timer := time.NewTimer(0)
@@ -37,7 +37,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		var wake <-chan time.Time
 		if running == nil {
 			now := time.Now()
-			next := earlier(scheduled, earlier(settle, retry))
+			next := earlier(earlier(scheduled, settle), earlier(retry, tagRetry))
 			if urgent || !now.Before(next) {
 				if !now.Before(scheduled) {
 					scheduled = now.Add(matchingInterval)
@@ -46,6 +46,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				settle, limit = time.Time{}, time.Time{}
 				if !now.Before(retry) {
 					retry = time.Time{}
+				}
+				if !now.Before(tagRetry) {
+					tagRetry = time.Time{}
 				}
 				// Both single-slot channels may already be ready (for
 				// example, a settings change and a switch). This pass
@@ -83,19 +86,23 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 		case err := <-running:
 			running = nil
-			if err != nil && ctx.Err() == nil {
-				slog.Error("smart queue pass failed", "error", err)
-				retry = earlier(retry, time.Now().Add(passRetryDelay))
-			} else {
-				retry = time.Time{}
-			}
-			// A pass triggered during a rate-limit hold can return success
-			// without writing. Always keep the original tag retry deadline.
 			s.mu.Lock()
 			hold := s.tagHold
 			s.mu.Unlock()
-			if wait := hold.Sub(s.now()); wait > 0 {
-				retry = time.Now().Add(wait)
+			// A new tag rate limit supplies its own retry deadline. Failures
+			// during an existing hold still need a separate pass retry.
+			wait := hold.Sub(s.now())
+			newHold := tagRetry.IsZero() && wait > 0
+			if newHold {
+				tagRetry = time.Now().Add(wait)
+			}
+			if err != nil && ctx.Err() == nil {
+				slog.Error("smart queue pass failed", "error", err)
+				if !newHold {
+					retry = earlier(retry, time.Now().Add(passRetryDelay))
+				}
+			} else {
+				retry = time.Time{}
 			}
 		}
 	}

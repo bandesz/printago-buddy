@@ -173,6 +173,47 @@ func TestEventTagBackoff(t *testing.T) {
 	})
 }
 
+func TestMatchingRetryDuringTagHold(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		saveSchedulerState(t, a.statePath, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+		a.setSingleJob("one", true, "")
+		a.tagErr = &printago.APIError{Status: 429}
+	}, func(t *testing.T, a *eventAPI) {
+		// Six consecutive rate limits put tag writes on a one-minute hold.
+		time.Sleep((1 + 2 + 4 + 8 + 16) * time.Second)
+		synctest.Wait()
+		holdUntil := time.Now().Add(time.Minute)
+		matches := len(a.groupIDs)
+		if len(a.tagPatches) != 6 {
+			t.Fatalf("expected six tag attempts, got %v", a.calls)
+		}
+		a.tagErr = nil
+		a.groupErr = errors.New("temporary")
+		a.printers[0].Tags = []string{"changed"}
+		a.changes <- printago.PrintersChanged
+		time.Sleep(500 * time.Millisecond)
+		a.expectMatches(t, matches+1)
+		a.groupErr = nil
+		time.Sleep(15*time.Second - time.Millisecond)
+		a.expectMatches(t, matches+1)
+		time.Sleep(time.Millisecond)
+		a.expectMatches(t, matches+2)
+		time.Sleep(time.Until(holdUntil) - time.Millisecond)
+		synctest.Wait()
+		a.mu.Lock()
+		writes := len(a.tagPatches)
+		a.mu.Unlock()
+		if writes != 6 {
+			t.Fatalf("got %d tag attempts before hold expiry, want 6", writes)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if len(a.tagPatches) != 7 || a.runCalls != 1 {
+			t.Fatalf("missing retry at hold expiry %v", a.calls)
+		}
+	})
+}
+
 func TestFailedPassDoesNotDelayRetry(t *testing.T) {
 	runEvents(t, func(a *eventAPI) { a.groupErr = errors.New("temporary") }, func(t *testing.T, a *eventAPI) {
 		time.Sleep(10 * time.Second)
