@@ -7372,6 +7372,41 @@ func TestStoreRowRecovery(t *testing.T) {
 	}
 }
 
+func TestStorePrinterNullFields(t *testing.T) {
+	for _, tc := range []struct {
+		topic, collection, row, nullable string
+		fields                           []string
+	}{
+		{printerTopic, "printers", `"row":{"id":"row","name":"P","isOnline":true,"confirmedReady":true,"tags":["a"],"printingJobId":"j"}`, "printingJobId", []string{"name", "isOnline", "confirmedReady", "tags"}},
+		{slotTopic, "printer_slots", `"row":{"id":"row","printerId":"p","slotIndex":3,"amsIndex":1,"materialId":"m"}`, "materialId", []string{"printerId", "slotIndex", "amsIndex"}},
+	} {
+		t.Run(tc.collection, func(t *testing.T) {
+			s := printago.NewStore(nil)
+			applyEntity(t, s, tc.topic, entityEnvelope("INSERT", tc.collection, tc.row, ""))
+			patch := func(field string) string {
+				return entityEnvelope("UPDATE", tc.collection, "", fmt.Sprintf(`{"row":{%q:{"new":null}}}`, field))
+			}
+			applyEntity(t, s, tc.topic, patch(tc.nullable))
+			if s.Printers()["row"].PrintingJobID != nil || s.PrinterSlots()["row"].MaterialID != nil {
+				t.Fatalf("null did not clear %s", tc.nullable)
+			}
+			before := s.Snapshot()
+			for _, field := range tc.fields {
+				full := entityEnvelope("UPDATE", tc.collection, fmt.Sprintf(`"row":{"id":"row",%q:null}`, field), "")
+				for _, payload := range []string{patch(field), full} {
+					if err := s.Apply(tc.topic, []byte(payload)); err == nil {
+						t.Errorf("accepted %s", payload)
+					}
+				}
+			}
+			after := s.Snapshot()
+			if !reflect.DeepEqual(before.Printers, after.Printers) || !reflect.DeepEqual(before.Slots, after.Slots) {
+				t.Error("malformed update changed stored row")
+			}
+		})
+	}
+}
+
 func TestStoreJobFieldRepair(t *testing.T) {
 	for _, payload := range []string{
 		entityEnvelope("INSERT", "print_jobs", `"j":{"id":"j","status":null,"createdAt":"today","partName":"bad","queueOrder":1,"hidden":false}`, ""),

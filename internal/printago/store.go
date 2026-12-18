@@ -1979,6 +1979,25 @@ func (s *Store) deleteRows(suffix string, msg entityMessage) bool {
 	}
 }
 
+func invalidPrinterNull(collection, name string, value json.RawMessage) bool {
+	if len(value) != 0 && string(value) != "null" {
+		return false
+	}
+	switch collection {
+	case printersEntity:
+		switch strings.ToLower(name) {
+		case "name", "isonline", "confirmedready", "tags":
+			return true
+		}
+	case printerSlotsEntity:
+		switch strings.ToLower(name) {
+		case "printerid", "amsindex", "slotindex":
+			return true
+		}
+	}
+	return false
+}
+
 func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity func(T) string) (bool, error) {
 	changed := false
 	var errs []error
@@ -2000,17 +2019,38 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 		s.recordRows(msg.EntityType, id, fields)
 		changed = putRow(rows, id, row) || changed
 	}
+entities:
 	for id, raw := range msg.Entities {
 		var row T
 		if err := json.Unmarshal(raw, &row); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 			continue
 		}
+		if msg.EntityType == printersEntity || msg.EntityType == printerSlotsEntity {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for name, value := range fields {
+				if invalidPrinterNull(msg.EntityType, name, value) {
+					errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
+					continue entities
+				}
+			}
+		}
 		store(id, row, nil)
 	}
+changes:
 	for id, fields := range msg.Changes {
 		if _, full := msg.Entities[id]; full {
 			continue
+		}
+		for name, field := range fields {
+			if invalidPrinterNull(msg.EntityType, name, field.New) {
+				errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
+				continue changes
+			}
 		}
 		prev, ok := rows[id]
 		if !ok || msg.Action != "UPDATE" {
