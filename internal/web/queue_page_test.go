@@ -302,15 +302,15 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	html := renderQueue(t, srv)
 	assertRenderDidNotMatch(t, api.calls)
 
-	if !strings.Contains(html, "<th>Assignment</th>") {
-		t.Fatalf("column header Assignment missing:\n%s", html)
+	if !strings.Contains(html, "<th>Preview</th>") {
+		t.Fatalf("column header Preview missing:\n%s", html)
 	}
-	if !strings.Contains(html, "Best Matching Printers") {
+	if !strings.Contains(html, "Filament Matches") {
 		t.Fatalf("best-matching printers column missing while smart queue is off:\n%s", html)
 	}
-	if strings.Index(html, "<th>Assignment</th>") > strings.Index(html, "<th>Best Matching Printers</th>") ||
+	if strings.Index(html, "<th>Preview</th>") > strings.Index(html, "<th>Filament Matches</th>") ||
 		strings.Index(html, `<td class="assignment">`) > strings.Index(html, `class="printer-list"`) {
-		t.Fatalf("Assignment column is not left of Best Matching Printers:\n%s", html)
+		t.Fatalf("Assignment column is not left of Filament Matches:\n%s", html)
 	}
 	if !strings.Contains(html, ">Prioritize<") || !strings.Contains(html, ">Cancel<") {
 		t.Fatalf("Prioritize or Cancel missing:\n%s", html)
@@ -320,8 +320,9 @@ func TestQueuePageDoesNotMatchOnReload(t *testing.T) {
 	}
 
 	got := assignmentCells(t, html)
+	got[0] = strings.Join(strings.Fields(visibleText(got[0])), " ")
 	want := []string{
-		`<span id="assignment-order-copy-old">1</span> ` + "\u00b7 Alpha",
+		"1 · Alpha 1 × Waiting for a printer",
 		`<span id="assignment-order-nameless">2</span> ` + "\u00b7 printer-blank",
 		"No compatible printer",
 		"Part of a merged plate",
@@ -354,7 +355,8 @@ func TestQueuePageNilSnapshotShowsCalculating(t *testing.T) {
 	html := renderQueue(t, srv)
 	assertRenderDidNotMatch(t, api.calls)
 	got := assignmentCells(t, html)
-	want := []string{"Calculating…"}
+	got[0] = visibleText(got[0])
+	want := []string{"2 × Calculating…"}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("assignment cells = %#v, want %#v\n%s", got, want, html)
 	}
@@ -446,11 +448,11 @@ func TestQueueAssignmentOrder(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(off, "Best Matching Printers") {
+	if !strings.Contains(off, "Filament Matches") {
 		t.Fatalf("best-matching printers column missing while the plan is off:\n%s", off)
 	}
 	on := renderQueue(t, newBannerServer(t, api, &smartqueue.Plan{Enabled: true, Rows: rows}))
-	if strings.Contains(on, "Best Matching Printers") || strings.Contains(on, `class="printer-list"`) {
+	if strings.Contains(on, "Filament Matches") || strings.Contains(on, `class="printer-list"`) {
 		t.Fatalf("best-matching printers column present while smart queue is on:\n%s", on)
 	}
 	assertAssignmentText(t, on, "job-alpha", "1 \u00b7 Alpha")
@@ -558,7 +560,7 @@ func TestEmptyQueuePage(t *testing.T) {
 	if !strings.Contains(html, "No pending print jobs.") {
 		t.Fatalf("empty queue text missing:\n%s", html)
 	}
-	if strings.Contains(html, "Calculating") || strings.Contains(html, "<th>Assignment</th>") {
+	if strings.Contains(html, "Calculating") || strings.Contains(html, "<th>Preview</th>") {
 		t.Fatalf("empty queue rendered an assignment column:\n%s", html)
 	}
 }
@@ -611,7 +613,7 @@ func TestSmartQueueToggle(t *testing.T) {
 		}
 		html := renderQueue(t, srv)
 		assertSmartQueueToggle(t, html, "Smart queue: Off", "on", confirmTurnOn)
-		if !strings.Contains(html, "Best Matching Printers") || !strings.Contains(html, ">Prioritize<") {
+		if !strings.Contains(html, "Filament Matches") || !strings.Contains(html, ">Prioritize<") {
 			t.Fatalf("best-matching printers or Prioritize missing while smart queue is off:\n%s", html)
 		}
 	})
@@ -628,7 +630,7 @@ func TestSmartQueueToggle(t *testing.T) {
 		}
 		html := renderQueue(t, srv)
 		assertSmartQueueToggle(t, html, "Smart queue: Off", "on", confirmTurnOn)
-		if !strings.Contains(html, "Best Matching Printers") {
+		if !strings.Contains(html, "Filament Matches") {
 			t.Fatalf("best-matching printers column missing while smart queue is off:\n%s", html)
 		}
 	})
@@ -905,7 +907,7 @@ func TestBestMatching(t *testing.T) {
 		t.Fatalf("normal or low-priority section missing:\n%s", html)
 	}
 	for _, section := range []string{html[:split], html[split:]} {
-		if strings.Contains(section, "Best Matching Printers") || strings.Contains(section, `class="printer-list"`) {
+		if strings.Contains(section, "Filament Matches") || strings.Contains(section, `class="printer-list"`) {
 			t.Fatalf("best-matching printers column present while smart queue is on:\n%s", html)
 		}
 		if !strings.Contains(section, ">Prioritize<") {
@@ -1942,7 +1944,7 @@ func TestSmartQueueInline(t *testing.T) {
 		ts := serveQueue(t, srv, sched)
 		frames := dialQueue(t, ts)
 		initial := awaitLive(t, frames)
-		if !strings.Contains(initial.HTML, "Smart queue: Off") || !strings.Contains(initial.HTML, "Best Matching Printers") {
+		if !strings.Contains(initial.HTML, "Smart queue: Off") || !strings.Contains(initial.HTML, "Filament Matches") {
 			t.Fatalf("initial frame = %s", initial.HTML)
 		}
 		if !strings.Contains(initial.HTML, `onsubmit="return confirm('`+confirmTurnOn+`')"`) {
@@ -1951,8 +1953,8 @@ func TestSmartQueueInline(t *testing.T) {
 
 		rec := postInline(t, srv, "/smart-queue", url.Values{"enabled": {"on"}})
 		assertNoContent(t, rec)
-		onHTML := awaitHTML(t, frames, "Smart queue: On", ">Prioritize<", `class="assignment"><span id="assignment-order-copy-old">1</span> `+"\u00b7 Alpha")
-		if strings.Contains(onHTML, "Best Matching Printers") || strings.Contains(onHTML, `class="printer-list"`) {
+		onHTML := awaitHTML(t, frames, "Smart queue: On", ">Prioritize<", `<th>Assignment</th>`, `<span id="assignment-order-copy-old">1</span> `+"\u00b7 Alpha")
+		if strings.Contains(onHTML, "Filament Matches") || strings.Contains(onHTML, `class="printer-list"`) {
 			t.Fatalf("best-matching column still present:\n%s", onHTML)
 		}
 		if !strings.Contains(onHTML, `onsubmit="return confirm('`+confirmTurnOff+`')"`) {
@@ -1966,13 +1968,14 @@ func TestSmartQueueInline(t *testing.T) {
 		if snap == nil || len(snap.Rows) == 0 {
 			t.Fatalf("Snapshot() = %+v, want the cached plan", snap)
 		}
-		offHTML := awaitHTML(t, frames, "Smart queue: Off", "Best Matching Printers", ">Prioritize<")
-		if !strings.Contains(offHTML, "<th>Assignment</th>") {
+		offHTML := awaitHTML(t, frames, "Smart queue: Off", "Filament Matches", ">Prioritize<")
+		if !strings.Contains(offHTML, "<th>Preview</th>") {
 			t.Fatalf("assignment column missing:\n%s", offHTML)
 		}
 		got := assignmentCells(t, offHTML)
+		got[0] = strings.Join(strings.Fields(visibleText(got[0])), " ")
 		want := []string{
-			`<span id="assignment-order-copy-old">1</span> ` + "\u00b7 Alpha",
+			"1 · Alpha 1 × Waiting for a printer",
 			`<span id="assignment-order-nameless">2</span> ` + "\u00b7 printer-blank",
 			"No compatible printer",
 			"Part of a merged plate",

@@ -73,7 +73,24 @@
     .icon-full    { color: #16a34a; font-weight: 700; font-size: 15px; line-height: 1; }
     .icon-partial { color: #ea580c; font-weight: 700; font-size: 15px; line-height: 1; }
     .no-match { color: #94a3b8; font-size: 13px; font-style: italic; }
-    .col-actions { width: 130px; text-align: right; }
+    .col-actions { width: 210px; text-align: right; }
+    .copy-actions-toggle { cursor: pointer; color: #1d4ed8; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+    .copy-actions { font-size: 12px; }
+    .copy-actions + .copy-actions { border-top: 1px solid #e2e8f0; padding-top: 8px; margin-top: 8px; }
+    .copy-actions form { display: inline-block; }
+    .copy-actions .job-meta { margin-bottom: 4px; }
+    td { overflow-wrap: anywhere; }
+    @media (max-width: 1040px) {
+        table, tbody, tr, td { display: block; }
+        thead { display: none; }
+        tbody td { padding: 8px 12px; }
+        tr + tr { border-top: 4px solid #e2e8f0; }
+        .col-actions { width: auto; text-align: left; }
+        .assignment::before, td:has(.printer-list)::before { display: block; font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+        .assignment::before { content: "Assignment"; }
+        tr:has(.printer-list) .assignment::before { content: "Preview"; }
+        td:has(.printer-list)::before { content: attr(data-label); }
+    }
     .btn-cancel {
         background: none; border: 1px solid #fca5a5; color: #dc2626;
         font-size: 12px; padding: 4px 10px; border-radius: 5px; cursor: pointer;
@@ -146,8 +163,8 @@
         <tr>
             <th>Job</th>
             <th>Materials</th>
-            <th>Assignment</th>
-            {{if not .SmartQueueOn}}<th>Best Matching Printers</th>{{end}}
+            <th>{{if .SmartQueueOn}}Assignment{{else}}Preview{{end}}</th>
+            {{if not .SmartQueueOn}}<th>Filament Matches</th>{{end}}
             <th class="col-actions"></th>
         </tr>
     </thead>
@@ -171,24 +188,28 @@
 {{define "queue-job-row"}}<tr id="job-{{.Job.ID}}">
     <td>
         <div class="job-cell">
-            {{if .Job.PreviewURI}}
-            <img class="job-thumbnail" src="{{.Job.PreviewURI}}" alt="preview">
+            {{if .Presentation.Thumbnail}}
+            <img class="job-thumbnail" src="{{.Presentation.Thumbnail}}" alt="preview">
             {{else}}
             <div class="job-thumbnail-placeholder"></div>
             {{end}}
             <div>
                 <div class="job-name">
-                    <span>{{.Job.PartName}}</span>
-                    {{if gt .Count 1}}<span class="job-count">x{{.Count}}</span>{{end}}
+                    <span>{{.Presentation.Name}}</span>
+                    {{if gt (len .Copies) 1}}<span class="job-count">x{{len .Copies}}</span>{{end}}
                 </div>
                 <div class="job-label">{{.Job.Label}}</div>
+                {{template "job-meta" .Presentation}}
             </div>
         </div>
     </td>
-    <td>{{template "materials" .JobMaterials}}</td>
-    <td class="assignment">{{if gt (len .AssignedLines) 1}}<div class="assignment-list">{{range .AssignedLines}}<div>{{template "assignment-line" .}}</div>{{end}}</div>{{else if .AssignedLines}}{{template "assignment-line" (index .AssignedLines 0)}}{{else}}{{.Assignment}}{{end}}</td>
+    <td>{{template "materials" .Presentation.Materials}}</td>
+    <td class="assignment">{{if gt (len .Copies) 1}}<div class="assignment-list">
+        {{range .AssignedLines}}<div data-job-id="{{.JobID}}">{{template "assignment-line" .}}</div>{{end}}
+        {{range $status, $count := .Remaining}}<div>{{$count}} × {{$status}}</div>{{end}}
+    </div>{{else if .AssignedLines}}{{template "assignment-line" (index .AssignedLines 0)}}{{else}}{{.Assignment}}{{end}}</td>
     {{if not .SmartQueueOn}}
-    <td>
+    <td data-label="Filament Matches">
         <div class="printer-list">
             {{if .Printers}}
                 {{range .Printers}}
@@ -211,13 +232,21 @@
     </td>
     {{end}}
     <td class="col-actions">
-        <form method="POST" action="/prioritize-job">
-            <input type="hidden" name="id" value="{{.Job.ID}}">
-            <button type="submit" class="btn-prioritize">Prioritize</button>
-        </form>
-        <form method="POST" action="/cancel-job" onsubmit="return confirm('Cancel this job?')">
-            <input type="hidden" name="id" value="{{.Job.ID}}">
-            <button type="submit" class="btn-cancel">Cancel</button>
-        </form>
+        {{if gt (len .Copies) 1}}<details><summary class="copy-actions-toggle">Actions by copy</summary>{{end}}
+        {{range .Copies}}
+        <div class="copy-actions">
+            {{if gt (len $.Copies) 1}}<strong>{{.Status}}</strong>{{end}}
+            <div class="job-meta">{{.ID}}</div>
+            <form method="POST" action="/prioritize-job">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <button type="submit" class="btn-prioritize" aria-label="Prioritize {{.ID}}">Prioritize</button>
+            </form>
+            <form method="POST" action="/cancel-job" onsubmit="return confirm('Cancel this job?')">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <button type="submit" class="btn-cancel" aria-label="Cancel {{.ID}}">Cancel</button>
+            </form>
+        </div>
+        {{end}}
+        {{if gt (len .Copies) 1}}</details>{{end}}
     </td>
 </tr>{{end}}

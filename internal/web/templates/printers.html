@@ -1,7 +1,7 @@
 {{define "job-preview"}}
 <div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
-{{if eq .Badge "Waiting"}}<div class="next-label">Next</div>{{end}}
+{{if eq .Status "ready"}}<div class="next-label">{{if .SmartQueueOn}}Next{{else}}Preview{{end}}</div>{{end}}
 {{if gt .Order 0}}<span id="assignment-order-{{.ID}}" class="assignment-order">{{.Order}}</span>{{end}}
 </div>
 {{end}}
@@ -43,6 +43,10 @@
 {{if .JobName}}
 <div id="panel-job-name">{{.JobName}}</div>
 {{template "job-preview" .}}
+{{if eq .Status "ready"}}<div class="setup-job" data-job-id="{{.Presentation.ID}}">
+{{template "job-meta" .Presentation}}
+<div class="job-meta">{{.Presentation.ID}}</div>
+</div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
@@ -75,6 +79,9 @@
         background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
         overflow: hidden; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
     }
+    article.printer.status-ready { height: auto; min-height: 320px; padding-bottom: 12px; }
+    .setup-job { margin: 8px 12px 0; font-size: 14px; overflow-wrap: anywhere; }
+    .page-head, .page-status { flex-wrap: wrap; }
     article.printer::before {
         content: ""; display: block; height: 6px; background: #94a3b8;
     }
@@ -297,6 +304,11 @@
 <article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
 {{template "printer-head" .}}
 {{template "job-preview" .}}
+{{if eq .Status "ready"}}<div class="setup-job" data-job-id="{{.Presentation.ID}}">
+<strong>{{.Presentation.Name}}</strong>
+{{template "job-meta" .Presentation}}
+<div class="job-meta">{{.Presentation.ID}}</div>
+</div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{template "panel-fragment" .}}</article>
 {{else if eq .Status "error"}}

@@ -64,7 +64,7 @@ func TestBuildQueueView(t *testing.T) {
 		if strings.Contains(normal.HTML, "Zulu") || !strings.Contains(plain.HTML, "Zulu") {
 			t.Fatalf("best match = normal %q, plain %q", normal.HTML, plain.HTML)
 		}
-		if !strings.Contains(view.SnapshotHTML, "Best Matching Printers") || !strings.Contains(normal.HTML, `class="printer-list"`) {
+		if !strings.Contains(view.SnapshotHTML, "Filament Matches") || !strings.Contains(normal.HTML, `class="printer-list"`) {
 			t.Fatalf("best-matching cell missing while smart queue is off:\n%s", view.SnapshotHTML)
 		}
 		if !strings.Contains(normal.HTML, ">Prioritize<") || !strings.Contains(normal.HTML, ">Cancel<") {
@@ -98,7 +98,7 @@ func TestBuildQueueView(t *testing.T) {
 		if !view.SmartQueueOn {
 			t.Fatal("SmartQueueOn = false, want true")
 		}
-		if strings.Contains(view.SnapshotHTML, "Best Matching Printers") ||
+		if strings.Contains(view.SnapshotHTML, "Filament Matches") ||
 			strings.Contains(view.SnapshotHTML, `class="printer-list"`) ||
 			strings.Contains(view.SnapshotHTML, "Zulu") {
 			t.Fatalf("best-matching cell present while smart queue is on:\n%s", view.SnapshotHTML)
@@ -429,8 +429,8 @@ func TestBuildQueueViewCollapsesQuantity(t *testing.T) {
 	if alpha < 0 || gamma < alpha {
 		t.Fatalf("assigned printers = %q, want Alpha then Gamma", group)
 	}
-	if strings.Contains(group, "Waiting for a printer") || strings.Contains(group, `value="job-c"`) || strings.Contains(group, `value="job-d"`) {
-		t.Fatalf("collapsed copies leaked into the row:\n%s", group)
+	if !strings.Contains(group, "1 × Waiting for a printer") || !strings.Contains(group, `value="job-c"`) || !strings.Contains(group, `value="job-d"`) {
+		t.Fatalf("collapsed copies missing from the row:\n%s", group)
 	}
 	if strings.Contains(rowByID(t, view, "job-b").HTML, "assignment-list") || strings.Contains(rowByID(t, view, "job-b").HTML, "job-count") {
 		t.Fatalf("single job rendered a quantity badge or printer list:\n%s", rowByID(t, view, "job-b").HTML)
@@ -1091,4 +1091,86 @@ func TestAssignmentArrivalRetriesNewRESTPart(t *testing.T) {
 			t.Fatal("failed demand did not retry")
 		}
 	})
+}
+
+func TestGroupedSetupPresentation(t *testing.T) {
+	api := richViewClient()
+	job := api.jobs[1]
+	job.Status = "pending"
+	thumb := "/widget.svg"
+	job.ThumbnailURI = &thumb
+	job.RequiredPrinterTags = map[string]string{"user.tags": "&=build_plate_smooth"}
+	api.jobs = nil
+	for _, id := range []string{"one", "two", "three", "four", "five", "other-plate", "other-priority"} {
+		job.ID = id
+		api.jobs = append(api.jobs, job)
+	}
+	api.jobs[5].RequiredPrinterTags = map[string]string{"build_plate_textured": "1"}
+	api.jobs[6].Priority = 200
+	for i := range api.printers {
+		api.printers[i].IsOnline = true
+	}
+	store := printago.NewStore(api)
+	store.Connected(t.Context())
+	plan := &smartqueue.Plan{Revision: store.Snapshot().Revision, Rows: map[string]smartqueue.Row{
+		"one":   {Status: smartqueue.StatusAssigned, PrinterID: "p-alpha", PrinterName: "Old name", Order: 2},
+		"two":   {Status: smartqueue.StatusAssigned, PrinterID: "p-zulu", Order: 1},
+		"three": {Status: smartqueue.StatusWaiting},
+		"four":  {Status: smartqueue.StatusWaiting},
+		"five":  {Status: smartqueue.StatusWaiting},
+	}}
+	srv := newSwitchServer(t, store, &stubScheduler{plan: plan})
+	for _, on := range []bool{false, true, false} {
+		plan.Enabled = on
+		queue, printers := renderQueue(t, srv), renderPrinters(t, srv)
+		header, label := "Preview", "Preview"
+		if on {
+			header, label = "Assignment", "Next"
+		}
+		if !strings.Contains(queue, "<th>"+header+"</th>") || strings.Contains(queue, "<th>Filament Matches</th>") == on || !strings.Contains(printers, `class="next-label">`+label+"</div>") {
+			t.Errorf("wrong mode on=%v", on)
+		}
+		for _, page := range []string{queue, printers} {
+			for _, want := range []string{"Widget", thumb, "Crimson", "Priority 100", "build_plate_smooth", "Alpha", ">2</span>", ">1</span>", `data-job-id="one"`, `data-job-id="two"`} {
+				if !strings.Contains(page, want) {
+					t.Errorf("missing %s", want)
+				}
+			}
+			if strings.Contains(page, "Old name") {
+				t.Error("stale printer")
+			}
+		}
+		for _, want := range []string{">x5<", "3 × Waiting for a printer", "build_plate_textured", "Priority 200"} {
+			if !strings.Contains(queue, want) {
+				t.Errorf("missing %s", want)
+			}
+		}
+		for _, job := range api.jobs {
+			if strings.Count(queue, `name="id" value="`+job.ID+`"`) != 2 {
+				t.Errorf("missing actions for %s", job.ID)
+			}
+		}
+	}
+	plan.Rows["five"] = smartqueue.Row{Status: smartqueue.StatusIncompatible}
+	group := renderQueue(t, srv)
+	if !strings.Contains(group, "2 × Waiting for a printer") || !strings.Contains(group, "1 × No compatible printer") {
+		t.Fatal("lost mixed statuses")
+	}
+}
+
+func TestGroupReservedCopies(t *testing.T) {
+	api := richViewClient()
+	job := api.jobs[1]
+	api.jobs = nil
+	for _, id := range []string{"a", "b", "c"} {
+		job.ID = id
+		job.RequiredPrinterTags = map[string]string{"printer.id": id, "user.tags": "&=build_plate_smooth"}
+		api.jobs = append(api.jobs, job)
+	}
+	api.jobs[2].RequiredPrinterTags = map[string]string{"user.tags": "&=build_plate_smooth|buddy-hold"}
+	srv := newViewServer(t, api, &smartqueue.Plan{Enabled: true})
+	view := srv.BuildQueueView(t.Context(), nil)
+	if len(view.Rows) != 1 || !strings.Contains(view.Rows[0].HTML, "3 × Calculating…") {
+		t.Fatal("reservations split identical jobs")
+	}
 }

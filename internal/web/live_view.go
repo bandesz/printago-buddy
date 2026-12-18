@@ -24,18 +24,19 @@ type liveSnapshotData struct {
 	LowRows      []template.HTML
 }
 
-// queueJobRowData is one job row. SmartQueueOn hides the best-matching cell.
-// Count is how many identical copies this row stands for. AssignedLines lists
-// each assigned copy. A single line is the cell text. Several lines are a list.
 type queueJobRowData struct {
 	Presentation  jobPresentation
 	Job           printago.PrintJob
-	Count         int
-	JobMaterials  []JobMaterial
 	Printers      []PrinterCandidate
 	Assignment    string
 	AssignedLines []AssignmentLine
+	Remaining     map[string]int
+	Copies        []copyAction
 	SmartQueueOn  bool
+}
+
+type copyAction struct {
+	ID, Status string
 }
 
 // AssignmentLine is one assigned copy inside a collapsed queue row.
@@ -48,7 +49,6 @@ type AssignmentLine struct {
 // queuedJob is one pending job before identical copies are collapsed.
 type queuedJob struct {
 	section string
-	order   int
 	name    string
 	data    queueJobRowData
 }
@@ -220,12 +220,10 @@ func (s *Server) queueSuccess(p *presentation) *QueueView {
 		name, _ := assignedTarget(plan, job.ID)
 		pending = append(pending, queuedJob{
 			section: section,
-			order:   presented.Order,
 			name:    name,
 			data: queueJobRowData{
 				Job:          job,
 				Presentation: presented,
-				JobMaterials: presented.Materials,
 				Printers:     ranked,
 				Assignment:   assignmentLabel(plan, job.ID),
 				SmartQueueOn: smartOn,
@@ -289,40 +287,44 @@ func (s *Server) renderTemplate(name string, data any) string {
 	return strings.TrimSpace(buf.String())
 }
 
-// assignmentNotes collects the assignment lines for one collapsed quantity.
-type assignmentNotes struct {
-	lines        []AssignmentLine
-	seen         map[string]struct{}
-	calculating  bool
-	waiting      bool
-	merged       bool
-	unreadable   bool
-	incompatible bool
-}
-
-// groupIdenticalJobs collapses copies that share a part, label, colors, and
-// printer requirements into the earliest row. A merged-plate child stays its
-// own row. Normal and low copies stay in their own sections.
+// Group copies in first-seen order, preserving every action and setup number.
 func groupIdenticalJobs(jobs []queuedJob) []queuedJob {
-	grouped := make([]queuedJob, 0, len(jobs))
-	indexByKey := make(map[string]int, len(jobs))
-	notes := make([]*assignmentNotes, 0, len(jobs))
-	for _, job := range jobs {
-		key := job.section + "\x00" + jobIdentity(job.data.Job, job.data.JobMaterials)
-		if i, ok := indexByKey[key]; ok {
-			grouped[i].data.Count++
-			noteAssignment(notes[i], job)
-			continue
-		}
-		job.data.Count = 1
-		note := &assignmentNotes{seen: map[string]struct{}{}}
-		noteAssignment(note, job)
-		indexByKey[key] = len(grouped)
-		grouped = append(grouped, job)
-		notes = append(notes, note)
+	type key struct {
+		identity, thumbnail string
+		priority            int
 	}
-	for i := range grouped {
-		applyAssignment(&grouped[i].data, notes[i])
+	index := make(map[key]int, len(jobs))
+	var grouped []queuedJob
+	for _, job := range jobs {
+		data := job.data
+		view := data.Presentation
+		requirements := data.Job
+		if data.SmartQueueOn {
+			// The scheduler pins and parks individual copies after planning.
+			if tags, err := smartqueue.ClearTags(requirements.RequiredPrinterTags); err == nil {
+				requirements.RequiredPrinterTags = tags
+			}
+		}
+		k := key{jobIdentity(requirements, view.Materials), view.Thumbnail, view.Priority}
+		i, ok := index[k]
+		if !ok {
+			i = len(grouped)
+			index[k] = i
+			grouped = append(grouped, job)
+		}
+		row := &grouped[i].data
+		row.Copies = append(row.Copies, copyAction{view.ID, data.Assignment})
+		if job.name != "" {
+			row.AssignedLines = append(row.AssignedLines, AssignmentLine{view.ID, view.Order, job.name})
+		} else {
+			if row.Remaining == nil {
+				row.Remaining = make(map[string]int)
+			}
+			row.Remaining[data.Assignment]++
+		}
+	}
+	for _, job := range grouped {
+		slices.SortStableFunc(job.data.AssignedLines, func(a, b AssignmentLine) int { return cmp.Compare(a.Order, b.Order) })
 	}
 	return grouped
 }
@@ -364,58 +366,6 @@ func jobIdentity(job printago.PrintJob, materials []JobMaterial) string {
 		}
 	}
 	return b.String()
-}
-
-func noteAssignment(notes *assignmentNotes, job queuedJob) {
-	label := job.data.Assignment
-	switch label {
-	case "Calculating…":
-		notes.calculating = true
-	case "Waiting for a printer":
-		notes.waiting = true
-	case "Part of a merged plate":
-		notes.merged = true
-	case "Unreadable job age":
-		notes.unreadable = true
-	case "No compatible printer":
-		notes.incompatible = true
-	default:
-		if label == "" {
-			return
-		}
-		if _, ok := notes.seen[label]; ok {
-			return
-		}
-		notes.seen[label] = struct{}{}
-		notes.lines = append(notes.lines, AssignmentLine{
-			JobID: job.data.Job.ID,
-			Order: job.order,
-			Name:  job.name,
-		})
-	}
-}
-
-func applyAssignment(data *queueJobRowData, notes *assignmentNotes) {
-	sort.SliceStable(notes.lines, func(i, j int) bool {
-		return notes.lines[i].Order < notes.lines[j].Order
-	})
-	switch {
-	case len(notes.lines) > 0:
-		data.AssignedLines = notes.lines
-		data.Assignment = ""
-	case notes.calculating:
-		data.Assignment = "Calculating…"
-	case notes.waiting:
-		data.Assignment = "Waiting for a printer"
-	case notes.merged:
-		data.Assignment = "Part of a merged plate"
-	case notes.unreadable:
-		data.Assignment = "Unreadable job age"
-	case notes.incompatible:
-		data.Assignment = "No compatible printer"
-	default:
-		data.Assignment = "Calculating…"
-	}
 }
 
 func rowHTML(rows []QueueRow, section string) []template.HTML {

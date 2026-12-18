@@ -1335,7 +1335,7 @@ func TestPrintersPageBadge(t *testing.T) {
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-yes", buildURI, "")}
 		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-yes", id))))
 		assertPrinterBadge(t, page, id, "Ready Yes", "Ready", "ready")
-		assertNextLabel(t, articleByID(t, page, "printer-"+id), false)
+		assertNextLabel(t, articleByID(t, page, "printer-"+id), true)
 	})
 
 	t.Run("waiting", func(t *testing.T) {
@@ -2581,7 +2581,9 @@ func TestPrintersPageAssignmentOrder(t *testing.T) {
 		assertAssignmentChip(t, alpha, "Alpha", "1")
 		assertAssignmentChip(t, beta, "Beta", "2")
 		assertNoAssignmentOrder(t, gamma)
-		assertNextLabel(t, alpha, true)
+		if !strings.Contains(alpha, `class="next-label">Preview</div>`) {
+			t.Fatal("missing preview label")
+		}
 		rule := cssRule(t, page, ".assignment-order {")
 		for _, want := range []string{"position: absolute", "top: 6px", "right: 6px"} {
 			if !strings.Contains(rule, want) {

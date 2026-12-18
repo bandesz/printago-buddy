@@ -21,17 +21,18 @@ func TestQueueTemplate_rendersEachJobRow(t *testing.T) {
 	rows := []queueJobRowData{
 		{
 			Job:          job("job-a", "Trains", "Trains - Plate 1"),
-			JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
+			Presentation: jobPresentation{Name: "Trains", Materials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}}},
 			Assignment:   "Alpha",
 		},
 		{
 			Job:          job("job-c", "Trains", "Trains - Plate 1"),
-			JobMaterials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}},
+			Presentation: jobPresentation{Name: "Trains", Materials: []JobMaterial{{Colors: []MatchedFilament{red, blue}}}},
 			Assignment:   "Waiting for a printer",
 		},
 	}
 	normal := make([]template.HTML, len(rows))
 	for i, row := range rows {
+		row.Copies = []copyAction{{ID: row.Job.ID}}
 		normal[i] = renderedHTML(srv.renderTemplate("queue-job-row", row))
 	}
 	data := queuePageData{
@@ -55,7 +56,7 @@ func TestQueueTemplate_rendersEachJobRow(t *testing.T) {
 	if !strings.Contains(html, `name="id" value="job-a"`) || !strings.Contains(html, `name="id" value="job-c"`) {
 		t.Fatal("each copy should keep its own actions")
 	}
-	if !strings.Contains(html, "<th>Assignment</th>") || !strings.Contains(html, ">Alpha<") || !strings.Contains(html, "Waiting for a printer") {
+	if !strings.Contains(html, "<th>Preview</th>") || !strings.Contains(html, ">Alpha<") || !strings.Contains(html, "Waiting for a printer") {
 		t.Fatalf("assignment column missing:\n%s", html)
 	}
 	if strings.Contains(html, "col-order") || strings.Contains(html, ">#<") {

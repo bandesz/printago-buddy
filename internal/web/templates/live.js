@@ -376,7 +376,8 @@ document.onsubmit = function (ev) {
                     restoreStateCheckbox(form);
                     return;
                 }
-                liveSetActionError(text);
+                var job = livePage() === "queue" && fieldValue(form, "id");
+                liveSetActionError(job ? job + " · " + text : text);
                 restoreReadyCheckbox(form);
             });
         }

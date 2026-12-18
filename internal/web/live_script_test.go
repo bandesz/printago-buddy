@@ -169,7 +169,7 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "fetchCount()", "1")
 
 		jsRun(t, vm, `resolveFetch(422, 'invalid job id')`)
-		jsEqual(t, vm, "errorText()", "invalid job id")
+		jsEqual(t, vm, "errorText()", "aaa · invalid job id")
 		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
 
 		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
