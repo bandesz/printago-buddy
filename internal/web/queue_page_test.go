@@ -1244,6 +1244,11 @@ func queueFixture() *recordingClient {
 		groups: printago.GroupMatchingResult{
 			Groups: []printago.MatchGroup{
 				{
+					RepresentativePrintJobID: "incompatible",
+					MemberPrintJobIDs:        []string{"incompatible", "child", "unreadable"},
+					Printers:                 []printago.MatchPrinterVerdict{{PrinterID: "p-alpha", FirstFailedCheck: "material-match"}},
+				},
+				{
 					RepresentativePrintJobID: "copy-old",
 					MemberPrintJobIDs:        []string{"copy-old", "copy-young"},
 					Printers: []printago.MatchPrinterVerdict{{

@@ -88,14 +88,10 @@ func verdictEligible(v Verdict) bool {
 }
 
 func printerHasEdge(v Verdict, checks []Check) bool {
-	switch {
-	case v.Matched || v.FirstFailedCheck == "" || nonBlockingFailure(v.FirstFailedCheck):
-		return true
-	case v.FirstFailedCheck == "tags-match":
+	if v.FirstFailedCheck == "tags-match" {
 		return tagsMatchEdge(checks)
-	default:
-		return false
 	}
+	return v.Matched || v.FirstFailedCheck == "" || nonBlockingFailure(v.FirstFailedCheck)
 }
 
 // tagsMatchEdge is true when every failing comparison is a reservation
@@ -121,7 +117,25 @@ func previewTagsMatchEdge(checks []Check, tags []string) bool {
 	})
 }
 
+// A tags-match verdict must be explained by an actual failed comparison.
+func hasTagEvidence(checks []Check) bool {
+	found := false
+	for _, check := range checks {
+		if check.Code != "tags-match" {
+			continue
+		}
+		if check.Passed || !slices.ContainsFunc(check.Comparisons, func(c Comparison) bool { return !c.Matched && c.Key != "" }) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 func tagsAllowEdge(checks []Check, ignored func(Comparison) bool) bool {
+	if !hasTagEvidence(checks) {
+		return false
+	}
 	for _, check := range checks {
 		if check.Code != "tags-match" && !check.Passed && !nonBlockingFailure(check.Code) {
 			return false
@@ -138,7 +152,7 @@ func tagsAllowEdge(checks []Check, ignored func(Comparison) bool) bool {
 // previewComparisonIgnored reports whether a failing comparison is a tag this
 // preview does not treat as a refusal. Reservation keys stay ignored.
 func previewComparisonIgnored(cmp Comparison, tags []string) bool {
-	if cmp.Matched || reservationKey(cmp.Key) || strings.HasPrefix(cmp.Key, buildPlatePrefix) {
+	if cmp.Matched || reservationKey(cmp.Key) || isPlate(cmp.Key) {
 		return true
 	}
 	if cmp.Key != userTagsKey {
@@ -147,15 +161,27 @@ func previewComparisonIgnored(cmp Comparison, tags []string) bool {
 	return userTagsOnlyMissingBuildPlate(cmp.Requirement, tags)
 }
 
-// userTagsOnlyMissingBuildPlate is true when requirement is an &= list and
-// every token missing from tags starts with build_plate_.
+func isPlate(tag string) bool {
+	return strings.HasPrefix(tag, buildPlatePrefix) && len(tag) > len(buildPlatePrefix)
+}
+
+// Only relax an explained failure. A literal printer.id in user.tags is an
+// operator tag, unlike the top-level reservation key.
 func userTagsOnlyMissingBuildPlate(requirement string, tags []string) bool {
-	if !strings.HasPrefix(requirement, andPrefix) {
+	list, err := parseAndList(requirement)
+	if err != nil {
 		return false
 	}
-	body := strings.TrimPrefix(requirement, andPrefix)
-	for _, token := range strings.Split(body, tagSep) {
-		if !slices.Contains(tags, token) && !strings.HasPrefix(token, buildPlatePrefix) {
+	return slices.ContainsFunc(list, func(tag string) bool { return tag == parkTag || isPlate(tag) }) && hardTagsPresent(list, tags)
+}
+
+func hardTagsPresent(list, tags []string) bool {
+	for _, token := range list {
+		if token == parkTag || isPlate(token) {
+
+			continue
+		}
+		if token == "" || !slices.Contains(tags, token) {
 			return false
 		}
 	}

@@ -37,10 +37,11 @@ type Plan struct {
 // PlanJob is one pending job. A non-empty ParentJobID is a merged-plate child.
 // CreatedAt is RFC3339.
 type PlanJob struct {
-	ID          string
-	ParentJobID string
-	Priority    int
-	CreatedAt   string
+	ID           string
+	ParentJobID  string
+	Priority     int
+	CreatedAt    string
+	RequiredTags map[string]string
 }
 
 // PlanGroup is one group-matching group.
@@ -74,7 +75,7 @@ type PlanInput struct {
 func BuildPlan(in PlanInput) Plan {
 	rows := make(map[string]Row, len(in.Jobs))
 	vertices := make([]Job, 0, len(in.Jobs))
-	vertex := make(map[string]struct{}, len(in.Jobs))
+	vertex := make(map[string]PlanJob, len(in.Jobs))
 
 	for _, job := range in.Jobs {
 		if job.ParentJobID != "" {
@@ -95,17 +96,26 @@ func BuildPlan(in PlanInput) Plan {
 			Priority: job.Priority,
 			Weight:   Weight(in.Now.Sub(created), in.HalfLife),
 		})
-		vertex[job.ID] = struct{}{}
+		vertex[job.ID] = job
 	}
 
 	var edges []Edge
 	for _, group := range in.Groups {
 		printers := edgePrinters(group, in.PrinterTags)
 		for _, memberID := range group.MemberIDs {
-			if _, ok := vertex[memberID]; !ok {
+			job, ok := vertex[memberID]
+			if !ok {
 				continue
 			}
+			// A plate comparison can omit the rest of the job's compound requirement.
+			list, err := parseAndList(job.RequiredTags[userTagsKey])
 			for _, printerID := range printers {
+				if len(list) > 0 || err != nil {
+					v, _ := findVerdict(group.Verdicts, printerID)
+					if v.FirstFailedCheck == "tags-match" && (err != nil || !hardTagsPresent(list, in.PrinterTags[printerID])) {
+						continue
+					}
+				}
 				edges = append(edges, Edge{JobID: memberID, PrinterID: printerID})
 			}
 		}
@@ -158,7 +168,7 @@ func preferPlatePrinters(assigned map[string]string, jobs []PlanJob, groups []Pl
 	if len(matched) == 0 {
 		return assigned
 	}
-	tokens := plateTokensByJob(groups)
+	tokens := plateTokensByJob(matched, groups)
 	ranks := earlierRanks(matched, prioritized)
 	weights, printers, links := plateLinks(matched, tokens, ranks, printerTags, edges)
 	if len(links) == 0 {
@@ -312,63 +322,56 @@ func compareEarlier(a, b PlanJob, prioritized map[string]struct{}) int {
 	return strings.Compare(a.ID, b.ID)
 }
 
-func plateTokensByJob(groups []PlanGroup) map[string][]string {
-	sets := make(map[string]map[string]struct{})
+func plateTokensByJob(jobs []PlanJob, groups []PlanGroup) map[string][]string {
+	out := make(map[string][]string, len(jobs))
+	for _, job := range jobs {
+		if job.RequiredTags != nil {
+			out[job.ID] = RequiredPlates(job.RequiredTags)
+		}
+	}
+	// Older inputs may only have the representative's comparisons.
 	for _, group := range groups {
-		tokens := groupPlateTokens(group)
+		var tokens []string
+		for _, checks := range group.Checks {
+			for _, check := range checks {
+				if check.Code != "tags-match" {
+					continue
+				}
+				for _, cmp := range check.Comparisons {
+					tokens = appendPlates(tokens, cmp.Key, cmp.Requirement)
+				}
+			}
+		}
 		if len(tokens) == 0 {
 			continue
 		}
 		for _, id := range group.MemberIDs {
-			set := sets[id]
-			if set == nil {
-				set = make(map[string]struct{})
-				sets[id] = set
-			}
-			for _, token := range tokens {
-				set[token] = struct{}{}
+			if _, known := out[id]; !known {
+				out[id] = tokens
 			}
 		}
-	}
-	out := make(map[string][]string, len(sets))
-	for id, set := range sets {
-		tokens := make([]string, 0, len(set))
-		for token := range set {
-			tokens = append(tokens, token)
-		}
-		out[id] = tokens
 	}
 	return out
 }
 
-func groupPlateTokens(group PlanGroup) []string {
-	seen := make(map[string]struct{})
+// RequiredPlates returns distinct plate tag names without changing job requirements.
+func RequiredPlates(tags map[string]string) []string {
 	var tokens []string
-	add := func(token string) {
-		if !strings.HasPrefix(token, buildPlatePrefix) {
-			return
-		}
-		if _, ok := seen[token]; ok {
-			return
-		}
-		seen[token] = struct{}{}
-		tokens = append(tokens, token)
+	for key, value := range tags {
+		tokens = appendPlates(tokens, key, value)
 	}
-	for _, checks := range group.Checks {
-		for _, check := range checks {
-			for _, cmp := range check.Comparisons {
-				add(cmp.Key)
-				if cmp.Key != userTagsKey {
-					continue
-				}
-				list, err := parseAndList(cmp.Requirement)
-				if err != nil {
-					continue
-				}
-				for _, token := range list {
-					add(token)
-				}
-			}
+	slices.Sort(tokens)
+	return tokens
+}
+
+func appendPlates(tokens []string, key, value string) []string {
+	list := []string{key}
+	if key == userTagsKey {
+		list, _ = parseAndList(value)
+	}
+	for _, token := range list {
+		if isPlate(token) && !slices.Contains(tokens, token) {
+			tokens = append(tokens, token)
 		}
 	}
 	return tokens

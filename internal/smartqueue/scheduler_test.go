@@ -787,6 +787,7 @@ func TestDisableClearsManagedTagsRestoresMergingThenSavesOff(t *testing.T) {
 				child,
 				unreadable,
 			}
+			env.api.groups = oneGroup("pinned", []string{"pinned", "parked", "clean", "child", "unreadable"}, "p1", true, "")
 
 			if err := env.sched.Disable(context.Background()); err != nil {
 				t.Fatalf("Disable() error = %v", err)
@@ -2363,9 +2364,11 @@ func TestPatchRequestRetryLog(t *testing.T) {
 			switch scenario {
 			case "split":
 				env.api.jobs = []printago.PrintJob{holdJob("a", time.Hour), holdJob("b", time.Hour), holdJob("c", time.Hour), holdJob("d", time.Hour)}
+				env.api.groups = oneGroup("a", []string{"a", "b", "c", "d"}, "p1", true, "")
 				want = []bool{false, true, true, true, true}
 			case "cleanup":
 				env.api.jobs = []printago.PrintJob{holdJob("a", time.Hour)}
+				env.api.groups = oneGroup("a", []string{"a"}, "p1", true, "")
 				if err := sched.Poll(t.Context()); err == nil {
 					t.Fatal("expected failed cleanup")
 				}
@@ -5173,5 +5176,89 @@ func TestLowPriorityUsesSharedSettings(t *testing.T) {
 	}
 	if state, err := smartqueue.LoadState(env.path); err != nil || !state.AutomaticMerging {
 		t.Fatalf("merging snapshot=%v err=%v", state, err)
+	}
+}
+
+func TestUnknownMatchingPreventsWrites(t *testing.T) {
+	for _, reason := range []string{"missing member", "incomplete retry", "missing representative", "duplicate membership", "missing printer", "missing check", "empty comparison", "no failed comparison"} {
+		t.Run(reason, func(t *testing.T) {
+			env := newEnableEnv(t)
+			setTagsMatchReady(env.api, true)
+			p := &env.api.trouble.Printers[0]
+			switch reason {
+			case "missing representative":
+				env.api.groups.Groups[0].RepresentativePrintJobID = ""
+			case "duplicate membership":
+				env.api.groups.Groups = append(env.api.groups.Groups, env.api.groups.Groups[0])
+			case "missing member":
+				env.api.groups.Groups = nil
+			case "incomplete retry":
+				env.api.groupScript = []scriptedMatch{{result: printago.GroupMatchingResult{Truncated: true}}, {}}
+			case "missing printer":
+				p.PrinterID = "other"
+			case "missing check":
+				p.Checks = p.Checks[:1]
+			case "empty comparison":
+				p.Checks[1].Comparisons = nil
+			case "no failed comparison":
+				p.Checks[1].Comparisons = p.Checks[1].Comparisons[2:]
+			}
+			if err := env.sched.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.sched.Poll(t.Context()); err == nil {
+				t.Error("expected incomplete matching error")
+			}
+			assertNoTagOrQueue(t, env.api.calls)
+		})
+	}
+}
+
+func TestCompoundReservationPreservesOperatorTags(t *testing.T) {
+	env := newEnableEnv(t)
+	setTagsMatchReady(env.api, true)
+	const requirement = "&=build_plate_smooth|nozzle_04|buddy-hold"
+	env.api.jobs[0].RequiredPrinterTags = map[string]string{"build_plate_smooth": "1", "user.tags": requirement, "model": "P1"}
+	env.api.printers[0].Tags = []string{"nozzle_04"}
+	env.api.trouble.Printers[0].Checks[1].Comparisons = []printago.TroubleshootComparison{{Key: "user.tags", Requirement: requirement}, {Key: "model", Requirement: "P1", Matched: true}, {Key: "build_plate_smooth", Requirement: "1"}}
+	if err := env.sched.Enable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertTagPatches(t, env.api.tagPatches, map[string]map[string]string{"job-1": {"printer.id": "p1", "model": "P1", "build_plate_smooth": "1", "user.tags": "&=build_plate_smooth|nozzle_04"}})
+}
+
+func TestJobPlatePreferenceWithoutTroubleshooting(t *testing.T) {
+	for key, value := range map[string]string{"build_plate_smooth": "1", "user.tags": "&=build_plate_smooth|nozzle_04"} {
+		t.Run(key, func(t *testing.T) {
+			env := newEnableEnv(t)
+			env.api.setSingleJob("job-1", true, "")
+			env.api.jobs[0].RequiredPrinterTags = map[string]string{key: value}
+			env.api.printers[0].Tags = []string{"nozzle_04"}
+			env.api.printers = append(env.api.printers, printago.Printer{ID: "p2", Tags: []string{"build_plate_smooth", "nozzle_04"}})
+			g := &env.api.groups.Groups[0]
+			g.Printers = append(g.Printers, printago.MatchPrinterVerdict{PrinterID: "p2", Matched: true})
+			if err := env.sched.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := env.sched.Snapshot().Rows["job-1"].PrinterID; got != "p2" {
+				t.Errorf("printer = %q, want p2", got)
+			}
+		})
+	}
+}
+
+func TestPlateOnlyComparisonCannotHideMissingNozzle(t *testing.T) {
+	env := newEnableEnv(t)
+	setTagsMatchReady(env.api, true)
+	env.api.jobs[0].RequiredPrinterTags = map[string]string{"user.tags": "&=build_plate_smooth|nozzle_04"}
+	env.api.trouble.Printers[0].Checks[1].Comparisons = []printago.TroubleshootComparison{{Key: "build_plate_smooth", Requirement: "1"}}
+	if err := env.sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.sched.Snapshot().Rows["job-1"]; got.Status == smartqueue.StatusAssigned {
+		t.Errorf("assigned without nozzle: %+v", got)
 	}
 }

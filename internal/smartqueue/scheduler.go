@@ -1388,6 +1388,9 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([
 	}
 	if result.Truncated {
 		missing := missingMemberIDs(ids, result.Groups)
+		if len(missing) == 0 {
+			return nil, errMatchingTruncated
+		}
 		retry, retryErr := s.client.GroupMatching(printago.WithRetry(ctx), missing)
 		if retryErr != nil {
 			return nil, retryErr
@@ -1396,6 +1399,24 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([
 			return nil, errMatchingTruncated
 		}
 		result.Groups = append(result.Groups, retry.Groups...)
+	}
+	pending := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	for _, group := range result.Groups {
+		if group.RepresentativePrintJobID == "" || !slices.Contains(group.MemberPrintJobIDs, group.RepresentativePrintJobID) {
+			return nil, errors.New("group matching omitted representative")
+		}
+		for _, id := range group.MemberPrintJobIDs {
+			if !pending[id] {
+				return nil, errors.New("unexpected or repeated matching group member")
+			}
+			delete(pending, id)
+		}
+	}
+	if len(pending) != 0 {
+		return nil, errors.New("group matching omitted requested jobs")
 	}
 	return s.planGroups(ctx, result)
 }
@@ -1602,6 +1623,11 @@ func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchin
 				return nil, err
 			}
 			checks = troubleChecks(trouble)
+			for _, printer := range group.Printers {
+				if printer.FirstFailedCheck == "tags-match" && !hasTagEvidence(checks[printer.PrinterID]) {
+					return nil, errors.New("missing tag matching evidence")
+				}
+			}
 		}
 		groups = append(groups, PlanGroup{
 			MemberIDs:        group.MemberPrintJobIDs,
@@ -1675,10 +1701,11 @@ func planJobs(jobs []printago.PrintJob) []PlanJob {
 			parent = *job.ParentJobID
 		}
 		out[i] = PlanJob{
-			ID:          job.ID,
-			ParentJobID: parent,
-			Priority:    job.Priority,
-			CreatedAt:   job.CreatedAt,
+			ID:           job.ID,
+			ParentJobID:  parent,
+			Priority:     job.Priority,
+			CreatedAt:    job.CreatedAt,
+			RequiredTags: job.RequiredPrinterTags,
 		}
 	}
 	return out
