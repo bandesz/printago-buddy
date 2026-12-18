@@ -2,6 +2,7 @@ package printago_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -876,13 +877,26 @@ func seededPrintJobJSON(id string) string {
 
 func insertPrintJob(t *testing.T, store *printago.Store, id, object string) {
 	t.Helper()
+	// Seed a complete entity. Sparse event tests use Apply directly.
+	fields := map[string]json.RawMessage{
+		"hidden":     json.RawMessage("false"),
+		"queueOrder": json.RawMessage("0"),
+		"createdAt":  json.RawMessage(`"2026-12-09T15:00:00Z"`),
+	}
+	if err := json.Unmarshal([]byte(object), &fields); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
 	applyPrintJobs(t, store, fmt.Sprintf(`{
 		"action": "INSERT",
 		"entityType": "print_jobs",
 		"storeId": "ignored",
 		"entities": {%q: %s},
 		"changes": {}
-	}`, id, object))
+	}`, id, row))
 }
 
 func applyPrintJobs(t *testing.T, store *printago.Store, payload string) {
@@ -6930,6 +6944,26 @@ func TestStoreJobStatusOnlyEntities(t *testing.T) {
 	}
 	if job := active["started"]; job.PartName != "plate" || job.Status != "printing" {
 		t.Errorf("started = %+v", job)
+	}
+}
+
+func TestStoreJobSparseInsert(t *testing.T) {
+	down := errors.New("unavailable")
+	client := &snapshotClient{
+		jobsByID:    map[string]printago.PrintJob{"started": {ID: "started", Status: "pending", PartName: "plate"}},
+		printJobErr: map[string]error{"queued": down, "active": down},
+	}
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
+	err := store.Apply(printJobTopic, []byte(`{"action":"INSERT","entityType":"print_jobs","entities":{
+		"queued":{"id":"queued","status":"pending"},"active":{"id":"active","status":"printing"}}}`))
+	if !errors.Is(err, down) || len(store.PrintJobs()) != 0 || len(activeByID(t, store)) != 0 {
+		t.Errorf("pending=%v active=%v err=%v", store.PrintJobs(), activeByID(t, store), err)
+	}
+	applyPrintJobs(t, store, `{"action":"INSERT","entityType":"print_jobs","entities":{
+		"started":{"id":"started","status":"printing"}}}`)
+	if job := activeByID(t, store)["started"]; job.PartName != "plate" || job.Status != "printing" || len(store.PrintJobs()) != 0 {
+		t.Errorf("started=%+v pending=%v", job, store.PrintJobs())
 	}
 }
 

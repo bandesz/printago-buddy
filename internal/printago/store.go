@@ -1523,11 +1523,11 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 	}
 	_, hasStatus := keys["status"]
 	prev, known := s.indexedJob(id)
-	// UPDATE entities can be sparse even when they include a status.
+	// Both INSERT and UPDATE can be sparse even when they include a status.
 	// For unknown jobs require identity, visibility and ordering information.
 	complete := job.ID == id && job.CreatedAt != "" && keys["hidden"] != nil &&
 		keys["partName"] != nil && keys["queueOrder"] != nil
-	if !hasStatus || (update && (known || !complete)) {
+	if !hasStatus || !complete || (update && known) {
 		fields := make(map[string]fieldChange, len(keys))
 		for name, value := range keys {
 			fields[name] = fieldChange{New: value}

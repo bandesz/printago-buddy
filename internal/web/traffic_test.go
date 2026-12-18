@@ -103,7 +103,9 @@ func TestQueueTrafficBaseline(t *testing.T) {
 	}
 	check("idle", counts{5, 4, 0, 5, 4, 1})
 	for i := range 100 {
-		payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j%d":{"id":"j%d","status":"pending","partId":"part"}}}`, i, i)
+		payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j%d":{
+			"id":"j%d","status":"pending","partId":"part","partName":"clip",
+			"hidden":false,"queueOrder":%d,"createdAt":"2026-12-09T15:00:00Z"}}}`, i, i, i)
 		if err := store.Apply("stores/store/entities/print_jobs", []byte(payload)); err != nil {
 			t.Fatal(err)
 		}
