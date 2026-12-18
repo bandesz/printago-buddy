@@ -5758,6 +5758,8 @@ func TestStoreRefreshLoopPendingReadUsesTenSecondTimeout(t *testing.T) {
 	var once sync.Once
 	var remain time.Duration
 	var hasDeadline bool
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
 	client.onGetPrintJobs = func(ctx context.Context) {
 		once.Do(func() {
 			deadline, ok := ctx.Deadline()
@@ -5768,7 +5770,7 @@ func TestStoreRefreshLoopPendingReadUsesTenSecondTimeout(t *testing.T) {
 			close(started)
 		})
 	}
-	store := printago.NewStore(client)
+
 	store.SetRefreshEvery(20*time.Millisecond, time.Hour, time.Hour)
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -5791,12 +5793,14 @@ func TestStoreRefreshLoopCancelUnblocksInFlightRead(t *testing.T) {
 	client := loadedClient()
 	started := make(chan struct{})
 	errCh := make(chan error, 1)
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
 	client.onGetPrintJobs = func(ctx context.Context) {
 		close(started)
 		<-ctx.Done()
 		errCh <- ctx.Err()
 	}
-	store := printago.NewStore(client)
+
 	store.SetRefreshEvery(20*time.Millisecond, time.Hour, time.Hour)
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -7841,6 +7845,147 @@ func TestAssignmentPatchExpiresOnScopedOmission(t *testing.T) {
 		s.RefreshPartAssignments(t.Context())
 		if got := s.PartMaterialAssignments()["a"].VariantID; got != "current" {
 			t.Errorf("expired patch replayed: %v", got)
+		}
+	})
+}
+
+func TestReconciliationSixHours(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		c.settingsSet = true
+		id := "busy"
+		c.printers[0].PrintingJobID = &id
+		c.jobsByID = map[string]printago.PrintJob{id: {ID: id, Status: "printing"}}
+		s := printago.NewStore(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.Connected(ctx)
+		rev := s.Snapshot().Revision
+		go s.Run(ctx)
+		synctest.Wait()
+		time.Sleep(6 * time.Hour)
+		synctest.Wait()
+		calls := c.snapshotCalls()
+		for name, want := range map[string]int{"GetPrintJobs": 73, "GetStoreSettings": 361, "GetActivePrintJobs": 25, "GetPrintJob": 25, "GetPrinters": 13, "GetPrinterSlots": 13, "GetMaterials": 2, "GetMaterialVariants": 2, "GetPartMaterialAssignments": 1, "GetPrintJobTelemetry": 0} {
+			if got := callCount(calls, name); got != want {
+				t.Errorf("%s got %d want %d", name, got, want)
+			}
+		}
+		if s.Snapshot().Revision != rev {
+			t.Error("unchanged reads published changes")
+		}
+	})
+}
+
+func TestReconciliationRetriesFailedCollections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		c.settingsSet = true
+		c.printersErr = errors.New("offline")
+		c.materialsErr = c.printersErr
+		s := printago.NewStore(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.Connected(ctx)
+		go s.Run(ctx)
+		synctest.Wait()
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPrinters") != 3 {
+			t.Fatal("expected failed snapshot and retries after 1 and 3 seconds")
+		}
+		c.mu.Lock()
+		c.printersErr = nil
+		c.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if snap := s.Snapshot(); !snap.Ready || snap.FilamentReady {
+			t.Fatal("printer recovery must unblock only queue")
+		}
+		c.mu.Lock()
+		c.materialsErr = nil
+		c.mu.Unlock()
+		time.Sleep(8 * time.Second)
+		synctest.Wait()
+		if !s.Snapshot().FilamentReady || callCount(c.snapshotCalls(), "GetPrinterSlots") != 1 {
+			t.Fatal("expected scoped recovery")
+		}
+		c.mu.Lock()
+		c.jobsErr = errors.New("offline")
+		c.mu.Unlock()
+		time.Sleep(5*time.Minute - 15*time.Second)
+		synctest.Wait()
+		if snap := s.Snapshot(); snap.Ready || !snap.Failed["print_jobs"] || len(snap.Pending) != 1 {
+			t.Fatal("failed refresh must pause and retain jobs")
+		}
+		c.mu.Lock()
+		c.jobsErr = nil
+		c.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !s.Snapshot().Ready {
+			t.Fatal("pending retry did not restore readiness")
+		}
+	})
+}
+
+func TestReconciliationTimeoutAndDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		c.settingsSet = true
+		c.onGetPrintJobs = func(ctx context.Context) { <-ctx.Done() }
+		s := printago.NewStore(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.Run(ctx)
+		s.Connected(ctx)
+		if !s.Snapshot().Failed["print_jobs"] {
+			t.Fatal("timeout not reported")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if callCount(c.snapshotCalls(), "GetPrintJobs") != 2 {
+			t.Fatal("startup timeout not retried")
+		}
+		s.ConnectionLost()
+		synctest.Wait()
+		before := len(c.snapshotCalls())
+		time.Sleep(30 * time.Minute)
+		synctest.Wait()
+		if before != len(c.snapshotCalls()) {
+			t.Fatal("requests continued during disconnect")
+		}
+		c.mu.Lock()
+		c.onGetPrintJobs = nil
+		c.mu.Unlock()
+		s.Connected(ctx)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPrintJobs") != 3 {
+			t.Fatal("expected one reconnect snapshot")
+		}
+	})
+}
+
+func TestReconciliationRetriesOnlyFailedStartupParts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		part := "part-2"
+		c.jobs = append(c.jobs, printago.PrintJob{ID: "job2", PartID: &part})
+		c.assignmentErr = map[string]error{part: errors.New("offline")}
+		s := printago.NewStore(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.Connected(ctx)
+		c.mu.Lock()
+		c.assignmentErr = nil
+		c.mu.Unlock()
+		go s.Run(ctx)
+		synctest.Wait()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if !s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPartMaterialAssignments") != 3 {
+			t.Fatal("expected only failed startup part to retry")
 		}
 	})
 }

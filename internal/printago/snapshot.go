@@ -31,6 +31,7 @@ type Snapshot struct {
 	Generation, Revision  uint64
 	Revisions             map[Change]uint64
 	Ready, FilamentReady  bool
+	Failed                map[string]bool
 	LowKnown, LowPriority bool
 	Pending, Active       []PrintJob
 	Printers              map[string]Printer
@@ -44,7 +45,13 @@ func (s *Store) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ready := s.readyLocked(QueueAutomation)
-	return Snapshot{Generation: s.generation, Revision: s.revision, Revisions: maps.Clone(s.revisions),
+	failed := map[string]bool{}
+	for name, state := range s.refreshes {
+		if state.delay > 0 {
+			failed[name] = true
+		}
+	}
+	return Snapshot{Failed: failed, Generation: s.generation, Revision: s.revision, Revisions: maps.Clone(s.revisions),
 		LowKnown: s.lowKnown, LowPriority: s.lowPriority, Ready: ready, FilamentReady: s.readyLocked(FilamentAutomation),
 		Pending: sortedPrintJobCopies(s.jobs), Active: sortedPrintJobCopies(s.activeJobs),
 		Printers: cloneRows(s.printers, copyPrinter), Slots: cloneRows(s.slots, copySlot),
@@ -111,7 +118,16 @@ func (s *Store) readyLocked(kind AutomationKind) bool {
 		}
 		return false
 	}
-	return kind != FilamentAutomation || s.materialsReady
+	for name, state := range s.refreshes {
+		if state.delay == 0 || name == "settings" || name == partAssignmentsEntity {
+			continue
+		}
+		if kind == QueueAutomation && (name == materialsEntity || name == materialVariantsEntity) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // Malformed stream events invalidate only the affected collection. The two
@@ -128,12 +144,8 @@ func (s *Store) scheduleRepair(collection string) {
 	// Only events after this trigger can override its repair. In-flight
 	// reads keep their own touched rows until their responses arrive.
 	s.repairEvents[collection] = map[string]map[string]fieldChange{}
-	if s.repairing[collection] {
-		return
-	}
 	s.publish(HealthChanged)
-	s.repairing[collection] = true
-	go s.repairCollection(s.connection, s.generation, collection)
+	s.startRefresh(collection)
 }
 
 type repairTargetKey struct{}
@@ -142,43 +154,6 @@ type repairTargetKey struct{}
 func (s *Store) staleRepair(ctx context.Context, collection string, started uint64) bool {
 	target, worker := ctx.Value(repairTargetKey{}).(uint64)
 	return started != s.repair[collection] || worker && started != target
-}
-
-func (s *Store) repairCollection(parent context.Context, gen uint64, collection string) {
-	refresh := map[string]func(context.Context){
-		printJobsEntity: s.RefreshPrintJobs, activePrintJobsEntity: s.RefreshActivePrintJobs,
-		printersEntity: s.RefreshPrinters, printerSlotsEntity: s.RefreshPrinterSlots,
-		materialsEntity: s.RefreshMaterials, materialVariantsEntity: s.RefreshMaterialVariants,
-		partAssignmentsEntity: s.RefreshPartAssignments,
-	}[collection]
-	for {
-		s.mu.Lock()
-		if s.generation != gen {
-			s.mu.Unlock()
-			return
-		}
-		target := s.repair[collection]
-		if target == 0 {
-			delete(s.repairing, collection)
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.WithValue(parent, recoveryRequest, true), pendingReadTimeout)
-		refresh(context.WithValue(ctx, repairTargetKey{}, target))
-		cancel()
-		s.mu.Lock()
-		if s.generation != gen {
-			s.mu.Unlock()
-			return
-		}
-		if s.repair[collection] == 0 || s.repair[collection] == target {
-			delete(s.repairing, collection)
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-	}
 }
 
 func (s *Store) repaired(collection string, target uint64) {

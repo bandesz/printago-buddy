@@ -122,7 +122,8 @@ type Store struct {
 	connection       context.Context
 	cancelConnection context.CancelFunc
 	queueReady       bool
-	materialsReady   bool
+	refreshes        map[string]refreshState
+	workers          sync.WaitGroup
 	draining         bool
 }
 
@@ -170,7 +171,8 @@ func NewStore(inner ClientInterface) *Store {
 		loadErr:     map[string]error{},
 		paused:      true,
 		idleWait:    applyIdleWait,
-		shortEvery:  refreshShortInterval,
+		refreshes:   map[string]refreshState{},
+		shortEvery:  5 * time.Minute,
 		statusEvery: refreshStatusInterval,
 		wake:        make(chan struct{}, 1),
 		applyDone:   make(chan struct{}),
@@ -420,6 +422,7 @@ func (s *Store) staleRead(stamp readStamp) bool {
 // rememberRead keeps the first REST error for a collection that has never succeeded.
 // A nil error clears that memory. The caller holds s.mu.
 func (s *Store) rememberRead(collection string, err error) {
+	s.recordRefresh(collection, err != nil)
 	if err == nil {
 		delete(s.loadErr, collection)
 		return
@@ -551,7 +554,6 @@ func (s *Store) Connected(ctx context.Context) {
 
 // ConnectedAfterDrain flushes the session inbox before committing the REST snapshot.
 func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
-	ctx = context.WithValue(ctx, recoveryRequest, true)
 	s.mu.Lock()
 	if ctx.Err() != nil {
 		s.mu.Unlock()
@@ -559,6 +561,8 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	}
 	s.pauseAutomation()
 	s.connection, s.cancelConnection = context.WithCancel(ctx)
+	ctx = context.WithValue(s.connection, recoveryRequest, true)
+	clear(s.refreshes)
 	s.generation++
 	gen := s.generation
 	clear(s.repair)
@@ -572,19 +576,19 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	window.assignmentsDone = make(chan struct{})
 	read := s.trackJobs()
 	s.signal()
-	_, _ = s.readSettingsLocked(ctx)
+	_, _ = timedRead(ctx, s.readSettingsLocked)
 
-	printers, printersErr := s.inner.GetPrinters(ctx)
-	slots, slotsErr := s.inner.GetPrinterSlots(ctx)
-	materials, materialsErr := s.inner.GetMaterials(ctx)
-	variants, variantsErr := s.inner.GetMaterialVariants(ctx)
-	jobs, jobsErr := s.inner.GetPrintJobs(ctx)
+	printers, printersErr := timedRead(ctx, s.inner.GetPrinters)
+	slots, slotsErr := timedRead(ctx, s.inner.GetPrinterSlots)
+	materials, materialsErr := timedRead(ctx, s.inner.GetMaterials)
+	variants, variantsErr := timedRead(ctx, s.inner.GetMaterialVariants)
+	jobs, jobsErr := timedRead(ctx, s.inner.GetPrintJobs)
 
 	activePrinters := printers
 	if printersErr != nil {
 		activePrinters = s.storedPrinters()
 	}
-	activeJobs, activeErr := s.readActivePrintJobs(ctx, activePrinters)
+	activeJobs, activeErr := timedRead(ctx, func(ctx context.Context) ([]PrintJob, error) { return s.readActivePrintJobs(ctx, activePrinters) })
 
 	var partIDs []string
 	switch {
@@ -595,7 +599,9 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	default:
 		partIDs = unionPartIDs(partIDsFromJobs(jobs), partIDsFromJobs(activeJobs))
 	}
-	assignments := s.readAssignments(ctx, partIDs, nil)
+	assignmentCtx, cancel := context.WithTimeout(ctx, pendingReadTimeout)
+	assignments := s.readAssignments(assignmentCtx, partIDs, nil)
+	cancel()
 	drain()
 
 	s.mu.Lock()
@@ -643,8 +649,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	s.epoch++
 	s.paused = false
 	s.draining = len(s.queue) > 0
-	s.queueReady = printersErr == nil && slotsErr == nil && jobsErr == nil && activeErr == nil
-	s.materialsReady = materialsErr == nil && variantsErr == nil
+	s.queueReady = true // Per-collection failures gate readiness independently.
 	s.lostAt = time.Time{}
 	s.publish(HealthChanged)
 	var notify func()
@@ -728,7 +733,7 @@ func (s *Store) readActivePrintJobs(ctx context.Context, printers []Printer) ([]
 		if _, ok := have[id]; ok {
 			continue
 		}
-		job, jobErr := s.inner.GetPrintJob(ctx, id)
+		job, jobErr := s.inner.GetPrintJob(context.WithValue(ctx, recoveryRequest, true), id)
 		if jobErr != nil {
 			if isMissingPrintJob(jobErr) {
 				have[id] = struct{}{}
@@ -1191,11 +1196,7 @@ func (s *Store) DataStatusText() string {
 	return ""
 }
 
-// Run reads pending print jobs on the short interval. It checks DataStatusText
-// on the status interval and calls OnChange when that text changes. It returns
-// after cancellation stops both tickers and the apply worker permanently.
-// The pending read starts after one short interval and
-// uses a 10 second timeout derived from ctx.
+// Run reconciles connected collections and joins the workers on shutdown.
 func (s *Store) Run(ctx context.Context) {
 	s.mu.Lock()
 	short, status := s.shortEvery, s.statusEvery
@@ -1205,7 +1206,7 @@ func (s *Store) Run(ctx context.Context) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.every(ctx, short, s.refreshShort)
+		s.every(ctx, min(short, time.Second), s.reconcile)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1214,11 +1215,13 @@ func (s *Store) Run(ctx context.Context) {
 	<-ctx.Done()
 	s.mu.Lock()
 	s.stopApply = true
+	s.pauseAutomation()
 	s.generation++ // Interrupt an in-flight batch or coalescing wait.
 	s.mu.Unlock()
 	s.signal()
 	<-s.applyDone
 	wg.Wait()
+	s.workers.Wait()
 }
 
 func (s *Store) every(ctx context.Context, interval time.Duration, fn func(context.Context)) {
@@ -1232,12 +1235,6 @@ func (s *Store) every(ctx context.Context, interval time.Duration, fn func(conte
 			fn(ctx)
 		}
 	}
-}
-
-func (s *Store) refreshShort(ctx context.Context) {
-	readCtx, cancel := context.WithTimeout(ctx, pendingReadTimeout)
-	defer cancel()
-	s.RefreshPrintJobs(readCtx)
 }
 
 func (s *Store) announceStatus() {
@@ -1861,7 +1858,7 @@ func (s *Store) recoverJob(id string, fields map[string]fieldChange) (bool, erro
 	defer cancel()
 	read := s.trackJobs()
 	s.mu.Unlock()
-	job, err := s.inner.GetPrintJob(ctx, id)
+	job, err := s.inner.GetPrintJob(context.WithValue(ctx, recoveryRequest, true), id)
 	s.mu.Lock()
 	delete(s.jobReads, read)
 	if s.staleRead(read.stamp) {

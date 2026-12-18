@@ -52,6 +52,9 @@ func (s *Store) readSettingsLocked(ctx context.Context) (StoreSettings, error) {
 	}
 	if s.settingsRead == r {
 		s.settingsRead = nil
+		if r.generation == s.generation {
+			s.recordRefresh("settings", err != nil)
+		}
 	}
 	changed := false
 	if err == nil {

@@ -299,6 +299,7 @@ func (s *Store) saveAssignments(window *rowRead, b assignmentBatch, now time.Tim
 		}
 	}
 	s.assignmentLoaded = b.loaded
+	s.recordRefresh(partAssignmentsEntity, !complete)
 	if complete {
 		s.restAt[partAssignmentsEntity] = now
 		s.repaired(partAssignmentsEntity, window.repair)
@@ -320,9 +321,9 @@ func (s *Store) RefreshPartAssignments(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	before := s.revision
+	before := s.revisions[AssignmentsChanged]
 	s.saveAssignments(window, b, s.now())
-	changed := s.revision != before
+	changed := s.revisions[AssignmentsChanged] != before
 	s.mu.Unlock()
 	if changed {
 		s.changed()
