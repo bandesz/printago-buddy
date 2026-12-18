@@ -7417,6 +7417,28 @@ func TestStoreUnknownPatchRepair(t *testing.T) {
 	}
 }
 
+func TestStoreUnknownPatchExpiresAfterRepairOmission(t *testing.T) {
+	c := &snapshotClient{}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	changes, cancel := s.SubscribeChanges()
+	defer cancel()
+	applyEntity(t, s, "printers", entityEnvelope("UPDATE", "printers", "", `{"p":{"name":{"new":"obsolete"}}}`))
+	deadline := time.After(time.Second)
+	for !s.Snapshot().Ready {
+		select {
+		case <-changes:
+		case <-deadline:
+			t.Fatal("repair did not finish")
+		}
+	}
+	c.printers = []printago.Printer{{ID: "p", Name: "current"}}
+	s.RefreshPrinters(t.Context())
+	if got := s.Printers()["p"].Name; got != "current" {
+		t.Fatalf("later baseline overwritten by expired patch: %q", got)
+	}
+}
+
 func TestStoreUnknownPatchSuperseded(t *testing.T) {
 	for _, action := range []string{"DELETE", "INSERT", "UPDATE", "reconnect"} {
 		t.Run(action, func(t *testing.T) {
