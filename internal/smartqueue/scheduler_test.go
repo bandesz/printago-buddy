@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -4326,7 +4327,8 @@ func TestReconcileSnapshotIsNotRebuiltMidPass(t *testing.T) {
 
 func TestReconcileKickAppliesTags(t *testing.T) {
 	env := newEnableEnv(t)
-	env.api.jobsSeen = make(chan struct{})
+	jobsSeen := make(chan struct{})
+	env.api.jobsSeen = jobsSeen
 	env.api.userTagSeen = make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -4335,7 +4337,7 @@ func TestReconcileKickAppliesTags(t *testing.T) {
 		errCh <- env.sched.Run(ctx)
 	}()
 	select {
-	case <-env.api.jobsSeen:
+	case <-jobsSeen:
 	case <-time.After(2 * time.Second):
 		t.Fatal("poll did not start")
 	}
@@ -5037,4 +5039,89 @@ func snapErr(snap *smartqueue.Plan) string {
 		return ""
 	}
 	return snap.Err
+}
+
+func TestStoreFencesAutomation(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprintf("disconnect after write %d", count), func(t *testing.T) {
+			env := newEnableEnv(t)
+			ctx := t.Context()
+			store := printago.NewStore(env.api)
+			sched := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: env.path})
+			if err := sched.Enable(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(env.api.updates) != 1 {
+				t.Fatal("manual enable blocked")
+			}
+			store.Connected(ctx)
+			store.ConnectionLost()
+			if err := sched.Prioritize(ctx, "old"); err != nil {
+				t.Fatal(err)
+			}
+			env.api.slotsErr = errors.New("unavailable")
+			store.Connected(ctx)
+			if err := sched.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertNoTagOrQueue(t, env.api.calls)
+			env.api.slotsErr = nil
+			store.Connected(ctx)
+			writes := 0
+			env.api.duringTag = func() {
+				writes++
+				if writes == count {
+					store.ConnectionLost()
+					store.Connected(ctx)
+				}
+			}
+			if err := sched.Poll(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if writes != count || env.api.runCalls != 0 {
+				t.Fatalf("writes = %d, dispatches = %d", writes, env.api.runCalls)
+			}
+			env.api.duringTag = nil
+			if err := sched.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if env.api.runCalls != 1 {
+				t.Fatal("expected fresh dispatch on recovery", env.api.calls)
+			}
+		})
+	}
+}
+
+type interruptedSettings struct {
+	*enableAPI
+	disconnect func()
+}
+
+func (a *interruptedSettings) UpdateStoreSettings(ctx context.Context, _ printago.StoreSettingsUpdate) error {
+	a.disconnect()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Second):
+		return errors.New("settings call was not canceled")
+	}
+}
+
+func TestStoreStopsAutomaticSettings(t *testing.T) {
+	env := freshEnabledQueue(t)
+	api := &interruptedSettings{enableAPI: env.api}
+	store := printago.NewStore(api)
+	sched := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: env.path})
+	calls := 0
+	api.disconnect = func() { calls++; store.ConnectionLost() }
+	if err := sched.Poll(t.Context()); err != nil || calls != 0 {
+		t.Fatalf("startup settings calls=%d err=%v", calls, err)
+	}
+	store.Connected(t.Context())
+	if err := sched.Poll(t.Context()); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("settings calls=%d err=%v", calls, err)
+	}
+	if err := sched.Poll(t.Context()); err != nil || calls != 1 {
+		t.Fatalf("paused settings calls=%d err=%v", calls, err)
+	}
 }

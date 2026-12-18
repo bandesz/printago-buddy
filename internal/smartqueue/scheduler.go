@@ -56,12 +56,13 @@ type Scheduler struct {
 	pendingPlan     *Plan
 	// passGen changes when the saved switch changes.
 	// workGen changes when a half-life or prioritize save supersedes the in-flight tag pass.
-	passGen   uint64
-	workGen   uint64
-	passBusy  bool
-	passWork  uint64
-	passReady chan struct{}
-	kick      chan struct{}
+	passGen    uint64
+	workGen    uint64
+	passBusy   bool
+	streamDone <-chan struct{}
+	passWork   uint64
+	passReady  chan struct{}
+	kick       chan struct{}
 	// tagWait is the delay the next tag 429 imposes. Zero starts at 1s.
 	tagWait time.Duration
 	tagHold time.Time
@@ -324,6 +325,11 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 
 // recompute publishes a fresh plan from the saved state without waiting for the next poll.
 func (s *Scheduler) recompute(ctx context.Context) error {
+	ctx, cancel, ok := printago.BeginAutomation(ctx, s.client, printago.QueueAutomation)
+	if !ok {
+		return nil
+	}
+	defer cancel()
 	gen, err := s.beginPass(ctx)
 	if err != nil {
 		return err
@@ -359,6 +365,11 @@ func (s *Scheduler) recompute(ctx context.Context) error {
 // While the switch is off, the plan is published before clears, and clears still
 // run when restoring matching failed or group matching failed.
 func (s *Scheduler) Poll(ctx context.Context) error {
+	ctx, cancel, ok := printago.BeginAutomation(ctx, s.client, printago.QueueAutomation)
+	if !ok {
+		return nil
+	}
+	defer cancel()
 	return ignoreEnded(s.poll(ctx))
 }
 
@@ -763,6 +774,10 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 		return errPassEnded
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	if err := printago.AutomationError(callCtx); err != nil {
+		cancel()
+		return err
+	}
 	err := s.client.RunQueue(callCtx)
 	cancel()
 	if stop := s.stopped(ctx, gen); stop != nil {
@@ -804,6 +819,10 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 		return errPassEnded
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	if err := printago.AutomationError(callCtx); err != nil {
+		cancel()
+		return err
+	}
 	err := s.client.RunQueue(callCtx)
 	cancel()
 	if err == nil && ctx.Err() != nil {
@@ -855,6 +874,9 @@ func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update print
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
+	if err := printago.AutomationError(callCtx); err != nil {
+		return err
+	}
 	err := s.client.UpdateStoreSettings(callCtx, update)
 	s.failedPatchGen = nil
 	if err != nil {
@@ -1052,6 +1074,10 @@ func (s *Scheduler) writeUserTags(ctx context.Context, gen uint64, ids, add, rem
 		ctx = printago.WithRetry(ctx)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	if err := printago.AutomationError(callCtx); err != nil {
+		cancel()
+		return err
+	}
 	err := s.client.SetPrintJobUserTags(callCtx, ids, add, remove)
 	cancel()
 	kind := diffAdd
@@ -1080,6 +1106,10 @@ func (s *Scheduler) writePin(ctx context.Context, gen uint64, pin PinWrite, outc
 		ctx = printago.WithRetry(ctx)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	if err := printago.AutomationError(callCtx); err != nil {
+		cancel()
+		return err
+	}
 	err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
 	cancel()
 	s.recordTagResult([]string{pin.ID}, diffPin, pin.Tags, err)
@@ -1185,7 +1215,7 @@ func (s *Scheduler) signal() {
 }
 
 func (s *Scheduler) stopped(ctx context.Context, gen uint64) error {
-	if err := ctx.Err(); err != nil {
+	if err := printago.AutomationError(ctx); err != nil {
 		return err
 	}
 	if s.ended(gen) || s.passStale() {
@@ -1203,7 +1233,12 @@ func (s *Scheduler) ended(gen uint64) bool {
 // samePass reports whether this tag pass still owns its switch generation and plan save.
 // The caller holds s.mu.
 func (s *Scheduler) samePass(gen uint64) bool {
-	return s.passGen == gen && s.workGen == s.passWork
+	select {
+	case <-s.streamDone:
+		return false
+	default:
+		return s.passGen == gen && s.workGen == s.passWork
+	}
 }
 
 // passStale reports that a half-life or prioritize save bumped the plan generation
@@ -1257,6 +1292,12 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 			return 0, err
 		}
 		if !s.passBusy {
+			// A reconnect may have interrupted dispatch after signatures were saved.
+			if done := printago.ConnectionDone(ctx); done != s.streamDone {
+				s.streamDone = done
+				s.hasSig = false
+				s.pendingPlan = nil
+			}
 			s.passBusy = true
 			s.passWork = s.workGen
 			gen := s.passGen

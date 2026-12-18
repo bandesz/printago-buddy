@@ -144,6 +144,10 @@ func (s *Server) dataStatusText() string {
 
 // Start registers routes and blocks serving HTTP on the configured port.
 func (s *Server) Start() error {
+	return s.StartContext(context.Background())
+}
+
+func (s *Server) StartContext(ctx context.Context) error {
 	addr := fmt.Sprintf(":%d", s.port)
 	slog.Info("web server started", "addr", "http://localhost"+addr)
 	srv := &http.Server{
@@ -153,6 +157,8 @@ func (s *Server) Start() error {
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
+	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+	defer stop()
 	return srv.ListenAndServe()
 }
 

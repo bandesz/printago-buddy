@@ -34,7 +34,16 @@ func NewFilamentTaggerJob(client printago.ClientInterface) *FilamentTaggerJob {
 // Run executes the filament tagging job. It is safe to call concurrently; each
 // invocation uses its own context with a generous timeout.
 func (j *FilamentTaggerJob) Run() {
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	j.RunContext(context.Background())
+}
+
+func (j *FilamentTaggerJob) RunContext(parent context.Context) {
+	pass, release, ok := printago.BeginAutomation(parent, j.client, printago.FilamentAutomation)
+	if !ok {
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(pass, 55*time.Second)
 	defer cancel()
 
 	slog.Info("filament tagger: starting run")
@@ -99,6 +108,9 @@ func (j *FilamentTaggerJob) run(ctx context.Context) error {
 			"tags", updatedTags,
 		)
 
+		if err := printago.AutomationError(ctx); err != nil {
+			return err
+		}
 		if err := j.client.UpdatePrinterTags(ctx, printer.ID, updatedTags); err != nil {
 			slog.Error("filament tagger: failed to update printer tags",
 				"printer", printer.Name,

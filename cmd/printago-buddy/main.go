@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/robfig/cron/v3"
 
@@ -50,43 +52,44 @@ func main() {
 	client.SetOnChange(func() {
 		hub.Refresh(schedCtx)
 	})
+	var workers sync.WaitGroup
 	if ha := startHomeAssistant(cfg.HomeAssistantURL, cfg.HomeAssistantToken, webSrv.SetPlugs, func() { hub.Refresh(schedCtx) }); ha != nil {
-		go func() {
+		workers.Go(func() {
 			_ = ha.Run(schedCtx)
-		}()
+		})
 	}
 
-	go hub.Start(schedCtx)
-	go client.Run(schedCtx)
-	go func() {
+	workers.Go(func() { hub.Start(schedCtx) })
+	workers.Go(func() { client.Run(schedCtx) })
+	workers.Go(func() {
 		if runErr := scheduler.Run(schedCtx); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("smart queue scheduler stopped", "error", runErr)
 			os.Exit(1)
 		}
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		if runErr := session.Run(schedCtx, nil); runErr != nil && schedCtx.Err() == nil {
 			slog.Error("realtime session stopped", "error", runErr)
 		}
-	}()
+	})
 
 	tagger := jobs.NewFilamentTaggerJob(client)
 
 	c := cron.New()
 	// Run every minute.
-	_, err = c.AddJob("* * * * *", tagger)
+	_, err = c.AddFunc("* * * * *", func() { tagger.RunContext(schedCtx) })
 	if err != nil {
 		slog.Error("failed to register cron job", "error", err)
 		os.Exit(1)
 	}
 	c.Start()
 
-	go func() {
-		if err := webSrv.Start(); err != nil {
+	workers.Go(func() {
+		if err := webSrv.StartContext(schedCtx); err != nil && schedCtx.Err() == nil {
 			slog.Error("web server error", "error", err)
 			os.Exit(1)
 		}
-	}()
+	})
 
 	slog.Info("printago-buddy started")
 
@@ -95,8 +98,29 @@ func main() {
 	<-quit
 
 	slog.Info("shutting down")
+	cronStopped := c.Stop()
 	stopScheduler()
-	// Stop blocks until all running jobs finish.
-	<-c.Stop().Done()
+	if !drainWorkers(&workers, cronStopped) {
+		slog.Warn("shutdown timed out")
+		return
+	}
 	slog.Info("stopped")
+}
+
+func drainWorkers(workers *sync.WaitGroup, cronStopped context.Context) bool {
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	timeout := time.NewTimer(time.Minute)
+	defer timeout.Stop()
+	select {
+	case <-timeout.C:
+		return false
+	case <-done:
+	}
+	select {
+	case <-timeout.C:
+		return false
+	case <-cronStopped.Done():
+		return true
+	}
 }

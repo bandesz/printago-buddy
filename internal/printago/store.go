@@ -89,6 +89,12 @@ type Store struct {
 	inner         ClientInterface
 	now           func() time.Time
 	mu            sync.Mutex
+
+	connection       context.Context
+	cancelConnection context.CancelFunc
+	queueReady       bool
+	materialsReady   bool
+	draining         bool
 }
 
 var _ ClientInterface = (*Store)(nil)
@@ -518,7 +524,8 @@ func (s *Store) Connected(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	s.paused = true
+	s.pauseAutomation()
+	s.connection, s.cancelConnection = context.WithCancel(ctx)
 	s.generation++
 	gen := s.generation
 	s.signal()
@@ -591,6 +598,9 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	s.epoch++
 	s.paused = false
+	s.draining = len(s.queue) > 0
+	s.queueReady = printersErr == nil && slotsErr == nil && jobsErr == nil && activeErr == nil
+	s.materialsReady = materialsErr == nil && variantsErr == nil
 	s.lostAt = time.Time{}
 	var notify func()
 	if len(s.queue) == 0 {
@@ -905,12 +915,71 @@ func mergeJobMap(stored map[string]PrintJob, jobs []PrintJob, touched map[string
 	return next
 }
 
+func (s *Store) pauseAutomation() {
+	s.paused = true
+	if s.cancelConnection != nil {
+		s.cancelConnection()
+	}
+}
+
+type AutomationKind uint8
+
+const (
+	QueueAutomation AutomationKind = iota
+	FilamentAutomation
+)
+
+func (s *Store) automationConnection(kind AutomationKind) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paused || s.draining || !s.queueReady || (kind == FilamentAutomation && !s.materialsReady) {
+		return nil
+	}
+	return s.connection
+}
+
+type connectionKey struct{}
+
+// BeginAutomation binds a pass to the synchronized snapshot it started on.
+// Plain REST clients without a store have no stream lifecycle.
+func BeginAutomation(ctx context.Context, client ClientInterface, kind AutomationKind) (context.Context, context.CancelFunc, bool) {
+	source, ok := client.(interface {
+		automationConnection(AutomationKind) context.Context
+	})
+	if !ok {
+		return ctx, func() {}, true
+	}
+	conn := source.automationConnection(kind)
+	if conn == nil || conn.Err() != nil {
+		return ctx, nil, false
+	}
+	pass, cancel := context.WithCancel(context.WithValue(ctx, connectionKey{}, conn))
+	stop := context.AfterFunc(conn, cancel)
+	return pass, func() { stop(); cancel() }, true
+}
+
+// ConnectionDone identifies the connection owning an automation pass.
+func ConnectionDone(ctx context.Context) <-chan struct{} {
+	if conn, ok := ctx.Value(connectionKey{}).(context.Context); ok {
+		return conn.Done()
+	}
+	return nil
+}
+
+// AutomationError synchronously fences writes even before AfterFunc has run.
+func AutomationError(ctx context.Context) error {
+	if conn, ok := ctx.Value(connectionKey{}).(context.Context); ok && conn.Err() != nil {
+		return conn.Err()
+	}
+	return ctx.Err()
+}
+
 // ConnectionLost pauses apply, records the drop from the store clock, and
 // discards an in-flight snapshot. A later call replaces that drop time.
 func (s *Store) ConnectionLost() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.paused = true
+	s.pauseAutomation()
 	s.queue = nil
 	s.lostAt = s.now()
 	s.generation++
@@ -1076,6 +1145,11 @@ func (s *Store) applyQueued(batch []queuedMessage, gen uint64) {
 		_ = s.applyLocked(item.topic, item.payload)
 		s.mu.Unlock()
 	}
+	s.mu.Lock()
+	if s.generation == gen && len(s.queue) == 0 {
+		s.draining = false
+	}
+	s.mu.Unlock()
 }
 
 // coalesce reports whether this burst stayed unpaused and quiet for idleWait.

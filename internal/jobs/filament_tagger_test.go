@@ -395,3 +395,42 @@ func TestRun_multiplePrinters(t *testing.T) {
 		t.Errorf("p2 tags = %v, want [filament_petg_hf]", tags)
 	}
 }
+
+type droppingClient struct {
+	*mockClient
+	store       *printago.Store
+	materialErr error
+}
+
+func (d *droppingClient) GetMaterials(context.Context) ([]printago.Material, error) {
+	return nil, d.materialErr
+}
+
+func (d *droppingClient) UpdatePrinterTags(ctx context.Context, id string, tags []string) error {
+	d.store.ConnectionLost()
+	return d.mockClient.UpdatePrinterTags(ctx, id, tags)
+}
+
+func TestFilamentStopsOnDisconnect(t *testing.T) {
+	printers := []printago.Printer{
+		{ID: "a", Tags: []string{"filament_old"}},
+		{ID: "b", Tags: []string{"filament_old"}},
+	}
+	d := &droppingClient{mockClient: &mockClient{printers: printers}}
+	d.store = printago.NewStore(d)
+	d.store.Connected(t.Context())
+	job := jobs.NewFilamentTaggerJob(d.store)
+	d.materialErr = errors.New("unavailable")
+	d.store.Connected(t.Context())
+	job.Run()
+	if len(d.updateTagsCalls) > 0 {
+		t.Fatal("wrote using stale materials")
+	}
+	d.materialErr = nil
+	d.store.Connected(t.Context())
+	job.Run()
+	job.Run()
+	if len(d.updateTagsCalls) != 1 {
+		t.Fatalf("got %d writes", len(d.updateTagsCalls))
+	}
+}
