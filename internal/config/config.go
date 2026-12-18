@@ -3,16 +3,13 @@ package config
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
 	defaultWebPort             = 8889
-	defaultQueuePollInterval   = 15 * time.Second
 	defaultSmartQueueStateFile = "/data/smart-queue.json"
 )
 
@@ -21,7 +18,6 @@ type Config struct {
 	APIKey              string
 	StoreID             string
 	WebPort             int
-	QueuePollInterval   time.Duration
 	SmartQueueStateFile string
 	HomeAssistantURL    string
 	HomeAssistantToken  string
@@ -58,26 +54,5 @@ func Load() (*Config, error) {
 		return nil, errors.New("PRINTAGO_STORE_ID environment variable is required")
 	}
 
-	poll, err := positiveDuration("QUEUE_POLL_INTERVAL", defaultQueuePollInterval)
-	if err != nil {
-		return nil, err
-	}
-	cfg.QueuePollInterval = poll
-
 	return cfg, nil
-}
-
-func positiveDuration(name string, fallback time.Duration) (time.Duration, error) {
-	raw := os.Getenv(name)
-	if raw == "" {
-		return fallback, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("invalid %s: %w", name, err)
-	}
-	if d <= 0 {
-		return 0, fmt.Errorf("%s must be positive", name)
-	}
-	return d, nil
 }

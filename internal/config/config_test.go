@@ -2,7 +2,6 @@ package config_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/bandesz/printago-buddy/internal/config"
 )
@@ -15,7 +14,6 @@ func setRequiredEnv(t *testing.T) {
 
 func clearQueueEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("QUEUE_POLL_INTERVAL", "")
 	t.Setenv("SMART_QUEUE_STATE_FILE", "")
 }
 
@@ -135,43 +133,16 @@ func TestLoad_missingStoreID(t *testing.T) {
 	}
 }
 
-func TestPoll_defaultsTo15s(t *testing.T) {
-	setRequiredEnv(t)
-	clearQueueEnv(t)
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.QueuePollInterval != 15*time.Second {
-		t.Errorf("QueuePollInterval = %v, want 15s", cfg.QueuePollInterval)
-	}
-}
-
-func TestPoll_keeps5s(t *testing.T) {
-	setRequiredEnv(t)
-	clearQueueEnv(t)
-	t.Setenv("QUEUE_POLL_INTERVAL", "5s")
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.QueuePollInterval != 5*time.Second {
-		t.Errorf("QueuePollInterval = %v, want 5s", cfg.QueuePollInterval)
-	}
-}
-
-func TestPoll_rejectsInvalid(t *testing.T) {
-	for _, value := range []string{"0", "-1s", "abc"} {
+func TestLoadIgnoresLegacyPollInterval(t *testing.T) {
+	for _, value := range []string{"5s", "0", "-1s", "abc"} {
 		t.Run(value, func(t *testing.T) {
 			setRequiredEnv(t)
 			clearQueueEnv(t)
 			t.Setenv("QUEUE_POLL_INTERVAL", value)
 
 			_, err := config.Load()
-			if err == nil {
-				t.Fatalf("expected error for QUEUE_POLL_INTERVAL=%q", value)
+			if err != nil {
+				t.Fatalf("QUEUE_POLL_INTERVAL=%q affected startup: %v", value, err)
 			}
 		})
 	}

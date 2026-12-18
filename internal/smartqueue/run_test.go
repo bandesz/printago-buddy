@@ -49,10 +49,32 @@ func runEvents(t *testing.T, setup func(*eventAPI), test func(*testing.T, *event
 		setup(api)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: 15 * time.Second})
+		sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
 		go sched.Run(ctx)
 		synctest.Wait()
 		test(t, api)
+	})
+}
+
+func TestPreviewIdleAfterCleanup(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		a.jobs = []printago.PrintJob{holdJob("a", time.Hour)}
+		a.groups = oneGroup("a", []string{"a"}, "p1", true, "")
+	}, func(t *testing.T, a *eventAPI) {
+		if len(a.userTags) != 1 {
+			t.Fatalf("expected initial hold cleanup, got %v", a.calls)
+		}
+		initial := len(a.calls)
+		time.Sleep(5*time.Minute - time.Millisecond)
+		synctest.Wait()
+		if len(a.calls) != initial {
+			t.Fatalf("unexpected idle calls: %v", a.calls[initial:])
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if len(a.calls) == initial || len(a.userTags) != 1 || len(a.tagPatches)+len(a.updates)+len(a.moved)+a.runCalls != 0 {
+			t.Fatalf("expected read-only preview refresh, got %v", a.calls)
+		}
 	})
 }
 

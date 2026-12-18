@@ -14,12 +14,11 @@ import (
 	"github.com/bandesz/printago-buddy/internal/printago"
 )
 
-// Config is the scheduler's poll interval and state file.
+// Config is the scheduler's state file and clock.
 // Now, when set, is the clock for tag-write backoff. A nil Now uses time.Now.
 type Config struct {
-	PollInterval time.Duration
-	StateFile    string
-	Now          func() time.Time
+	StateFile string
+	Now       func() time.Time
 }
 
 // callTimeout is the deadline for one settings, tag, or queue-run call.

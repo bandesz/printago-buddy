@@ -29,8 +29,7 @@ func main() {
 
 	client := printago.NewStore(printago.NewClient(cfg.APIKey, cfg.StoreID))
 	scheduler := smartqueue.NewScheduler(client, smartqueue.Config{
-		PollInterval: cfg.QueuePollInterval,
-		StateFile:    cfg.SmartQueueStateFile,
+		StateFile: cfg.SmartQueueStateFile,
 	})
 	schedCtx, stopScheduler := context.WithCancel(context.Background())
 

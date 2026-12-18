@@ -1577,8 +1577,7 @@ func newEnableEnv(t *testing.T) *enableEnv {
 	}
 	api.statePath = path
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		PollInterval: time.Hour,
-		StateFile:    path,
+		StateFile: path,
 	})
 	return &enableEnv{api: api, sched: sched, path: path}
 }
@@ -2140,8 +2139,7 @@ func TestShutdownDoesNotDisable(t *testing.T) {
 	api.jobsSeen = make(chan struct{})
 	path := filepath.Join(t.TempDir(), "missing", "smart-queue.json")
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		PollInterval: time.Hour,
-		StateFile:    path,
+		StateFile: path,
 	})
 
 	err := cancelAfterPollStarts(t, sched, api.jobsSeen)
@@ -2354,7 +2352,7 @@ func TestPatchRequestRetryLog(t *testing.T) {
 			defer server.Close()
 			env := newEnableEnv(t)
 			api := loggedPatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
-			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
 			want := []bool{false, true}
 			if scenario == "pause" {
 				want = append(want, false) // The following tag write is new.
@@ -2426,7 +2424,7 @@ func TestPinRetryLogStopsAtFirstUnattemptedPin(t *testing.T) {
 	env.api.jobs = []printago.PrintJob{pinnedHoldJob("a", 2*time.Hour, "old"), pinnedHoldJob("b", time.Hour, "old")}
 	env.api.groups = oneGroup("a", []string{"a", "b"}, "p1", true, "ready")
 	api := loggedDispatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
 	if err := sched.Poll(t.Context()); err == nil {
 		t.Fatal("expected failed first pin")
 	}
@@ -2460,7 +2458,7 @@ func TestDispatchRequestRetryLog(t *testing.T) {
 			saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
 			env.api.setSingleJob("job-1", true, "ready")
 			api := loggedDispatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
-			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
 			if err := sched.Poll(t.Context()); (err != nil) != (scenario == "tag retry") {
 				t.Fatalf("initial poll: %v", err)
 			}
@@ -3038,8 +3036,7 @@ func TestSchedulerSetPlanListener(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	sched := smartqueue.NewScheduler(nil, smartqueue.Config{
-		PollInterval: time.Hour,
-		StateFile:    path,
+		StateFile: path,
 	})
 	var got *smartqueue.Plan
 	sched.SetPlanListener(func(plan *smartqueue.Plan) {
@@ -4328,9 +4325,8 @@ func newClockEnv(t *testing.T, now func() time.Time) *enableEnv {
 	}
 	api.statePath = path
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		PollInterval: time.Hour,
-		StateFile:    path,
-		Now:          now,
+		StateFile: path,
+		Now:       now,
 	})
 	return &enableEnv{api: api, sched: sched, path: path}
 }

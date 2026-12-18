@@ -16,7 +16,7 @@ func TestReconcileRetryDispatchSkipsRunAfterDisable(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(api, Config{PollInterval: time.Hour, StateFile: path})
+	sched := NewScheduler(api, Config{StateFile: path})
 	sched.cache.Publish(readyPassPlan())
 	gen := sched.passGen
 
@@ -45,7 +45,7 @@ func TestReconcileRunIfReadySkipsRunAfterDisable(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(api, Config{PollInterval: time.Hour, StateFile: path})
+	sched := NewScheduler(api, Config{StateFile: path})
 	sched.cache.Publish(readyPassPlan())
 	gen := sched.passGen
 
