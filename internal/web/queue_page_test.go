@@ -2439,3 +2439,23 @@ func assertRemoved(t *testing.T, frames []LiveMessage, id string) {
 	}
 	t.Fatalf("frames = %#v, want remove %s", frames, id)
 }
+
+func TestSmartQueueErrorRedaction(t *testing.T) {
+	logs := captureLogs(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "private-body", http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	api := printago.NewClientWithBaseURL("private-key", "private-store", upstream.URL)
+	srv := newSwitchServer(t, api, smartqueue.NewScheduler(api, smartqueue.Config{StateFile: filepath.Join(t.TempDir(), "state.json")}))
+	rec := postSmartQueue(t, srv, "on")
+	location, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected redirect, got %d %v", rec.Code, err)
+	}
+	for _, got := range []string{logs.String(), location.Query().Get("error")} {
+		if strings.Contains(got, "private") || !strings.Contains(got, "API error 403 for GET /v1/settings/store") {
+			t.Errorf("expected redacted settings error, got %q", got)
+		}
+	}
+}

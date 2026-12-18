@@ -21,15 +21,26 @@ const (
 
 // APIError is a non-2xx response from the Printago API.
 type APIError struct {
-	Status int
-	method string
-	path   string
-	body   string
+	Status   int
+	method   string
+	endpoint string
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("API error %d for %s %s: %s", e.Status, e.method, e.path, e.body)
+	return fmt.Sprintf("API error %d for %s %s", e.Status, e.method, e.endpoint)
 }
+
+// Keep causes available for retry checks without printing URLs or payloads.
+type requestError struct {
+	stage, method, endpoint string
+	cause                   error
+}
+
+func (e *requestError) Error() string {
+	return fmt.Sprintf("%s failed for %s %s", e.stage, e.method, e.endpoint)
+}
+
+func (e *requestError) Unwrap() error { return e.cause }
 
 // ClientInterface is the interface satisfied by Client. Accepting this
 // interface instead of the concrete type makes callers straightforward to
@@ -112,14 +123,14 @@ func (c *Client) doEndpoint(ctx context.Context, method, endpoint, path string, 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("marshal request: %w", err)
+			return &requestError{"marshal request", method, endpoint, err}
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bodyReader)
 	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+		return &requestError{"create request", method, endpoint, err}
 	}
 
 	req.Header.Set("authorization", "ApiKey "+c.apiKey)
@@ -138,25 +149,23 @@ func (c *Client) doEndpoint(ctx context.Context, method, endpoint, path string, 
 	}()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("execute request %s %s: %w", method, path, err)
+		return &requestError{"execute request", method, endpoint, err}
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
 	if status < 200 || status >= 300 {
 		outcome = "http_error"
-		b, _ := io.ReadAll(resp.Body)
 		return &APIError{
-			Status: resp.StatusCode,
-			method: method,
-			path:   path,
-			body:   string(b),
+			Status:   resp.StatusCode,
+			method:   method,
+			endpoint: endpoint,
 		}
 	}
 
 	if dst != nil {
 		outcome = "decode_error"
 		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-			return fmt.Errorf("decode response from %s %s: %w", method, path, err)
+			return &requestError{"decode response", method, endpoint, err}
 		}
 	}
 

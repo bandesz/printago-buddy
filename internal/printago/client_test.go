@@ -88,7 +88,7 @@ func TestGetPrinters_apiError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on 401 response, got nil")
 	}
-	const want = "API error 401 for GET /v1/printers: "
+	const want = "API error 401 for GET /v1/printers"
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
@@ -278,7 +278,7 @@ func TestUpdatePrinterTags_apiError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on 500 response, got nil")
 	}
-	const want = `API error 500 for PATCH /v1/printers/p1: {"error":"internal"}`
+	const want = `API error 500 for PATCH /v1/printers/{id}`
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
@@ -331,7 +331,7 @@ func TestConfirmPrinterReady(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error on 422 response, got nil")
 		}
-		const want = `API error 422 for PATCH /v1/printers/confirm-ready: {"error":"rejected"}`
+		const want = `API error 422 for PATCH /v1/printers/confirm-ready`
 		if err.Error() != want {
 			t.Fatalf("error = %q, want %q", err.Error(), want)
 		}
@@ -1278,7 +1278,7 @@ func TestSetPrintJobUserTagsAPIError(t *testing.T) {
 			if apiErr.Status != tc.status {
 				t.Fatalf("Status = %d, want %d", apiErr.Status, tc.status)
 			}
-			want := fmt.Sprintf("API error %d for PATCH /v1/print-jobs/tags: %s", tc.status, tc.body)
+			want := fmt.Sprintf("API error %d for PATCH /v1/print-jobs/tags", tc.status)
 			if err.Error() != want {
 				t.Fatalf("error = %q, want %q", err.Error(), want)
 			}
@@ -1741,8 +1741,8 @@ func TestClientRequestLog(t *testing.T) {
 		client := printago.NewClientWithBaseURL(apiKey, "test-store", srv.URL)
 
 		_, err := client.GetPrinters(context.Background())
-		if err == nil || !strings.Contains(err.Error(), body) {
-			t.Fatalf("error = %v, want the response body", err)
+		if err == nil || strings.Contains(err.Error(), body) {
+			t.Fatalf("error = %v, want a redacted error", err)
 		}
 		method, path, status, outcome := oneRequestLog(t, logs)
 		if method != http.MethodGet || path != "/v1/printers" || status != http.StatusUnauthorized {
@@ -1868,5 +1868,39 @@ func TestRequestMetricsPerAttempt(t *testing.T) {
 	}
 	if strings.Count(got, "printago: request") != 5 || strings.Count(got, "outcome=success") != 2 || strings.Contains(got, "private") || strings.Contains(got, "?") {
 		t.Fatalf("unsafe or missing log: %s", got)
+	}
+}
+
+func TestRequestErrorsRedacted(t *testing.T) {
+	logs := captureLogs(t)
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			http.Error(w, "private-body", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("invalid"))
+	}))
+	check := func(err error, endpoint string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), endpoint) {
+			t.Errorf("expected template %q, got %v", endpoint, err)
+		}
+		slog.Error("request failed", "error", err)
+	}
+	ctx := t.Context()
+	check(client.UpdatePrinterTags(ctx, "private-printer", nil), "/v1/printers/{id}")
+	_, err := client.GetPartMaterialAssignments(ctx, "private-part")
+	check(err, "/v1/part-material-assignments")
+	_, err = client.GetPrintJob(ctx, "private-%xx")
+	check(err, "/v1/print-jobs/{id}")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = client.GetPrintJob(canceled, "private-job")
+	check(err, "/v1/print-jobs/{id}")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("lost cancellation: %v", err)
+	}
+	if got := logText(logs); strings.Contains(got, "private") || strings.Contains(got, "?") || strings.Contains(got, "http://") {
+		t.Errorf("request data in logs: %s", got)
 	}
 }
