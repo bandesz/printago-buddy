@@ -1,0 +1,188 @@
+package smartqueue_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
+)
+
+type eventAPI struct {
+	*enableAPI
+	changes chan printago.Change
+	block   chan struct{}
+}
+
+func (a *eventAPI) SubscribeChanges() (<-chan printago.Change, func()) {
+	return a.changes, func() {}
+}
+
+func (a *eventAPI) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	if a.block != nil {
+		select {
+		case <-a.block:
+		case <-ctx.Done():
+			return printago.GroupMatchingResult{}, ctx.Err()
+		}
+	}
+	return a.enableAPI.GroupMatching(ctx, ids)
+}
+
+func (a *eventAPI) expectMatches(t *testing.T, want int) {
+	t.Helper()
+	synctest.Wait()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if got := len(a.groupIDs); got != want {
+		t.Fatalf("got %d matches, want %d", got, want)
+	}
+}
+
+func runEvents(t *testing.T, setup func(*eventAPI), test func(*testing.T, *eventAPI)) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newEnableEnv(t)
+		api := &eventAPI{enableAPI: env.api, changes: make(chan printago.Change, 128)}
+		setup(api)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: 15 * time.Second})
+		go sched.Run(ctx)
+		synctest.Wait()
+		test(t, api)
+	})
+}
+
+func TestQuietQueueAndBurst(t *testing.T) {
+	runEvents(t, func(*eventAPI) {}, func(t *testing.T, a *eventAPI) {
+		time.Sleep(5*time.Minute - time.Millisecond)
+		a.expectMatches(t, 1)
+		time.Sleep(time.Millisecond)
+		a.expectMatches(t, 2)
+		for i := range 100 {
+			a.jobs[0].ID = "new"
+			a.groups = oneGroup("new", []string{"new", "old"}, "p1", true, "")
+			a.changes <- printago.PendingChanged
+			synctest.Wait()
+			if i < 99 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		time.Sleep(499 * time.Millisecond)
+		a.expectMatches(t, 2)
+		time.Sleep(time.Millisecond)
+		a.expectMatches(t, 3)
+	})
+}
+
+func TestBoundedBurstAndHealth(t *testing.T) {
+	runEvents(t, func(*eventAPI) {}, func(t *testing.T, a *eventAPI) {
+		a.printers[0].Tags = []string{"new"}
+		for range 5 {
+			a.changes <- printago.PrintersChanged
+			synctest.Wait()
+			time.Sleep(400 * time.Millisecond)
+		}
+		a.expectMatches(t, 2)
+		a.printers[0].Tags = nil
+		a.changes <- printago.HealthChanged
+		a.expectMatches(t, 3)
+	})
+}
+
+func TestChangeDuringPass(t *testing.T) {
+	runEvents(t, func(a *eventAPI) { a.block = make(chan struct{}) }, func(t *testing.T, a *eventAPI) {
+		a.changes <- printago.PendingChanged
+		synctest.Wait()
+		time.Sleep(time.Second)
+		a.expectMatches(t, 0)
+		close(a.block)
+		synctest.Wait()
+		if len(a.groupIDs) == 0 {
+			t.Fatal("initial pass did not finish")
+		}
+		n := 0
+		for _, call := range a.calls {
+			if call == "get-jobs" {
+				n++
+			}
+		}
+		if n != 2 {
+			t.Fatalf("got %d passes, want 2", n)
+		}
+	})
+}
+
+func TestEventRetryDeadline(t *testing.T) {
+	runEvents(t, func(a *eventAPI) { a.groupErr = errors.New("temporary") }, func(t *testing.T, a *eventAPI) {
+		a.mu.Lock()
+		a.groupErr = nil
+		a.mu.Unlock()
+		time.Sleep(14900 * time.Millisecond)
+		a.changes <- printago.PendingChanged
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		a.expectMatches(t, 2)
+		time.Sleep(time.Second)
+		a.expectMatches(t, 2)
+	})
+}
+
+func TestEventReadinessReusesReservation(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		saveSchedulerState(t, a.statePath, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+		a.setSingleJob("one", true, "ready")
+	}, func(t *testing.T, a *eventAPI) {
+		if a.runCalls != 0 || len(a.tagPatches) != 1 {
+			t.Fatalf("initial calls %v", a.calls)
+		}
+		a.printers[0].ConfirmedReady = true
+		a.groups = oneGroup("one", []string{"one"}, "p1", true, "")
+		a.changes <- printago.PrintersChanged
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		if a.runCalls != 1 || len(a.tagPatches) != 1 {
+			t.Fatalf("ready calls %v", a.calls)
+		}
+	})
+}
+
+func TestEventTagBackoff(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		saveSchedulerState(t, a.statePath, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+		a.setSingleJob("one", true, "")
+		a.tagErr = &printago.APIError{Status: 429}
+	}, func(t *testing.T, a *eventAPI) {
+		a.tagErr = nil
+		a.changes <- printago.PendingChanged
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		a.mu.Lock()
+		if len(a.tagPatches) != 1 {
+			t.Fatalf("early retry %v", a.calls)
+		}
+		a.mu.Unlock()
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if a.runCalls != 1 || len(a.tagPatches) != 2 {
+			t.Fatalf("retry calls %v", a.calls)
+		}
+	})
+}
+
+func TestFailedPassDoesNotDelayRetry(t *testing.T) {
+	runEvents(t, func(a *eventAPI) { a.groupErr = errors.New("temporary") }, func(t *testing.T, a *eventAPI) {
+		time.Sleep(10 * time.Second)
+		a.changes <- printago.PendingChanged
+		time.Sleep(time.Second)
+		a.expectMatches(t, 2)
+		a.mu.Lock()
+		a.groupErr = nil
+		a.mu.Unlock()
+		time.Sleep(4 * time.Second)
+		a.expectMatches(t, 3)
+	})
+}

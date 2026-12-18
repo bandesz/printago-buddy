@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"os"
 	"slices"
@@ -83,33 +82,6 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 		kick:            make(chan struct{}, 1),
 		passReady:       make(chan struct{}),
 		settingsReady:   make(chan struct{}),
-	}
-}
-
-// Run polls immediately and then every cfg.PollInterval until ctx is canceled.
-// A saved switch also starts a pass. Canceling ctx stops the loop and leaves the saved switch.
-func (s *Scheduler) Run(ctx context.Context) error {
-	s.pollOnce(ctx)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ticker := time.NewTicker(s.cfg.PollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			s.pollOnce(ctx)
-		case <-s.kick:
-			s.pollOnce(ctx)
-		}
-	}
-}
-
-func (s *Scheduler) pollOnce(ctx context.Context) {
-	if err := s.Poll(ctx); err != nil && ctx.Err() == nil {
-		slog.Error("smart queue poll failed", "error", err)
 	}
 }
 
