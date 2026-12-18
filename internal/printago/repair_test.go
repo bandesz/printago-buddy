@@ -68,6 +68,49 @@ func TestRepairReplayFromTrigger(t *testing.T) {
 	}
 }
 
+func TestRepairJobOmissionAfterPatch(t *testing.T) {
+	s := NewStore(repairClient{})
+	t.Cleanup(func() { s.Run(t.Context()) })
+	changes, cancel := s.SubscribeChanges()
+	defer cancel()
+	s.mu.Lock()
+	s.connection = t.Context()
+	s.paused = false
+	s.queueReady = true
+	for _, id := range []string{"pending", "start", "show"} {
+		s.jobs[id] = PrintJob{ID: id, Status: "pending"}
+	}
+	for _, id := range []string{"active", "return"} {
+		s.activeJobs[id] = PrintJob{ID: id, Status: "printing"}
+	}
+	if err := s.applyLocked(printJobsEntity, []byte(`{"entityType":"print_jobs","action":"UPDATE","changes":{"pending":{"hidden":{"new":null}}}}`)); err == nil {
+		t.Error("accepted malformed visibility")
+	}
+	if err := s.applyLocked(printJobsEntity, []byte(`{"entityType":"print_jobs","action":"UPDATE","changes":{
+		"pending":{"partName":{"new":"rename"}},
+		"active":{"partName":{"new":"rename"}},
+		"start":{"status":{"new":"printing"}},
+		"return":{"status":{"new":"pending"}},
+		"show":{"hidden":{"new":false}}
+	}}`)); err != nil {
+		t.Error(err)
+	}
+	s.mu.Unlock()
+	timeout := time.After(time.Second)
+	for !s.Snapshot().Ready {
+		select {
+		case <-changes:
+		case <-timeout:
+			t.Fatal("repair incomplete")
+		}
+	}
+	pending, active := s.PrintJobs(), s.Snapshot().Active
+	if len(pending) != 2 || pending["return"].Status != "pending" || pending["show"].Status != "pending" ||
+		len(active) != 1 || active[0].ID != "start" || active[0].Status != "printing" {
+		t.Fatalf("pending %v active %v", pending, active)
+	}
+}
+
 func TestRepairPendingOmissionDoesNotFenceActiveMove(t *testing.T) {
 	s := NewStore(nil)
 	t.Cleanup(func() { s.Run(t.Context()) })

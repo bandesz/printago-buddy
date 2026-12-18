@@ -1021,10 +1021,21 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 	next := indexByID(rows, func(job PrintJob) string { return job.ID })
 	events := s.repairEvents[collection]
 	for id := range index {
-		_, changed := events[id]
-		if _, ok := next[id]; !ok && !read.touched[id] && !changed {
-			s.writeJob(read, id, PrintJob{})
+		if _, ok := next[id]; ok {
+			continue
 		}
+		if fields, changed := events[id]; changed {
+			// Only a replacement, deletion or explicit membership update
+			// overrides omission during repair. Metadata can outlive visibility.
+			_, status := fields["status"]
+			_, hidden := fields["hidden"]
+			if fields == nil || status || hidden {
+				continue
+			}
+		} else if read.touched[id] {
+			continue
+		}
+		s.writeJob(read, id, PrintJob{})
 	}
 	for id, job := range next {
 		// GetPrintJobs is already scoped to pending jobs.
