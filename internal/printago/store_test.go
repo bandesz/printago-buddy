@@ -3585,7 +3585,7 @@ func TestStoreCancelPrintJobDuringUpdates(t *testing.T) {
 					store.Connected(t.Context())
 					return
 				}
-				applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":"canceled"}}}}`)
+				applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":"cancelled"}}}}`) //nolint:misspell // Printago API spelling.
 				insertPrintJob(t, store, "job-a", `{"id":"job-a","status":"pending","partName":"new"}`)
 			}()
 			if err := <-done; err != nil {
@@ -7372,8 +7372,16 @@ func TestStoreRowRecovery(t *testing.T) {
 	}
 }
 
-func TestStoreJobIdentityRepair(t *testing.T) {
+func TestStoreJobFieldRepair(t *testing.T) {
 	for _, payload := range []string{
+		entityEnvelope("INSERT", "print_jobs", `"j":{"id":"j","status":null,"createdAt":"today","partName":"bad","queueOrder":1,"hidden":false}`, ""),
+		entityEnvelope("INSERT", "print_jobs", `"j":{"id":"j","status":"unknown","createdAt":"today","partName":"bad","queueOrder":1,"hidden":false}`, ""),
+		entityEnvelope("UPDATE", "print_jobs", `"j":{"status":""}`, ""),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"status":{"new":null}}}`),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"status":{"new":"unknown"}}}`),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"hidden":{"new":null},"status":{"new":"printing"}}}`),
+		entityEnvelope("UPDATE", "print_jobs", `"j":{"requiredPrinterTags":null}`, ""),
+		entityEnvelope("UPDATE", "print_jobs", `"j":{"queueOrder":null}`, ""),
 		entityEnvelope("INSERT", "print_jobs", `"j":{"id":"other","status":"printing","createdAt":"today","partName":"bad","queueOrder":1,"hidden":false}`, ""),
 		entityEnvelope("UPDATE", "print_jobs", `"j":{"id":"other","status":"printing"}`, ""),
 		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"id":{"new":"other"},"status":{"new":"printing"}}}`),

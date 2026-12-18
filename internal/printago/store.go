@@ -1777,6 +1777,11 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 		}
 		return s.mergePrintJob(id, fields)
 	}
+	for name, value := range keys {
+		if err := validateJobField(id, name, value); err != nil {
+			return false, err
+		}
+	}
 	if known {
 		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
@@ -1785,9 +1790,36 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 	return true, nil
 }
 
+// Check supplied values before decoding a patch into Go zero values. An
+// omitted status is valid, but an invalid one must not evict a tracked job.
+func validateJobField(id, name string, value json.RawMessage) error {
+	switch strings.ToLower(name) {
+	case "status":
+		var status string
+		if json.Unmarshal(value, &status) == nil {
+			switch status {
+			case "pending", "assigned", "slicing", "sliced", "finalizing", "waiting-for-approval",
+				"ready-for-printer", "sending-to-printer", "printing", "paused", "completed", "failed", "cancelled": //nolint:misspell // Printago API spelling.
+				return nil
+			}
+		}
+		return fmt.Errorf("%s: invalid print job status", id)
+	case "hidden", "queueorder", "priority", "createdat", "partname", "requiredprintertags":
+		if len(value) == 0 || string(value) == "null" {
+			return fmt.Errorf("%s: invalid print job %s", id, name)
+		}
+	}
+	return nil
+}
+
 func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, error) {
 	if err := validatePatchID(id, fields); err != nil {
 		return false, err
+	}
+	for name, field := range fields {
+		if err := validateJobField(id, name, field.New); err != nil {
+			return false, err
+		}
 	}
 	prev, ok := s.indexedJob(id)
 	if !ok {
