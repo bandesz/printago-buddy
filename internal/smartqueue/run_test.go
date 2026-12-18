@@ -173,6 +173,46 @@ func TestEventTagBackoff(t *testing.T) {
 	})
 }
 
+func TestPreviewMatchingRetryWhenCleanupStartsTagHold(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		a.setSingleJob("one", true, "")
+		a.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+		a.tagErr = &printago.APIError{Status: 429}
+	}, func(t *testing.T, a *eventAPI) {
+		time.Sleep((1 + 2 + 4 + 8) * time.Second)
+		synctest.Wait()
+		a.mu.Lock()
+		a.groupErr = errors.New("temporary")
+		a.mu.Unlock()
+		time.Sleep(16 * time.Second)
+		a.expectMatches(t, 6)
+		a.mu.Lock()
+		writes := len(a.tagPatches)
+		a.tagErr, a.groupErr = nil, nil
+		a.mu.Unlock()
+		if writes != 6 {
+			t.Fatalf("got %d cleanup attempts, want 6", writes)
+		}
+		time.Sleep(15*time.Second - time.Millisecond)
+		a.expectMatches(t, 6)
+		time.Sleep(time.Millisecond)
+		a.expectMatches(t, 7)
+		time.Sleep(45*time.Second - time.Millisecond)
+		synctest.Wait()
+		a.mu.Lock()
+		writes = len(a.tagPatches)
+		a.mu.Unlock()
+		if writes != 6 {
+			t.Fatalf("got %d cleanup attempts before hold expiry, want 6", writes)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if len(a.tagPatches) != 7 {
+			t.Fatalf("missing cleanup retry %v", a.calls)
+		}
+	})
+}
+
 func TestMatchingRetryDuringTagHold(t *testing.T) {
 	runEvents(t, func(a *eventAPI) {
 		saveSchedulerState(t, a.statePath, smartqueue.State{Enabled: true, HasMergingSnapshot: true})

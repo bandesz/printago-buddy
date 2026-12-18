@@ -380,6 +380,9 @@ func (s *Scheduler) groupsFailed(ctx context.Context, gen uint64, state State, j
 	if state.Enabled {
 		return published
 	}
+	// Cleanup can replace the matching error with a rate limit. Keep the
+	// matching retry independent of any new tag hold.
+	s.recordRetry(cause)
 	adds, removes, pins, skipped := TagDiff(false, Plan{}, jobs)
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		if errors.Is(err, errTagBackoff) {
