@@ -1,6 +1,6 @@
 # Implementation tasks
 
-**Status — in progress.** Follow the [decisions, intervals and flows](index.md). Work in batch order. Each checkbox is a reviewable change including its tests. Write failing regression tests first for changed behavior. Use fake clocks, an instrumented fake Printago server, controlled MQTT delivery and temporary state files. No live printer actions are needed.
+**Status — complete.** Follow the [decisions, intervals and flows](index.md). Work in batch order. Each checkbox is a reviewable change including its tests. Write failing regression tests first for changed behavior. Use fake clocks, an instrumented fake Printago server, controlled MQTT delivery and temporary state files. No live printer actions are needed.
 
 ## Batch 1 — Establish the baseline and stop unsafe writes
 
