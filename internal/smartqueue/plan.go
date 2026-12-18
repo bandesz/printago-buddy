@@ -110,9 +110,11 @@ func BuildPlan(in PlanInput) Plan {
 			// A plate comparison can omit the rest of the job's compound requirement.
 			list, err := parseAndList(job.RequiredTags[userTagsKey])
 			for _, printerID := range printers {
-				if len(list) > 0 || err != nil {
+				if len(job.RequiredTags) > 0 {
 					v, _ := findVerdict(group.Verdicts, printerID)
-					if v.FirstFailedCheck == "tags-match" && (err != nil || !hardTagsPresent(list, in.PrinterTags[printerID])) {
+					if v.FirstFailedCheck == "tags-match" && (err != nil ||
+						!hardTagsPresent(list, in.PrinterTags[printerID]) ||
+						!directTagsCovered(job.RequiredTags, group.Checks[printerID])) {
 						continue
 					}
 				}

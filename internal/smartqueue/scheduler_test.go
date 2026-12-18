@@ -5214,6 +5214,36 @@ func TestUnknownMatchingPreventsWrites(t *testing.T) {
 	}
 }
 
+func TestPlateFailureRequiresEveryDirectTagComparison(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model []printago.TroubleshootComparison
+	}{
+		{"omitted model", nil},
+		{"different model", []printago.TroubleshootComparison{{Key: "model", Requirement: "P2", Matched: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnableEnv(t)
+			setTagsMatchReady(env.api, true)
+			env.api.jobs[0].RequiredPrinterTags = map[string]string{
+				"build_plate_smooth": "1", "model": "P1", "filament.type": "PLA", "user.tags": "&=nozzle_04|build_plate_smooth",
+			}
+			env.api.printers[0].Tags = []string{"nozzle_04"}
+			env.api.trouble.Printers[0].Checks[1].Comparisons = append([]printago.TroubleshootComparison{
+				{Key: "build_plate_smooth", Requirement: "1"},
+				{Key: "filament.type", Requirement: "PLA", Matched: true},
+			}, tc.model...)
+			if err := env.sched.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.sched.Poll(t.Context()); err == nil {
+				t.Error("expected incomplete matching error")
+			}
+			assertNoTagOrQueue(t, env.api.calls)
+		})
+	}
+}
+
 func TestCompoundReservationPreservesOperatorTags(t *testing.T) {
 	env := newEnableEnv(t)
 	setTagsMatchReady(env.api, true)

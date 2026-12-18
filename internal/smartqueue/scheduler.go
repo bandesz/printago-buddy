@@ -351,7 +351,7 @@ func (s *Scheduler) recompute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	groups, err := s.loadGroups(ctx, jobs)
+	groups, err := s.loadGroups(ctx, jobs, printers)
 	if err != nil {
 		return err
 	}
@@ -429,7 +429,7 @@ func (s *Scheduler) poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	groups, err := s.loadGroups(ctx, jobs)
+	groups, err := s.loadGroups(ctx, jobs, printers)
 	if err != nil {
 		return s.groupsFailed(ctx, gen, state, jobs, err)
 	}
@@ -1380,7 +1380,7 @@ func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago
 	return current, nil
 }
 
-func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([]PlanGroup, error) {
+func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, printers []printago.Printer) ([]PlanGroup, error) {
 	ids := jobIDs(jobs)
 	result, err := s.client.GroupMatching(ctx, ids)
 	if err != nil {
@@ -1418,7 +1418,7 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([
 	if len(pending) != 0 {
 		return nil, errors.New("group matching omitted requested jobs")
 	}
-	return s.planGroups(ctx, result)
+	return s.planGroups(ctx, result, jobs, printerTags(printers))
 }
 
 func notLoaded(err error) bool {
@@ -1613,7 +1613,11 @@ func (s *Scheduler) publishSwitch(enabled bool) {
 	s.cache.Publish(next)
 }
 
-func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchingResult) ([]PlanGroup, error) {
+func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchingResult, jobs []printago.PrintJob, tags map[string][]string) ([]PlanGroup, error) {
+	required := make(map[string]map[string]string, len(jobs))
+	for _, job := range jobs {
+		required[job.ID] = job.RequiredPrinterTags
+	}
 	groups := make([]PlanGroup, 0, len(result.Groups))
 	for _, group := range result.Groups {
 		var checks map[string][]Check
@@ -1624,8 +1628,20 @@ func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchin
 			}
 			checks = troubleChecks(trouble)
 			for _, printer := range group.Printers {
-				if printer.FirstFailedCheck == "tags-match" && !hasTagEvidence(checks[printer.PrinterID]) {
+				if printer.FirstFailedCheck != "tags-match" {
+					continue
+				}
+				evidence := checks[printer.PrinterID]
+				if !hasTagEvidence(evidence) {
 					return nil, errors.New("missing tag matching evidence")
+				}
+				if !previewTagsMatchEdge(evidence, tags[printer.PrinterID]) {
+					continue
+				}
+				for _, id := range group.MemberPrintJobIDs {
+					if !directTagsCovered(required[id], evidence) {
+						return nil, fmt.Errorf("missing tag matching evidence for job %s on printer %s", id, printer.PrinterID)
+					}
 				}
 			}
 		}

@@ -132,6 +132,24 @@ func hasTagEvidence(checks []Check) bool {
 	return found
 }
 
+// An explicit mismatch is evidence too. tagsAllowEdge rejects that printer,
+// while an omitted requirement makes the matching response incomplete.
+func directTagsCovered(required map[string]string, checks []Check) bool {
+	for key, requirement := range required {
+		if key == userTagsKey || reservationKey(key) || isPlate(key) {
+			continue
+		}
+		if !slices.ContainsFunc(checks, func(check Check) bool {
+			return check.Code == "tags-match" && slices.ContainsFunc(check.Comparisons, func(c Comparison) bool {
+				return c.Key == key && c.Requirement == requirement
+			})
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
 func tagsAllowEdge(checks []Check, ignored func(Comparison) bool) bool {
 	if !hasTagEvidence(checks) {
 		return false
