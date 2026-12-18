@@ -227,3 +227,47 @@ func TestFailedPassDoesNotDelayRetry(t *testing.T) {
 		a.expectMatches(t, 3)
 	})
 }
+
+func TestQuietQueueRetriesFailedPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		fail  func(*enableAPI)
+	}{
+		{"matching", 15 * time.Second, func(a *enableAPI) { a.groupErr = errors.New("temporary") }},
+		{"tag", time.Second, func(a *enableAPI) { a.tagErr = &printago.APIError{Status: 429} }},
+		{"dispatch", 15 * time.Second, func(a *enableAPI) { a.runErr = errors.New("temporary") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newEnableEnv(t)
+				saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go env.sched.Run(ctx)
+				synctest.Wait()
+				a := env.api
+				tc.fail(a)
+				if err := env.sched.Prioritize(ctx, "young"); err == nil {
+					t.Fatal("expected priority recompute failure")
+				}
+				synctest.Wait()
+				before := a.runCalls
+				time.Sleep(tc.delay - time.Millisecond)
+				synctest.Wait()
+				a.mu.Lock()
+				a.groupErr, a.tagErr, a.runErr = nil, nil, nil
+				attempts := a.runCalls
+				a.mu.Unlock()
+				if attempts != before {
+					t.Fatalf("early dispatch, got %d attempts, want %d", attempts, before)
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				if a.runCalls != before+1 {
+					t.Fatalf("missing priority retry %v", a.calls)
+				}
+			})
+		})
+	}
+}

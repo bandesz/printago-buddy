@@ -28,7 +28,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 
 	scheduled := time.Now().Add(matchingInterval)
-	var settle, limit, retry, tagRetry time.Time
+	var settle, limit time.Time
 	urgent := true
 	var running <-chan error
 	timer := time.NewTimer(0)
@@ -37,19 +37,21 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		var wake <-chan time.Time
 		if running == nil {
 			now := time.Now()
-			next := earlier(earlier(scheduled, settle), earlier(retry, tagRetry))
+			s.mu.Lock()
+			next := earlier(earlier(scheduled, settle), earlier(s.retry, s.tagRetry))
 			if urgent || !now.Before(next) {
 				if !now.Before(scheduled) {
 					scheduled = now.Add(matchingInterval)
 				}
 				urgent = false
 				settle, limit = time.Time{}, time.Time{}
-				if !now.Before(retry) {
-					retry = time.Time{}
+				if !now.Before(s.retry) {
+					s.retry = time.Time{}
 				}
-				if !now.Before(tagRetry) {
-					tagRetry = time.Time{}
+				if !now.Before(s.tagRetry) {
+					s.tagRetry = time.Time{}
 				}
+				s.mu.Unlock()
 				// Both single-slot channels may already be ready (for
 				// example, a settings change and a switch). This pass
 				// reads all changes committed before it starts.
@@ -65,6 +67,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				running = result
 				go func() { result <- s.Poll(ctx) }()
 			} else {
+				s.mu.Unlock()
 				timer.Reset(next.Sub(now))
 				wake = timer.C
 			}
@@ -72,6 +75,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 		case <-wake:
+		case <-s.retryChanged:
 		case <-s.kick:
 			urgent = true
 		case change := <-changes:
@@ -86,23 +90,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 		case err := <-running:
 			running = nil
-			s.mu.Lock()
-			hold := s.tagHold
-			s.mu.Unlock()
-			// A new tag rate limit supplies its own retry deadline. Failures
-			// during an existing hold still need a separate pass retry.
-			wait := hold.Sub(s.now())
-			newHold := tagRetry.IsZero() && wait > 0
-			if newHold {
-				tagRetry = time.Now().Add(wait)
-			}
 			if err != nil && ctx.Err() == nil {
 				slog.Error("smart queue pass failed", "error", err)
-				if !newHold {
-					retry = earlier(retry, time.Now().Add(passRetryDelay))
-				}
-			} else {
-				retry = time.Time{}
 			}
 		}
 	}
@@ -119,4 +108,27 @@ func earlier(a, b time.Time) time.Time {
 		return b
 	}
 	return a
+}
+
+// recordRetry runs before releasing the pass so direct priority changes
+// and background passes update the same deadlines in completion order.
+func (s *Scheduler) recordRetry(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A new rate limit supplies its own deadline. Failures during an
+	// existing hold still need a separate pass retry.
+	wait := s.tagHold.Sub(s.now())
+	newHold := s.tagRetry.IsZero() && wait > 0
+	if newHold {
+		s.tagRetry = time.Now().Add(wait)
+	}
+	if err == nil {
+		s.retry = time.Time{}
+	} else if !newHold && err != errPassEnded {
+		s.retry = earlier(s.retry, time.Now().Add(passRetryDelay))
+	}
+	select {
+	case s.retryChanged <- struct{}{}:
+	default:
+	}
 }

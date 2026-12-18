@@ -52,13 +52,15 @@ type Scheduler struct {
 	pendingPlan     *Plan
 	// passGen changes when the saved switch changes.
 	// workGen changes when a priority update supersedes the in-flight tag pass.
-	passGen    uint64
-	workGen    uint64
-	passBusy   bool
-	streamDone <-chan struct{}
-	passWork   uint64
-	passReady  chan struct{}
-	kick       chan struct{}
+	passGen         uint64
+	workGen         uint64
+	passBusy        bool
+	streamDone      <-chan struct{}
+	passWork        uint64
+	passReady       chan struct{}
+	kick            chan struct{}
+	retryChanged    chan struct{}
+	retry, tagRetry time.Time
 	// tagWait is the delay the next tag 429 imposes. Zero starts at 1s.
 	tagWait time.Duration
 	tagHold time.Time
@@ -80,6 +82,7 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 		cfg:             cfg,
 		settingsPending: true,
 		kick:            make(chan struct{}, 1),
+		retryChanged:    make(chan struct{}, 1),
 		passReady:       make(chan struct{}),
 		settingsReady:   make(chan struct{}),
 	}
@@ -235,7 +238,7 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 }
 
 // recompute publishes a fresh plan from the saved state without waiting for the next poll.
-func (s *Scheduler) recompute(ctx context.Context) error {
+func (s *Scheduler) recompute(ctx context.Context) (result error) {
 	ctx, cancel, ok := printago.BeginAutomation(ctx, s.client, printago.QueueAutomation)
 	if !ok {
 		return nil
@@ -246,6 +249,7 @@ func (s *Scheduler) recompute(ctx context.Context) error {
 		return err
 	}
 	defer s.endPass()
+	defer func() { s.recordRetry(result) }()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
 		return err
@@ -284,7 +288,7 @@ func (s *Scheduler) Poll(ctx context.Context) error {
 	return ignoreEnded(s.poll(ctx))
 }
 
-func (s *Scheduler) poll(ctx context.Context) error {
+func (s *Scheduler) poll(ctx context.Context) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -293,6 +297,7 @@ func (s *Scheduler) poll(ctx context.Context) error {
 		return err
 	}
 	defer s.endPass()
+	defer func() { s.recordRetry(result) }()
 
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
