@@ -54,6 +54,7 @@ type Scheduler struct {
 	// workGen changes when a priority update supersedes the in-flight tag pass.
 	passGen         uint64
 	workGen         uint64
+	pendingMoves    int
 	passBusy        bool
 	streamDone      <-chan struct{}
 	passWork        uint64
@@ -212,27 +213,34 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 	}
 	enabled := state.Enabled
 	s.workGen++
+	if !enabled {
+		s.pendingMoves++
+	}
 	s.mu.Unlock()
 
 	if !enabled {
 		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 		err = s.client.PrioritizePrintJob(callCtx, jobID)
 		cancel()
+		s.mu.Lock()
+		s.pendingMoves--
+		if s.pendingMoves == 0 {
+			s.notifyPassWaiters()
+		}
 		if err != nil {
-			s.mu.Lock()
+			defer s.mu.Unlock()
+			defer s.signal()
 			current, loadErr := LoadState(s.cfg.StateFile)
 			if loadErr != nil {
-				s.mu.Unlock()
 				return loadErr
 			}
 			current.PrioritizedJobIDs = removeID(current.PrioritizedJobIDs, jobID)
-			saveErr := SaveState(s.cfg.StateFile, current)
-			s.mu.Unlock()
-			if saveErr != nil {
+			if saveErr := SaveState(s.cfg.StateFile, current); saveErr != nil {
 				return saveErr
 			}
 			return err
 		}
+		s.mu.Unlock()
 	}
 	return s.recompute(ctx)
 }
@@ -1214,7 +1222,9 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 			s.mu.Unlock()
 			return 0, err
 		}
-		if !s.passBusy {
+		// A manual move saves its priority before the API call and may
+		// still roll it back. Don't plan from that provisional state.
+		if !s.passBusy && s.pendingMoves == 0 {
 			// A reconnect may have interrupted dispatch after signatures were saved.
 			if done := printago.ConnectionDone(ctx); done != s.streamDone {
 				s.streamDone = done
@@ -1241,9 +1251,14 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 func (s *Scheduler) endPass() {
 	s.mu.Lock()
 	s.passBusy = false
+	s.notifyPassWaiters()
+	s.mu.Unlock()
+}
+
+// Caller holds s.mu.
+func (s *Scheduler) notifyPassWaiters() {
 	close(s.passReady)
 	s.passReady = make(chan struct{})
-	s.mu.Unlock()
 }
 
 func (s *Scheduler) failOrEnded(ctx context.Context, gen uint64, err error) error {

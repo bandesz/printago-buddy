@@ -305,6 +305,63 @@ func TestFailedPassDoesNotDelayRetry(t *testing.T) {
 	})
 }
 
+type delayedMoveAPI struct {
+	*eventAPI
+	release chan struct{}
+}
+
+func (a *delayedMoveAPI) PrioritizePrintJob(ctx context.Context, id string) error {
+	select {
+	case <-a.release:
+		return a.enableAPI.PrioritizePrintJob(ctx, id)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestQuietQueueRestoresPreviewAfterFailedMove(t *testing.T) {
+	for _, start := range []string{"before move", "during move"} {
+		t.Run(start, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newEnableEnv(t)
+				saveSchedulerState(t, env.path, smartqueue.State{})
+				env.api.moveErr = errors.New("move failed")
+				api := &delayedMoveAPI{&eventAPI{enableAPI: env.api, block: make(chan struct{})}, make(chan struct{})}
+				sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				if start == "before move" {
+					go sched.Run(ctx)
+					synctest.Wait()
+				}
+				result := make(chan error, 1)
+				go func() { result <- sched.Prioritize(ctx, "young") }()
+				synctest.Wait()
+				if start == "during move" {
+					go sched.Run(ctx)
+					close(api.block)
+					synctest.Wait()
+					if plan := sched.Snapshot(); plan != nil && plan.Rows["young"].PrinterID == "p1" {
+						t.Error("preview published unconfirmed priority")
+					}
+				}
+				close(api.release)
+				if err := <-result; !errors.Is(err, api.moveErr) {
+					t.Fatalf("move returned %v", err)
+				}
+				if start == "before move" {
+					close(api.block)
+				}
+				synctest.Wait()
+				assertState(t, env.path, smartqueue.State{})
+				if plan := sched.Snapshot(); plan == nil || plan.Rows["old"].PrinterID != "p1" {
+					t.Fatalf("missing restored preview: %+v", plan)
+				}
+			})
+		})
+	}
+}
+
 func TestQuietQueueAppliesPriorityAfterWaiterCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := newEnableEnv(t)
