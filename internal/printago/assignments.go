@@ -3,7 +3,8 @@ package printago
 import (
 	"context"
 	"errors"
-
+	"maps"
+	"slices"
 	"sort"
 	"time"
 )
@@ -37,7 +38,45 @@ func (s *Store) partAssignments(part string) []PartMaterialAssignment {
 	return rows
 }
 
+// Both pending and active job indexes are maintained through writeJob.
+func (s *Store) updatePartReferences(old, next *string) {
+	if old != nil && next != nil && *old == *next {
+		return
+	}
+	if next != nil && *next != "" {
+		s.partReferences[*next]++
+	}
+	if old == nil || *old == "" {
+		return
+	}
+	part := *old
+	s.partReferences[part]--
+	if s.partReferences[part] > 0 {
+		return
+	}
+	delete(s.partReferences, part)
+	delete(s.assignmentLoaded, part)
+	delete(s.assignmentReads, part)
+	for id := range s.assignmentIDs[part] {
+		delete(s.assignments, id)
+	}
+	if len(s.assignmentIDs[part]) > 0 {
+		s.publish(AssignmentsChanged)
+	}
+	delete(s.assignmentIDs, part)
+	for w := range s.rowReads {
+		if w.collection != partAssignmentsEntity {
+			continue
+		}
+		if w.retiredParts == nil {
+			w.retiredParts = map[string]bool{}
+		}
+		w.retiredParts[part] = true
+	}
+}
+
 type assignmentRead struct {
+	rows []PartMaterialAssignment
 	done chan struct{}
 	err  error
 }
@@ -77,9 +116,7 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 			return nil, ctx.Err()
 		case <-call.done:
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.partAssignments(part), call.err
+		return slices.Clone(call.rows), call.err
 	}
 	call := &assignmentRead{done: make(chan struct{})}
 	s.assignmentReads[part] = call
@@ -91,9 +128,16 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 	if s.assignmentReads[part] == call {
 		delete(s.assignmentReads, part)
 	}
+	cached := true
 	switch {
-	case s.staleRead(window.stamp) || window.superseded || window.repair != s.repair[partAssignmentsEntity]:
+	case window.retiredParts[part] || s.staleRead(window.stamp) || window.superseded || window.repair != s.repair[partAssignmentsEntity]:
 		err = context.Canceled
+	case s.partReferences[part] == 0 && !s.restAt[printJobsEntity].IsZero():
+		// The requesting view may have outlived its job.
+		cached = false
+		if err == nil && rows == nil {
+			rows = []PartMaterialAssignment{}
+		}
 	case err != nil:
 		s.assignmentLoaded[part] = false
 	default:
@@ -114,14 +158,16 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 		s.assignmentLoaded[part] = true
 		s.publish(AssignmentsChanged)
 	}
-	call.err = err
+	if cached {
+		rows = s.partAssignments(part)
+	}
+	call.rows, call.err = rows, err
 	close(call.done)
-	out := s.partAssignments(part)
 	s.mu.Unlock()
-	if err == nil {
+	if cached && err == nil {
 		s.assignmentArrived()
 	}
-	return out, err
+	return slices.Clone(rows), err
 }
 
 // The web change callback renders both pages synchronously and may discover
@@ -164,11 +210,25 @@ type assignmentBatch struct {
 	rows   map[string]PartMaterialAssignment
 }
 
-func (s *Store) readAssignments(ctx context.Context, parts []string) assignmentBatch {
+func (s *Store) readAssignments(ctx context.Context, parts []string, pending map[string]*assignmentRead) assignmentBatch {
 	b := assignmentBatch{loaded: map[string]bool{}, rows: map[string]PartMaterialAssignment{}}
 	for _, part := range parts {
-		rows, err := s.readPart(ctx, part)
+		var rows []PartMaterialAssignment
+		var err error
+		if call := pending[part]; call != nil {
+			select {
+			case <-ctx.Done():
+				return b
+			case <-call.done:
+				rows, err = call.rows, call.err
+			}
+		} else {
+			rows, err = s.readPart(ctx, part)
+		}
 		b.loaded[part] = err == nil
+		if err != nil {
+			continue
+		}
 		for _, row := range rows {
 			b.rows[row.ID] = row
 		}
@@ -177,6 +237,14 @@ func (s *Store) readAssignments(ctx context.Context, parts []string) assignmentB
 }
 
 func (s *Store) saveAssignments(window *rowRead, b assignmentBatch, now time.Time) {
+	for part := range window.retiredParts {
+		delete(b.loaded, part)
+	}
+	for id, row := range b.rows {
+		if window.retiredParts[row.PartID] {
+			delete(b.rows, id)
+		}
+	}
 	complete := true
 	for part, loaded := range b.loaded {
 		if loaded {
@@ -215,8 +283,9 @@ func (s *Store) RefreshPartAssignments(ctx context.Context) {
 	s.mu.Lock()
 	window := s.trackRows(partAssignmentsEntity)
 	window.assignmentsDone = make(chan struct{})
+	pending := maps.Clone(s.assignmentReads)
 	s.mu.Unlock()
-	b := s.readAssignments(ctx, s.storedPartIDs())
+	b := s.readAssignments(ctx, s.storedPartIDs(), pending)
 	s.mu.Lock()
 	delete(s.rowReads, window)
 	close(window.assignmentsDone)

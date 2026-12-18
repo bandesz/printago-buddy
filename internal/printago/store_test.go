@@ -7711,3 +7711,80 @@ func TestAssignmentReconnectFencesDemand(t *testing.T) {
 		t.Fatalf("stale demand %v %v", rows, err)
 	}
 }
+
+func TestAssignmentDemandAndRefreshShareRead(t *testing.T) {
+	for _, first := range []string{"demand", "refresh"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := "p"
+				release := make(chan struct{})
+				c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", PartID: &p}}, blockGetAssignments: func() { <-release }, assignments: map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p}}}}
+				s := printago.NewStore(c)
+				go s.Run(t.Context())
+				s.RefreshPrintJobs(t.Context())
+				demand := func() {
+					if rows, err := s.GetPartMaterialAssignments(t.Context(), p); err != nil || len(rows) != 1 {
+						t.Errorf("rows %v err %v", rows, err)
+					}
+				}
+				refresh := func() { s.RefreshPartAssignments(t.Context()) }
+				if first == "refresh" {
+					demand, refresh = refresh, demand
+				}
+				go demand()
+				synctest.Wait()
+				if first == "demand" {
+					applyEntity(t, s, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"a":{"id":"a","partId":"p","priority":5}`, ""))
+				}
+				go refresh()
+				synctest.Wait()
+				close(release)
+				synctest.Wait()
+				if first == "demand" && s.PartMaterialAssignments()["a"].Priority != 5 {
+					t.Error("lost MQTT update")
+				}
+				if n := partAssignmentCalls(c)[p]; n != 1 {
+					t.Errorf("got %d reads, want 1", n)
+				}
+			})
+		})
+	}
+}
+
+func TestAssignmentRetireLastJob(t *testing.T) {
+	p, q, r := "p", "q", "r"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "1", PartID: &p}, {ID: "2", PartID: &q}, {ID: "3", PartID: &r}, {ID: "4", PartID: &p}}, assignments: map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p}}}, assignmentErr: map[string]error{r: errors.New("failed")}}
+	s := printago.NewStore(c)
+	go s.Run(t.Context())
+	s.Connected(t.Context())
+	c.jobs = c.jobs[3:]
+	s.RefreshPrintJobs(t.Context())
+	if len(s.PartMaterialAssignments()) != 1 {
+		t.Error("dropped shared part")
+	}
+	c.jobs = nil
+	s.RefreshPrintJobs(t.Context())
+	if len(s.PartMaterialAssignments()) != 0 {
+		t.Error("retained obsolete rows")
+	}
+	c.assignmentErr = nil
+	for _, part := range []string{p, q, r} {
+		_, _ = s.GetPartMaterialAssignments(t.Context(), part)
+		if n := partAssignmentCalls(c)[part]; n != 2 {
+			t.Errorf("%s got %d calls, want fresh lookup", part, n)
+		}
+	}
+}
+
+func TestAssignmentLateDemandAfterRemoval(t *testing.T) {
+	p := "p"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "1", PartID: &p}}, assignments: map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p}}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	c.jobs = nil
+	s.RefreshPrintJobs(t.Context())
+	_, _ = s.GetPartMaterialAssignments(t.Context(), p)
+	if len(s.PartMaterialAssignments()) != 0 {
+		t.Error("stale consumer repopulated retired part")
+	}
+}

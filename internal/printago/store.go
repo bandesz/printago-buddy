@@ -82,6 +82,7 @@ type Store struct {
 
 	assignmentIDs    map[string]map[string]bool
 	assignmentLoaded map[string]bool
+	partReferences   map[string]int
 	assignmentReads  map[string]*assignmentRead
 
 	notifyingAssignments bool
@@ -158,6 +159,7 @@ func NewStore(inner ClientInterface) *Store {
 
 		assignmentIDs:    map[string]map[string]bool{},
 		assignmentLoaded: map[string]bool{},
+		partReferences:   map[string]int{},
 		assignmentReads:  map[string]*assignmentRead{},
 
 		mqttAt:      map[string]time.Time{},
@@ -598,7 +600,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	default:
 		partIDs = unionPartIDs(partIDsFromJobs(jobs), partIDsFromJobs(activeJobs))
 	}
-	assignments := s.readAssignments(ctx, partIDs)
+	assignments := s.readAssignments(ctx, partIDs, nil)
 	drain()
 
 	s.mu.Lock()
@@ -884,6 +886,7 @@ func (s *Store) refreshIndexed[T any](
 
 // A separate window per read preserves deletion fences even for absent rows.
 type rowRead struct {
+	retiredParts    map[string]bool
 	assignmentsDone chan struct{}
 	sequence        uint64
 	stamp           readStamp
@@ -1696,6 +1699,7 @@ func (s *Store) writeJob(source *jobRead, id string, job PrintJob) {
 		if exists == known && reflect.DeepEqual(prev, current) {
 			return
 		}
+		s.updatePartReferences(prev.PartID, current.PartID)
 		if prev.Status == "pending" || current.Status == "pending" {
 			s.publish(PendingChanged)
 		}
