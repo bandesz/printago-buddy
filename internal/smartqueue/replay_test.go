@@ -60,7 +60,7 @@ func TestReplayBurst(t *testing.T) {
 			id := fmt.Sprintf("j%02d", i)
 			payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{%q:{
 "id":%q,"status":"pending","partId":"clip","partName":"Clip","priority":100,
-"hidden":false,"queueOrder":%d,"createdAt":%q,"requiredPrinterTags":{"build_plate_a":"build_plate_a"}}}}`, id, id, i, time.Now().Add(time.Duration(i)*time.Second-time.Hour).Format(time.RFC3339))
+"hidden":false,"priority":0,"queueOrder":%d,"createdAt":%q,"requiredPrinterTags":{"build_plate_a":"build_plate_a"}}}}`, id, id, i, time.Now().Add(time.Duration(i)*time.Second-time.Hour).Format(time.RFC3339))
 			if i == 0 {
 				first = payload
 			}

@@ -5211,3 +5211,32 @@ func TestPrioritizeDropsLegacyHalfLife(t *testing.T) {
 		t.Fatalf("obsolete field retained in %s", data)
 	}
 }
+
+type cancelSuccessClient struct {
+	*enableAPI
+	cancel context.CancelFunc
+}
+
+func (c cancelSuccessClient) RunQueue(ctx context.Context) error {
+	err := c.enableAPI.RunQueue(ctx)
+	c.cancel()
+	return err
+}
+func TestSuccessfulRunSurvivesCancellation(t *testing.T) {
+	env := newEnableEnv(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sched := smartqueue.NewScheduler(cancelSuccessClient{env.api, cancel}, smartqueue.Config{StateFile: env.path})
+	if err := sched.Enable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.Poll(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("poll = %v", err)
+	}
+	if err := sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if env.api.runCalls != 1 {
+		t.Fatalf("runs = %d", env.api.runCalls)
+	}
+}

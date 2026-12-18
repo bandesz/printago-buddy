@@ -3,6 +3,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"regexp"
 	"slices"
@@ -112,6 +113,9 @@ func (j *FilamentTaggerJob) run(ctx context.Context) error {
 			return err
 		}
 		if err := j.client.UpdatePrinterTags(ctx, printer.ID, updatedTags); err != nil {
+			if errors.Is(err, printago.ErrFilamentInputsChanged) {
+				return err
+			}
 			slog.Error("filament tagger: failed to update printer tags",
 				"printer", printer.Name,
 				"error", err,

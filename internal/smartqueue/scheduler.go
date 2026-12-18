@@ -37,7 +37,10 @@ const tagUpdatePrefix = "Smart queue update failed: "
 type Scheduler struct {
 	client          printago.ClientInterface
 	cfg             Config
-	cache           PlanCache
+	cache           planData
+	notifications   []func()
+	notifying       bool
+	stateOps        chan struct{}
 	evidence        matchingEvidence // owned by the active pass
 	revalidate      bool
 	mu              sync.Mutex
@@ -89,6 +92,7 @@ var errMatchingTruncated = errors.New("group matching truncated")
 func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 	return &Scheduler{
 		client:          client,
+		stateOps:        make(chan struct{}, 1),
 		cfg:             cfg,
 		settingsPending: true,
 		kick:            make(chan struct{}, 1),
@@ -100,13 +104,53 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 
 // Snapshot returns the published plan. It is nil before the first publish.
 func (s *Scheduler) Snapshot() *Plan {
-	return s.cache.Snapshot()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cache.snapshot()
 }
 
-// SetPlanListener installs the function Publish calls after it stores a plan.
-// The cache invokes it after releasing its own mutex.
+// SetPlanListener installs a callback for plans published in commit order.
 func (s *Scheduler) SetPlanListener(listener func(*Plan)) {
-	s.cache.SetListener(listener)
+	s.mu.Lock()
+	s.cache.listener = listener
+	s.mu.Unlock()
+}
+
+// Queue notifications under the same mutex as the plan. One caller drains
+// them after releasing ownership, even when a listener publishes recursively.
+func (s *Scheduler) storePlan(plan Plan) {
+	if listener, copyPlan := s.cache.store(plan); listener != nil {
+		s.notifications = append(s.notifications, func() { listener(copyPlan) })
+	}
+}
+
+func (s *Scheduler) notifyPlans() {
+	s.mu.Lock()
+	if s.notifying {
+		s.mu.Unlock()
+		return
+	}
+	s.notifying = true
+	for len(s.notifications) > 0 {
+		next := s.notifications[0]
+		s.notifications[0] = nil
+		s.notifications = s.notifications[1:]
+		s.mu.Unlock()
+		next()
+		s.mu.Lock()
+	}
+	s.notifying = false
+	s.mu.Unlock()
+}
+
+// Serialize state-file transactions through generation publication. Waiting
+// and disk I/O never hold the scheduler's data mutex.
+func (s *Scheduler) beginState() { s.stateOps <- struct{}{} }
+func (s *Scheduler) endState()   { <-s.stateOps }
+func (s *Scheduler) readState() (State, error) {
+	s.beginState()
+	defer s.endState()
+	return LoadState(s.cfg.StateFile)
 }
 
 // Enable turns smart queue on.
@@ -127,16 +171,19 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 		s.endSettings()
 		return err
 	}
+	s.beginState()
 	s.mu.Lock()
 	if s.passGen != gen {
 		s.settingsPending = true
 		s.mu.Unlock()
+		s.endState()
 		s.endSettings()
 		return nil
 	}
+	s.mu.Unlock()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
-		s.mu.Unlock()
+		s.endState()
 		s.endSettings()
 		return err
 	}
@@ -146,20 +193,23 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	}
 	state.HasMergingSnapshot = true
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		s.mu.Unlock()
+		s.endState()
 		s.endSettings()
 		return err
 	}
+	s.mu.Lock()
 	s.settingsPending = true
 	s.passGen++
 	if !s.applyPending {
 		s.hasSig = false
 	}
 	gen = s.passGen
-	s.publishEnabled()
+	s.publishSwitch(true)
 	s.signal()
 	s.mu.Unlock()
+	s.endState()
 	s.endSettings()
+	s.notifyPlans()
 
 	if err = s.pauseMatching(ctx, gen); err != nil {
 		return err
@@ -172,10 +222,10 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 // and the saved merging value. buddy-hold and printer.id clear on the following pass.
 // A failed settings call leaves the switch off.
 func (s *Scheduler) Disable(ctx context.Context) error {
-	s.mu.Lock()
+	s.beginState()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
-		s.mu.Unlock()
+		s.endState()
 		return err
 	}
 	state.Enabled = false
@@ -186,9 +236,10 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 		state.AutomaticMerging = false
 	}
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		s.mu.Unlock()
+		s.endState()
 		return err
 	}
+	s.mu.Lock()
 	s.settingsPending = true
 	s.passGen++
 	s.hasSig = false
@@ -197,6 +248,8 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 	s.publishSwitch(false)
 	s.signal()
 	s.mu.Unlock()
+	s.endState()
+	s.notifyPlans()
 
 	if err = s.restoreMatching(ctx, gen, merging); err != nil {
 		return err
@@ -209,39 +262,43 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 // With the switch off, the first click moves the job to the front of the Printago queue.
 // With the switch on, reservations are rewritten and move-to-front is not called.
 func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
-	s.mu.Lock()
+	s.beginState()
 	state, err := LoadState(s.cfg.StateFile)
 	if err != nil {
-		s.mu.Unlock()
+		s.endState()
 		return err
 	}
 	if slices.Contains(state.PrioritizedJobIDs, jobID) {
-		s.mu.Unlock()
+		s.endState()
 		return nil
 	}
 	state.PrioritizedJobIDs = append(state.PrioritizedJobIDs, jobID)
 	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		s.mu.Unlock()
+		s.endState()
 		return err
 	}
+	s.mu.Lock()
 	enabled := state.Enabled
 	s.workGen++
 	if !enabled {
 		s.pendingMoves++
 	}
 	s.mu.Unlock()
+	s.endState()
 
 	if !enabled {
 		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 		err = s.client.PrioritizePrintJob(callCtx, jobID)
 		cancel()
+		s.beginState()
 		s.mu.Lock()
 		s.pendingMoves--
 		if s.pendingMoves == 0 {
 			s.notifyPassWaiters()
 		}
+		s.mu.Unlock()
 		if err != nil {
-			defer s.mu.Unlock()
+			defer s.endState()
 			defer s.signal()
 			current, loadErr := LoadState(s.cfg.StateFile)
 			if loadErr != nil {
@@ -253,7 +310,7 @@ func (s *Scheduler) Prioritize(ctx context.Context, jobID string) error {
 			}
 			return err
 		}
-		s.mu.Unlock()
+		s.endState()
 	}
 	return s.recompute(ctx)
 }
@@ -274,7 +331,7 @@ func (s *Scheduler) recompute(ctx context.Context) (result error) {
 	}
 	defer s.endPass()
 	defer func() { s.recordRetry(result) }()
-	state, err := LoadState(s.cfg.StateFile)
+	state, err := s.readState()
 	if err != nil {
 		return err
 	}
@@ -326,7 +383,7 @@ func (s *Scheduler) poll(ctx context.Context) (result error) {
 	defer s.endPass()
 	defer func() { s.recordRetry(result) }()
 
-	state, err := LoadState(s.cfg.StateFile)
+	state, err := s.readState()
 	if err != nil {
 		return s.failPublish(gen, err)
 	}
@@ -530,6 +587,7 @@ func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, job
 
 func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, assignSig, dispatchSig string, settingsErr error) error {
 	adds, removes, pins, skipped := TagDiff(false, plan, jobs)
+	now := s.now()
 	s.mu.Lock()
 	if !s.samePass(gen) {
 		s.mu.Unlock()
@@ -541,17 +599,15 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	s.storeSigs(assignSig, dispatchSig)
 	if settingsErr != nil {
 		plan.Err = settingsErr.Error()
-	} else if !s.tagHold.IsZero() && s.now().Before(s.tagHold) {
-		if current := s.cache.Snapshot(); current != nil {
+	} else if !s.tagHold.IsZero() && now.Before(s.tagHold) {
+		if current := s.cache.snapshot(); current != nil {
 			plan.Err = current.Err
 		}
 	}
 	plan.Revision = s.revision
-	listener, notify := s.cache.store(plan)
+	s.storePlan(plan)
 	s.mu.Unlock()
-	if listener != nil {
-		listener(notify)
-	}
+	s.notifyPlans()
 	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		if errors.Is(err, errTagBackoff) {
 			return nil
@@ -646,7 +702,7 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 }
 
 func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, dispatchChanged, dispatchPending bool) error {
-	current := s.cache.Snapshot()
+	current := s.Snapshot()
 	if state.Enabled && s.appliedPlan != nil {
 		current = s.appliedPlan
 	}
@@ -741,7 +797,7 @@ func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []Plan
 	s.mu.Unlock()
 	current := s.appliedPlan
 	if current == nil {
-		current = s.cache.Snapshot()
+		current = s.Snapshot()
 	}
 	if current != nil {
 		if err := s.runIfReady(ctx, gen, *current, groups); err != nil {
@@ -776,9 +832,6 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 	err := s.client.RunQueue(callCtx)
 	cancel()
 	s.uncertainDispatch = uncertainWrite(err)
-	if err == nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.passGen != gen || s.workGen != s.passWork {
@@ -792,7 +845,7 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 		return err
 	}
 	s.dispatchPending = false
-	return nil
+	return ctx.Err()
 }
 
 func uncertainWrite(err error) bool {
@@ -893,29 +946,30 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 }
 
 func (s *Scheduler) finishSettings(gen uint64, enabled bool) error {
+	s.beginState()
+	defer s.endState()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.passGen != gen {
 		s.settingsPending = true
+		s.mu.Unlock()
 		return nil
 	}
-	if enabled {
-		s.settingsPending = false
-		return nil
+	s.mu.Unlock()
+	if !enabled {
+		state, err := LoadState(s.cfg.StateFile)
+		if err != nil {
+			return err
+		}
+		if !state.Enabled {
+			state.HasMergingSnapshot = false
+			if err = SaveState(s.cfg.StateFile, state); err != nil {
+				return err
+			}
+		}
 	}
-	state, err := LoadState(s.cfg.StateFile)
-	if err != nil {
-		return err
-	}
-	if state.Enabled {
-		s.settingsPending = false
-		return nil
-	}
-	state.HasMergingSnapshot = false
-	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		return err
-	}
+	s.mu.Lock()
 	s.settingsPending = false
+	s.mu.Unlock()
 	return nil
 }
 
@@ -1349,9 +1403,12 @@ func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago
 	if !changed {
 		return state, nil
 	}
+	s.beginState()
+	defer s.endState()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.samePass(gen) {
+	currentPass := s.samePass(gen)
+	s.mu.Unlock()
+	if !currentPass {
 		return state, errPassEnded
 	}
 	current, err := LoadState(s.cfg.StateFile)
@@ -1427,11 +1484,9 @@ func (s *Scheduler) publishIfCurrent(gen uint64, plan Plan) bool {
 		return false
 	}
 	plan.Revision = s.revision
-	listener, notify := s.cache.store(plan)
+	s.storePlan(plan)
 	s.mu.Unlock()
-	if listener != nil {
-		listener(notify)
-	}
+	s.notifyPlans()
 	return true
 }
 
@@ -1442,15 +1497,13 @@ func (s *Scheduler) failPublish(gen uint64, err error) error {
 		return err
 	}
 	plan := Plan{Enabled: false, Err: err.Error()}
-	if current := s.cache.Snapshot(); current != nil {
+	if current := s.cache.snapshot(); current != nil {
 		plan = *current
 		plan.Err = err.Error()
 	}
-	listener, notify := s.cache.store(plan)
+	s.storePlan(plan)
 	s.mu.Unlock()
-	if listener != nil {
-		listener(notify)
-	}
+	s.notifyPlans()
 	return err
 }
 
@@ -1460,7 +1513,7 @@ func (s *Scheduler) finishReconciled(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	current := s.cache.Snapshot()
+	current := s.cache.snapshot()
 	if current == nil || current.Err == "" && current.Revision == s.revision {
 		s.mu.Unlock()
 		return
@@ -1472,11 +1525,9 @@ func (s *Scheduler) finishReconciled(gen uint64) {
 	}
 	current.Revision = s.revision
 	current.Err = ""
-	listener, notify := s.cache.store(*current)
+	s.storePlan(*current)
 	s.mu.Unlock()
-	if listener != nil {
-		listener(notify)
-	}
+	s.notifyPlans()
 }
 
 func (s *Scheduler) storeSigs(assignment, dispatch string) {
@@ -1551,33 +1602,26 @@ func (s *Scheduler) publishLoaded(gen uint64, state State) {
 		return
 	}
 	s.mu.Lock()
-	if !s.samePass(gen) || s.cache.Snapshot() != nil {
+	if !s.samePass(gen) || s.cache.snapshot() != nil {
 		s.mu.Unlock()
 		return
 	}
-	listener, notify := s.cache.store(Plan{Enabled: state.Enabled})
+	s.storePlan(Plan{Enabled: state.Enabled})
 	s.mu.Unlock()
-	if listener != nil {
-		listener(notify)
-	}
-}
-
-// A Store preview cannot be published as an assignment before tags match.
-func (s *Scheduler) publishEnabled() {
-	s.publishSwitch(true)
+	s.notifyPlans()
 }
 
 // Keep the last assignment as a preview during disable cleanup.
 func (s *Scheduler) publishSwitch(enabled bool) {
 	next := Plan{Enabled: enabled}
-	if current := s.cache.Snapshot(); current != nil {
+	if current := s.cache.snapshot(); current != nil {
 		if _, ok := s.client.(snapshotSource); !ok || !enabled {
 			next.Rows = current.Rows
 			next.Revision = current.Revision
 		}
 		next.Err = current.Err
 	}
-	s.cache.Publish(next)
+	s.storePlan(next)
 }
 
 func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchingResult, jobs []printago.PrintJob, tags map[string][]string) ([]PlanGroup, error) {

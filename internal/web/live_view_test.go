@@ -1045,7 +1045,7 @@ func TestAssignmentArrivalForNewJobs(t *testing.T) {
 		store.SetOnChange(func() { hub.Refresh(ctx) })
 		if err := store.Apply("stores/store-1/entities/print_jobs", []byte(`{
 			"action":"INSERT","entityType":"print_jobs","entities":{
-				"pending":{"id":"pending","status":"pending","partId":"part-1","partName":"Box","queueOrder":1,"createdAt":"2026-01-01T00:00:00Z","hidden":false},
+				"pending":{"id":"pending","status":"pending","partId":"part-1","partName":"Box","priority":0,"requiredPrinterTags":{},"queueOrder":1,"createdAt":"2026-01-01T00:00:00Z","hidden":false},
 				"active":{"id":"active","status":"printing","partId":"part-1","partName":"Box","queueOrder":2,"createdAt":"2026-01-01T00:00:00Z","hidden":false,"assignedPrinterId":"p-zulu"}
 			}}`)); err != nil {
 			t.Fatal(err)

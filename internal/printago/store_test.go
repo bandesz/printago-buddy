@@ -879,9 +879,11 @@ func insertPrintJob(t *testing.T, store *printago.Store, id, object string) {
 	t.Helper()
 	// Seed a complete entity. Sparse event tests use Apply directly.
 	fields := map[string]json.RawMessage{
-		"hidden":     json.RawMessage("false"),
-		"queueOrder": json.RawMessage("0"),
-		"createdAt":  json.RawMessage(`"2026-12-09T15:00:00Z"`),
+		"hidden":              json.RawMessage("false"),
+		"queueOrder":          json.RawMessage("0"),
+		"priority":            json.RawMessage("0"),
+		"requiredPrinterTags": json.RawMessage("{}"),
+		"createdAt":           json.RawMessage(`"2026-12-09T15:00:00Z"`),
 	}
 	if err := json.Unmarshal([]byte(object), &fields); err != nil {
 		t.Fatal(err)
@@ -6989,7 +6991,7 @@ func TestStoreJobCompleteUpdate(t *testing.T) {
 	store := printago.NewStore(client)
 	store.Connected(t.Context())
 	applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","entities":{"new":{
-		"id":"new","partName":"clip","status":"pending","hidden":false,"queueOrder":2,"createdAt":"2026-12-09T15:00:00Z"}}}`)
+		"id":"new","partName":"clip","status":"pending","hidden":false,"priority":0,"requiredPrinterTags":{},"queueOrder":2,"createdAt":"2026-12-09T15:00:00Z"}}}`)
 	if callCount(client.snapshotCalls(), "GetPrintJob") != 0 || storedPrintJob(t, store, "new").PartName != "clip" {
 		t.Errorf("pending=%v calls=%v", store.PrintJobs(), client.snapshotCalls())
 	}
@@ -8069,4 +8071,19 @@ func TestAutomationBetweenWrites(t *testing.T) {
 		}
 		begin(printago.QueueAutomation)
 	})
+}
+
+func TestPendingInsertRequiresPlanningFields(t *testing.T) {
+	client := &snapshotClient{jobsByID: map[string]printago.PrintJob{"j": {ID: "j", Status: "pending", Priority: 3, RequiredPrinterTags: map[string]string{"plate": "gold"}}}}
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
+	for _, extra := range []string{"", `,"priority":3`, `,"requiredPrinterTags":{"plate":"gold"}`} {
+		applyPrintJobs(t, store, entityEnvelope("INSERT", "print_jobs", `"j":{"id":"j","partName":"clip","status":"pending","hidden":false,"queueOrder":2,"createdAt":"today"`+extra+`}`, ""))
+		if job := storedPrintJob(t, store, "j"); job.Priority != 3 || job.RequiredPrinterTags["plate"] != "gold" {
+			t.Errorf("lost planning data %+v", job)
+		}
+	}
+	if got := callCount(client.snapshotCalls(), "GetPrintJob"); got != 1 {
+		t.Errorf("point reads = %d", got)
+	}
 }

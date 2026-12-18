@@ -17,7 +17,7 @@ func TestReconcileRetryDispatchSkipsRunAfterDisable(t *testing.T) {
 		t.Fatal(err)
 	}
 	sched := NewScheduler(api, Config{StateFile: path})
-	sched.cache.Publish(readyPassPlan())
+	sched.publishIfCurrent(sched.passGen, readyPassPlan())
 	gen := sched.passGen
 
 	if err := sched.Disable(context.Background()); err != nil {
@@ -46,7 +46,7 @@ func TestReconcileRunIfReadySkipsRunAfterDisable(t *testing.T) {
 		t.Fatal(err)
 	}
 	sched := NewScheduler(api, Config{StateFile: path})
-	sched.cache.Publish(readyPassPlan())
+	sched.publishIfCurrent(sched.passGen, readyPassPlan())
 	gen := sched.passGen
 
 	if err := sched.Disable(context.Background()); err != nil {
@@ -232,5 +232,28 @@ func TestPublishIfCurrentStoresTheCurrentPlan(t *testing.T) {
 	snap := sched.Snapshot()
 	if snap == nil || !snap.Enabled || snap.Rows["job"].Status != StatusWaiting {
 		t.Fatalf("Snapshot() = %+v, want the current on plan", snap)
+	}
+}
+
+func TestSwitchListenerCanDisable(t *testing.T) {
+	sched := NewScheduler(&passClient{}, Config{StateFile: filepath.Join(t.TempDir(), "state.json")})
+	var seen []bool
+	sched.SetPlanListener(func(p *Plan) {
+		seen = append(seen, p.Enabled)
+		if p.Enabled {
+			if err := sched.Disable(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- sched.Enable(t.Context()) }()
+	select {
+	case err := <-done:
+		if err != nil || len(seen) != 2 || !seen[0] || seen[1] || sched.Snapshot().Enabled {
+			t.Fatalf("enable = %v, events %v", err, seen)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listener blocked")
 	}
 }

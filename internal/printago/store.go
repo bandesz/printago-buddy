@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -249,8 +250,58 @@ func (s *Store) GetMaterialVariants(context.Context) ([]MaterialVariant, error) 
 	return out, nil
 }
 
+// Capture all four input versions before the first filament read. Only the
+// pass's own confirmed tag updates may advance its expected versions.
+type filamentFence struct {
+	generation, printers, slots, materials, variants uint64
+}
+
+type filamentKey struct{}
+
+func (s *Store) filamentInputs() filamentFence {
+	return filamentFence{s.generation, s.revisions[PrintersChanged], s.revisions[SlotsChanged],
+		s.revisions[MaterialsChanged], s.revisions[VariantsChanged]}
+}
+
+// ErrFilamentInputsChanged ends the pass before another stale write.
+var ErrFilamentInputsChanged = errors.New("filament inputs changed")
+
 func (s *Store) UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error {
-	return s.inner.UpdatePrinterTags(ctx, printerID, tags)
+	expected, _ := ctx.Value(filamentKey{}).(*filamentFence)
+	s.mu.Lock()
+	before := s.filamentInputs()
+	prev, known := s.printers[printerID]
+	stale := expected != nil && (*expected != before || !known)
+	s.mu.Unlock()
+	if stale {
+		return ErrFilamentInputsChanged
+	}
+	if err := AutomationError(ctx); err != nil {
+		return err
+	}
+	if err := s.inner.UpdatePrinterTags(ctx, printerID, tags); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(tags)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.printers[printerID]
+	if !known || !ok || s.generation != before.generation || !slices.Equal(prev.Tags, row.Tags) {
+		return nil
+	}
+	s.recordRows(printersEntity, printerID, map[string]fieldChange{"tags": {New: raw}})
+	if !slices.Equal(row.Tags, tags) {
+		row.Tags = slices.Clone(tags)
+		s.printers[printerID] = row
+		s.publish(PrintersChanged)
+		if expected != nil {
+			expected.printers++
+		}
+	}
+	return nil
 }
 
 func (s *Store) ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error {
@@ -1127,17 +1178,21 @@ type automationEpoch struct {
 	cancel context.CancelFunc
 }
 
-func (s *Store) automationConnection(kind AutomationKind) context.Context {
+func (s *Store) automationConnection(kind AutomationKind) (context.Context, *filamentFence) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.readyLocked(kind) {
-		return nil
+		return nil, nil
 	}
 	epoch := &s.automation[kind]
 	if epoch.ctx == nil {
 		epoch.ctx, epoch.cancel = context.WithCancel(s.connection)
 	}
-	return epoch.ctx
+	if kind == FilamentAutomation {
+		inputs := s.filamentInputs()
+		return epoch.ctx, &inputs
+	}
+	return epoch.ctx, nil
 }
 
 type connectionKey struct{}
@@ -1146,14 +1201,17 @@ type connectionKey struct{}
 // Plain REST clients without a store have no stream lifecycle.
 func BeginAutomation(ctx context.Context, client ClientInterface, kind AutomationKind) (context.Context, context.CancelFunc, bool) {
 	source, ok := client.(interface {
-		automationConnection(AutomationKind) context.Context
+		automationConnection(AutomationKind) (context.Context, *filamentFence)
 	})
 	if !ok {
 		return ctx, func() {}, true
 	}
-	conn := source.automationConnection(kind)
+	conn, inputs := source.automationConnection(kind)
 	if conn == nil || conn.Err() != nil {
 		return ctx, nil, false
+	}
+	if inputs != nil {
+		ctx = context.WithValue(ctx, filamentKey{}, inputs)
 	}
 	pass, cancel := context.WithCancel(context.WithValue(ctx, connectionKey{}, conn))
 	stop := context.AfterFunc(conn, cancel)
@@ -1709,7 +1767,7 @@ func (s *Store) upsertPrintJobs(msg entityMessage) (bool, error) {
 	var errs []error
 	changed := false
 	for id, raw := range msg.Entities {
-		wrote, err := s.replacePrintJob(id, raw, msg.Action == "UPDATE")
+		wrote, err := s.replacePrintJob(id, raw)
 		if s.staleRead(stamp) {
 			return false, context.Canceled
 		}
@@ -1812,7 +1870,7 @@ func (s *Store) eventJob(id string, job PrintJob, fields map[string]fieldChange)
 	}
 }
 
-func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bool, error) {
+func (s *Store) replacePrintJob(id string, raw json.RawMessage) (bool, error) {
 	keys, job, err := decodePrintJob(id, raw)
 	if err != nil {
 		return false, err
@@ -1824,12 +1882,15 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 		return false, fmt.Errorf("%s: invalid print job ID", id)
 	}
 	_, hasStatus := keys["status"]
-	prev, known := s.indexedJob(id)
+	_, known := s.indexedJob(id)
 	// Both INSERT and UPDATE can be sparse even when they include a status.
 	// For unknown jobs require identity, visibility and ordering information.
 	complete := job.ID == id && job.CreatedAt != "" && keys["hidden"] != nil &&
 		keys["partName"] != nil && keys["queueOrder"] != nil
-	if !hasStatus || !complete || (update && known) {
+	if job.Status == "pending" {
+		complete = complete && keys["priority"] != nil && keys["requiredPrinterTags"] != nil
+	}
+	if !hasStatus || !complete || known {
 		fields := make(map[string]fieldChange, len(keys))
 		for name, value := range keys {
 			fields[name] = fieldChange{New: value}
@@ -1840,9 +1901,6 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 		if err := validateJobField(id, name, value); err != nil {
 			return false, err
 		}
-	}
-	if known {
-		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
 	job = s.applyJobStatusHold(id, job)
 	s.eventJob(id, job, nil)
@@ -2244,24 +2302,6 @@ func decodePrintJob(id string, raw json.RawMessage) (map[string]json.RawMessage,
 		return nil, PrintJob{}, fmt.Errorf("print job %s: %w", id, err)
 	}
 	return keys, job, nil
-}
-
-// keepAbsentPrintJobFields copies partBuild, extensions, and the thumbnail
-// URIs from prev when present does not contain that key. A present key,
-// including null, stays as it was decoded.
-func keepAbsentPrintJobFields(job *PrintJob, present map[string]json.RawMessage, prev *PrintJob) {
-	if _, ok := present["partBuild"]; !ok {
-		job.PartBuild = prev.PartBuild
-	}
-	if _, ok := present["extensions"]; !ok {
-		job.Extensions = prev.Extensions
-	}
-	if _, ok := present["buildThumbnailUri"]; !ok {
-		job.BuildThumbnailURI = prev.BuildThumbnailURI
-	}
-	if _, ok := present["thumbnailUri"]; !ok {
-		job.ThumbnailURI = prev.ThumbnailURI
-	}
 }
 
 // A normal refresh can retain newer rows. Write recovery needs the entire

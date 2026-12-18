@@ -114,11 +114,12 @@ func earlier(a, b time.Time) time.Time {
 // recordRetry runs before releasing the pass so direct priority changes
 // and background passes update the same deadlines in completion order.
 func (s *Scheduler) recordRetry(err error) {
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// A new rate limit supplies its own deadline. Failures during an
 	// existing hold still need a separate pass retry.
-	wait := s.tagHold.Sub(s.now())
+	wait := s.tagHold.Sub(now)
 	newHold := s.tagRetry.IsZero() && wait > 0
 	if newHold {
 		s.tagRetry = time.Now().Add(wait)

@@ -305,7 +305,12 @@ func assignedRow(names map[string]string, printerID string) Row {
 
 // PlanCache stores the latest published plan.
 type PlanCache struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	planData
+}
+
+// planData is protected by the owning cache or scheduler mutex.
+type planData struct {
 	plan     *Plan
 	listener func(*Plan)
 }
@@ -313,16 +318,17 @@ type PlanCache struct {
 // Publish stores a deep copy of the plan, then calls the listener with a separate clone.
 // The listener runs after the cache mutex is released. A nil listener is not called.
 func (c *PlanCache) Publish(plan Plan) {
-	if listener, notify := c.store(plan); listener != nil {
+	c.mu.Lock()
+	listener, notify := c.store(plan)
+	c.mu.Unlock()
+	if listener != nil {
 		listener(notify)
 	}
 }
 
 // store saves plan and returns the listener to call after the caller releases its own locks.
 // A nil listener means there is nothing to call.
-func (c *PlanCache) store(plan Plan) (func(*Plan), *Plan) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *planData) store(plan Plan) (func(*Plan), *Plan) {
 	copied := clonePlan(plan)
 	c.plan = &copied
 	if c.listener == nil {
@@ -346,6 +352,10 @@ func (c *PlanCache) SetListener(listener func(*Plan)) {
 func (c *PlanCache) Snapshot() *Plan {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.snapshot()
+}
+
+func (c *planData) snapshot() *Plan {
 	if c.plan == nil {
 		return nil
 	}

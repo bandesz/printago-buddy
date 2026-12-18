@@ -434,3 +434,36 @@ func TestFilamentStopsOnDisconnect(t *testing.T) {
 		t.Fatalf("got %d writes", len(d.updateTagsCalls))
 	}
 }
+
+type editingClient struct {
+	*mockClient
+	store *printago.Store
+}
+
+func (c *editingClient) UpdatePrinterTags(ctx context.Context, id string, tags []string) error {
+	if len(c.updateTagsCalls) == 0 {
+		other := "a"
+		if id == "a" {
+			other = "b"
+		}
+		if err := c.store.Apply("stores/store-1/entities/printers", []byte(`{"action":"UPDATE","entityType":"printers","entities":{"`+other+`":{"id":"`+other+`","tags":["operator","filament_old"]}}}`)); err != nil {
+			return err
+		}
+	}
+	return c.mockClient.UpdatePrinterTags(ctx, id, tags)
+}
+func TestFilamentStopsOnOperatorEdit(t *testing.T) {
+	c := &editingClient{mockClient: &mockClient{printers: []printago.Printer{{ID: "a", Tags: []string{"filament_old"}}, {ID: "b", Tags: []string{"filament_old"}}}}}
+	c.store = printago.NewStore(c)
+	c.store.Connected(t.Context())
+	job := jobs.NewFilamentTaggerJob(c.store)
+	job.Run()
+	if len(c.updateTagsCalls) != 1 {
+		t.Fatalf("stale writes %v", c.updateTagsCalls)
+	}
+	job.Run()
+	job.Run()
+	if calls := c.updateTagsCalls; len(calls) != 2 || len(calls[1].tags) != 1 || calls[1].tags[0] != "operator" {
+		t.Fatalf("writes %v", calls)
+	}
+}
