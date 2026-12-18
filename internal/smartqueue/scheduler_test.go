@@ -2308,6 +2308,74 @@ func TestNewJobChangesAssignment(t *testing.T) {
 	})
 }
 
+func assertRetryFlags(t *testing.T, logs string, want []bool) {
+	t.Helper()
+	var retries []bool
+	for line := range strings.Lines(logs) {
+		if strings.Contains(line, "printago: request") {
+			retries = append(retries, strings.Contains(line, "retry=true"))
+		}
+	}
+	if !slices.Equal(retries, want) {
+		t.Fatalf("retry flags %v, want %v\n%s", retries, want, logs)
+	}
+}
+
+type loggedPatchAPI struct {
+	*enableAPI
+	client *printago.Client
+}
+
+func (a loggedPatchAPI) UpdateStoreSettings(ctx context.Context, update printago.StoreSettingsUpdate) error {
+	return a.client.UpdateStoreSettings(ctx, update)
+}
+
+func (a loggedPatchAPI) SetPrintJobUserTags(ctx context.Context, ids, add, remove []string) error {
+	return a.client.SetPrintJobUserTags(ctx, ids, add, remove)
+}
+
+func TestPatchRequestRetryLog(t *testing.T) {
+	for _, scenario := range []string{"pause", "restore", "split"} {
+		t.Run(scenario, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(old)
+
+			attempt := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt++
+				if scenario == "split" && attempt <= 2 {
+					w.WriteHeader(http.StatusConflict)
+				} else if attempt == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+			env := newEnableEnv(t)
+			api := loggedPatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
+			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+			want := []bool{false, true}
+			if scenario == "pause" {
+				want = append(want, false) // The following tag write is new.
+			}
+			if scenario == "split" {
+				env.api.jobs = []printago.PrintJob{holdJob("a", time.Hour), holdJob("b", time.Hour), holdJob("c", time.Hour), holdJob("d", time.Hour)}
+				want = []bool{false, true, true, true, true}
+			} else {
+				saveSchedulerState(t, env.path, smartqueue.State{Enabled: scenario == "pause", HasMergingSnapshot: true})
+				if err := sched.Poll(t.Context()); err == nil {
+					t.Fatal("expected failed settings patch")
+				}
+			}
+			if err := sched.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertRetryFlags(t, logs.String(), want)
+		})
+	}
+}
+
 type loggedDispatchAPI struct {
 	*enableAPI
 	client *printago.Client
@@ -2359,19 +2427,11 @@ func TestDispatchRequestRetryLog(t *testing.T) {
 			if err := sched.Poll(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			var retries []bool
-			for line := range strings.Lines(logs.String()) {
-				if strings.Contains(line, "printago: request") {
-					retries = append(retries, strings.Contains(line, "retry=true"))
-				}
-			}
 			want := []bool{false, false, true}
 			if scenario == "tag retry" {
 				want = []bool{false, true, false, true}
 			}
-			if !slices.Equal(retries, want) {
-				t.Fatalf("retry flags %v, want %v\n%s", retries, want, logs.String())
-			}
+			assertRetryFlags(t, logs.String(), want)
 		})
 	}
 }

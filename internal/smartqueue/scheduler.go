@@ -46,6 +46,7 @@ type Scheduler struct {
 	settingsBusy    bool
 	settingsReady   chan struct{}
 	settingsPending bool
+	failedPatchGen  *uint64 // Accessed only while owning the settings call.
 	applyPending    bool
 	dispatchPending bool
 	hasSig          bool
@@ -848,9 +849,17 @@ func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update print
 	if s.ended(gen) {
 		return nil
 	}
+	if s.failedPatchGen != nil && *s.failedPatchGen == gen {
+		ctx = printago.WithRetry(ctx)
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
-	return s.client.UpdateStoreSettings(callCtx, update)
+	err := s.client.UpdateStoreSettings(callCtx, update)
+	s.failedPatchGen = nil
+	if err != nil {
+		s.failedPatchGen = &gen
+	}
+	return err
 }
 
 func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) (error, bool, error) {
@@ -993,6 +1002,7 @@ func (s *Scheduler) writeUserTags(ctx context.Context, gen uint64, ids, add, rem
 	err := s.client.SetPrintJobUserTags(callCtx, ids, add, remove)
 	cancel()
 	if batchConflict(err) && len(ids) > 1 {
+		ctx = printago.WithRetry(ctx)
 		mid := len(ids) / 2
 		if splitErr := s.writeUserTags(ctx, gen, ids[:mid], add, remove, outcome); splitErr != nil {
 			return splitErr
