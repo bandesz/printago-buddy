@@ -63,7 +63,10 @@ type printerCard struct {
 type readyConfirmKey struct{}
 
 type printersView struct {
-	HTML string
+	banner string
+	cards  []printerCard
+	stats  map[string]realtime.PrinterStat
+	HTML   string
 	// commit is set when this view may replace the hub's printers view.
 	commit bool
 	// NextPrinter is the sidebar badge. NextPrinterKnown is false when this
@@ -355,11 +358,7 @@ func (s *Server) setChamberHold(id, state string) {
 // chamberOn is the chamber checkbox. A hold wins until a later stat reports
 // the same on or off. printerStats is read before chamberMu is taken, and a
 // sample at or before the hold's sequence does not clear the hold.
-func (s *Server) chamberOn(printerID string) bool {
-	var sampled realtime.PrinterStat
-	if s.printerStats != nil {
-		sampled = s.printerStats()[printerID]
-	}
+func (s *Server) chamberOn(printerID string, sampled realtime.PrinterStat) bool {
 	s.chamberMu.Lock()
 	defer s.chamberMu.Unlock()
 	hold, ok := s.chamberHold[printerID]
@@ -404,6 +403,11 @@ func (s *Server) finishPrinterPost(w http.ResponseWriter, r *http.Request, id, f
 
 func (s *Server) refreshPrinters() {
 	if s.hub == nil {
+		return
+	}
+	// Only snapshot clients have a cached presentation for local updates.
+	if _, ok := s.client.(interface{ Snapshot() printago.Snapshot }); ok {
+		s.hub.TelemetryChanged()
 		return
 	}
 	go func() { //nolint:gosec // G118: request context is already done; a child stores a false load error and drops open sockets
@@ -495,16 +499,15 @@ func (s *Server) printersSuccess(ctx context.Context, p *presentation) printersV
 		banner = plan.Err
 	}
 
+	stats := s.printerStatMap()
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
-		var next *printago.PrintJob
-		if job, ok := p.next[printer.ID]; ok {
-			next = &job
-		}
-		cards = append(cards, s.printerCard(p, printer, next))
+		cards = append(cards, printerCardFor(p, printer, stats[printer.ID]))
 	}
-	view := s.renderPrinterCards(banner, cards)
-	view.NextPrinter = NextPrinterAvailable(printers, active, s.printerStatMap())
+	view := s.renderPrinterCards(banner, cards, stats)
+	view.cards = cards
+	view.stats = stats
+	view.NextPrinter = NextPrinterAvailable(printers, active, stats)
 	view.NextPrinterKnown = true
 	if !s.keepSnapshot(ctx, observed, detached) {
 		return view
@@ -514,15 +517,15 @@ func (s *Server) printersSuccess(ctx context.Context, p *presentation) printersV
 }
 
 func (s *Server) printersBanner(banner string) printersView {
-	return s.renderPrinterCards(banner, nil)
+	return s.renderPrinterCards(banner, nil, nil)
 }
 
-func (s *Server) renderPrinterCards(banner string, cards []printerCard) printersView {
+func (s *Server) renderPrinterCards(banner string, cards []printerCard, stats map[string]realtime.PrinterStat) printersView {
 	for i := range cards {
-		cards[i].ChamberOn = s.chamberOn(cards[i].ID)
+		cards[i].ChamberOn = s.chamberOn(cards[i].ID, stats[cards[i].ID])
 	}
 	status, haSet := s.applyPlugStates(cards)
-	return printersView{HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
+	return printersView{banner: banner, HTML: s.renderPrintersTemplate("printers-live", printersLiveData{
 		Banner:   banner,
 		Printers: cards,
 		HA:       status,
@@ -551,7 +554,7 @@ func (s *Server) applyPlugStates(cards []printerCard) (status string, ok bool) {
 
 func (s *Server) printersKeptOrBanner(banner string) printersView {
 	if cards, ok := s.storedArticles(); ok {
-		return s.renderPrinterCards(banner, cards)
+		return s.renderPrinterCards(banner, cards, s.printerStatMap())
 	}
 	return s.printersBanner(banner)
 }
@@ -572,7 +575,7 @@ func (s *Server) printersJobFailure(ctx context.Context, printers []printago.Pri
 			cards[i].Temps = s.heaterLines(cards[i].ID)
 		}
 	}
-	view := s.renderPrinterCards(banner, cards)
+	view := s.renderPrinterCards(banner, cards, s.printerStatMap())
 	if !s.keepSnapshot(ctx, observed, false) {
 		return view
 	}
@@ -649,12 +652,15 @@ func degradedPrinterCards(printers []printago.Printer) []printerCard {
 	return cards
 }
 
-func (s *Server) printerCard(p *presentation, printer printago.Printer, next *printago.PrintJob) printerCard {
+func printerCardFor(p *presentation, printer printago.Printer, stat realtime.PrinterStat) printerCard {
+	var next *printago.PrintJob
+	if job, ok := p.next[printer.ID]; ok {
+		next = &job
+	}
 	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady, SmartQueueOn: p.plan != nil && p.plan.Enabled}
-	card.Temps = s.heaterLines(printer.ID)
+	card.Temps = FormatHeaters(stat.Heaters)
 	current := CurrentJob(printer, p.active)
 	card.Status = Classify(printer.IsOnline, current, next)
-	stat := s.printerStat(printer.ID)
 	activity := ""
 	if current == nil {
 		activity = PrinterActivity(stat.State)
@@ -688,7 +694,9 @@ func (s *Server) printerCard(p *presentation, printer printago.Printer, next *pr
 		switch card.Status {
 		case "running":
 			card.ShowPlaceholder = true
-			card.Progress, card.TimeLeft = runningProgress(s.printStat(printer.ID, current.ID))
+			if current.ID != "" && stat.PrintJobID == current.ID {
+				card.Progress, card.TimeLeft = runningProgress(stat)
+			}
 		case "error":
 			card.Overlay = ErrorOverlay(current)
 		}
@@ -708,7 +716,7 @@ func panelJobName(job *printago.PrintJob) string {
 }
 
 // heaterLines reads heaters for this printer even when the stat's print job
-// id is a different job. printStat drops that stat.
+// id is a different job.
 func (s *Server) heaterLines(printerID string) []string {
 	if s.printerStats == nil {
 		return nil
@@ -721,26 +729,6 @@ func (s *Server) printerStatMap() map[string]realtime.PrinterStat {
 		return nil
 	}
 	return s.printerStats()
-}
-
-// printerStat returns the latest printer-stats sample for this printer.
-func (s *Server) printerStat(printerID string) realtime.PrinterStat {
-	if s.printerStats == nil {
-		return realtime.PrinterStat{}
-	}
-	return s.printerStats()[printerID]
-}
-
-// printStat returns the live printer-stats sample when it belongs to this job.
-func (s *Server) printStat(printerID, jobID string) realtime.PrinterStat {
-	if jobID == "" {
-		return realtime.PrinterStat{}
-	}
-	stat := s.printerStat(printerID)
-	if stat.PrintJobID != jobID {
-		return realtime.PrinterStat{}
-	}
-	return stat
 }
 
 func localJobName(task string) string {

@@ -43,15 +43,10 @@ func main() {
 	}
 	webSrv.SetPrinterStats(session.PrinterStats)
 	hub := web.NewHub(webSrv)
-	session.SetPrintProgressNotify(func() {
-		hub.Refresh(schedCtx)
-	})
+	session.SetPrintProgressNotify(hub.TelemetryChanged)
 	scheduler.SetPlanListener(hub.PlanListener())
-	client.SetOnChange(func() {
-		hub.Refresh(schedCtx)
-	})
 	var workers sync.WaitGroup
-	if ha := startHomeAssistant(cfg.HomeAssistantURL, cfg.HomeAssistantToken, webSrv.SetPlugs, func() { hub.Refresh(schedCtx) }); ha != nil {
+	if ha := startHomeAssistant(cfg.HomeAssistantURL, cfg.HomeAssistantToken, webSrv.SetPlugs, hub.TelemetryChanged); ha != nil {
 		workers.Go(func() {
 			_ = ha.Run(schedCtx)
 		})

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -2663,4 +2664,115 @@ func TestHubReadsHealthOutsideLock(t *testing.T) {
 	if client.dataStatus != "Synchronizing data" {
 		t.Fatalf("opening status = %q", client.dataStatus)
 	}
+}
+
+func TestTelemetryUpdatesOnlyAffectedArticle(t *testing.T) {
+	api := richViewClient()
+	api.printers[1].IsOnline = true
+	store := &trafficStore{Store: printago.NewStore(api)}
+	store.Connected(t.Context())
+	srv := newSwitchServer(t, store, &stubScheduler{})
+	plugs := &fakePlugs{status: "up", states: map[string]string{"switch.alpha_plug": "on"}}
+	srv.SetPlugs(plugs)
+	stat := realtime.PrinterStat{State: "idle"}
+	srv.SetPrinterStats(func() map[string]realtime.PrinterStat { return map[string]realtime.PrinterStat{"p-alpha": stat} })
+	h := NewHub(srv)
+	h.Refresh(t.Context())
+	queue, printers := &liveConn{page: "queue", writing: true}, &liveConn{page: "printers", writing: true}
+	h.clients[queue], h.clients[printers] = struct{}{}, struct{}{}
+	before, calls := h.view, len(api.callList())
+	store.calls = 0
+	check := func(want string, badge bool) {
+		t.Helper()
+		h.refreshTelemetry(t.Context())
+		if store.calls != 0 || h.view != before || len(api.callList()) != calls {
+			t.Error("telemetry rebuilt queue or requested Printago data")
+		}
+		n := 0
+		if badge {
+			n = 1
+		}
+		if len(queue.pending) != n || badge && (queue.pending[0].Type != "next-printer" || !strings.Contains(queue.pending[0].Text, "13 minutes")) {
+			t.Fatalf("queue frames %v", queue.pending)
+		}
+		if len(printers.pending) != 1+n || printers.pending[0].ID != "p-alpha" || printers.pending[0].Before != "p-zulu" || !strings.Contains(printers.pending[0].HTML, want) || !strings.Contains(h.printers.HTML, printers.pending[0].HTML) {
+			t.Fatalf("wanted %s in updated article and snapshot, got %v", want, printers.pending)
+		}
+		queue.pending, printers.pending = nil, nil
+	}
+	minutes, percent, temp := 13.0, 22.0, 63.0
+	stat = realtime.PrinterStat{State: "printing", PrintMinutesLeft: &minutes, PrintPercent: &percent}
+	check("22%", true)
+	stat.Heaters = []realtime.Heater{{Kind: "bed", Current: &temp}}
+	check("Bed 63", false)
+	stat.ChamberLight = "on"
+	check(" checked", false)
+	plugs.states["switch.alpha_plug"] = "off"
+	check(`data-state="off"`, false)
+}
+
+func TestTelemetryDuringCollectionRefresh(t *testing.T) {
+	api := richViewClient()
+	api.printers[1].IsOnline = true
+	store := printago.NewStore(api)
+	store.Connected(t.Context())
+	srv := newSwitchServer(t, store, &stubScheduler{})
+	stat := realtime.PrinterStat{State: "idle"}
+	srv.SetPrinterStats(func() map[string]realtime.PrinterStat { return map[string]realtime.PrinterStat{"p-alpha": stat} })
+	h := NewHub(srv)
+	h.Refresh(t.Context())
+	// Interleave an update after both views have rendered but before commit.
+	updated := false
+	srv.SetDataStatus(func() string {
+		if !updated {
+			updated = true
+			minutes, percent := 14.0, 33.0
+			stat = realtime.PrinterStat{State: "printing", PrintMinutesLeft: &minutes, PrintPercent: &percent}
+			h.refreshTelemetry(t.Context())
+		}
+		return ""
+	})
+	api.printers[1].Name = "Renamed"
+	store.Connected(t.Context())
+	h.Refresh(t.Context())
+	opening := &liveConn{page: "printers"}
+	h.openClient(opening)
+	snap := opening.pending[0]
+	if !strings.Contains(snap.HTML, "Renamed") || !strings.Contains(snap.HTML, "33%") || snap.NextPrinter == nil || !strings.Contains(*snap.NextPrinter, "14 minutes") {
+		t.Fatal("opening snapshot lost a collection or progress update")
+	}
+}
+
+func TestHubCoalescesTelemetryAndRoutesStoreChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := richViewClient()
+		api.printers[1].IsOnline = true
+		store := &trafficStore{Store: printago.NewStore(api)}
+		go store.Run(t.Context())
+		store.Connected(t.Context())
+		srv := newSwitchServer(t, store, &stubScheduler{})
+		reads := 0
+		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
+			reads++
+			return nil
+		})
+		h := NewHub(srv)
+		h.Refresh(t.Context())
+		store.calls, reads = 0, 0
+		for range 100 {
+			h.TelemetryChanged()
+		}
+		go h.Start(t.Context())
+		synctest.Wait()
+		if reads != 1 || store.calls != 0 {
+			t.Fatalf("stat reads %d, collection snapshots %d", reads, store.calls)
+		}
+		if err := store.Apply("stores/store-1/entities/printers", []byte(`{"action":"UPDATE","entityType":"printers","entities":{"p-alpha":{"id":"p-alpha","name":"Renamed"}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if store.calls == 0 || !strings.Contains(h.printers.HTML, "Renamed") {
+			t.Fatal("printer collection change missed")
+		}
+	})
 }

@@ -227,7 +227,7 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	})
 	s.stats[stat.PrinterID] = stat
 	s.mu.Unlock()
-	if printProgressChanged(had, prev, stat) {
+	if stat.ProgressChanged(prev) {
 		s.schedulePrintProgressNotify()
 	} else if printerStatChanged(had, prev, stat) {
 		s.scheduleStatNotify()
@@ -255,16 +255,14 @@ func (s *Session) clearStats() {
 	s.mu.Unlock()
 }
 
-func printProgressChanged(had bool, prev, next PrinterStat) bool {
+// ProgressChanged compares the fields used for activity and countdowns.
+func (next PrinterStat) ProgressChanged(prev PrinterStat) bool {
 	if prev.State != next.State || prev.Offline() != next.Offline() {
 		return true
 	}
-	if !had {
-		return next.PrintPercent != nil || next.PrintMinutesLeft != nil || next.PrintJobID != ""
-	}
 	return !sameFloat(prev.PrintPercent, next.PrintPercent) ||
 		!sameFloat(prev.PrintMinutesLeft, next.PrintMinutesLeft) ||
-		prev.PrintJobID != next.PrintJobID
+		prev.PrintJobID != next.PrintJobID || prev.TaskName != next.TaskName
 }
 
 func sameFloat(a, b *float64) bool {

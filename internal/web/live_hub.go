@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,15 +24,17 @@ const (
 
 // Hub fans live queue and printers fragments out to open sockets.
 type Hub struct {
-	mu           sync.Mutex
-	server       *Server
-	pingEvery    time.Duration
-	writeTimeout time.Duration
-	wake         chan struct{}
-	clients      map[*liveConn]struct{}
-	view         *QueueView
-	printers     *printersLiveView
-	succeeded    bool
+	mu               sync.Mutex
+	server           *Server
+	pingEvery        time.Duration
+	writeTimeout     time.Duration
+	wake             chan struct{}
+	telemetry        chan struct{}
+	telemetryVersion uint64
+	clients          map[*liveConn]struct{}
+	view             *QueueView
+	printers         *printersLiveView
+	succeeded        bool
 	// printersSucceeded is set when a printers view is committed that is not a
 	// load failure. Opening a printers socket refreshes until that happens.
 	printersSucceeded bool
@@ -64,6 +67,8 @@ type liveConn struct {
 
 // printersLiveView is one rendered printers fragment, ready to compare.
 type printersLiveView struct {
+	source   *presentation
+	rendered printersView
 	Banner   string
 	Grid     bool
 	HTML     string
@@ -85,6 +90,7 @@ func NewHub(server *Server) *Hub {
 		pingEvery:    livePingInterval,
 		writeTimeout: liveWriteTimeout,
 		wake:         make(chan struct{}, 1),
+		telemetry:    make(chan struct{}, 1),
 		clients:      make(map[*liveConn]struct{}),
 	}
 	server.hub = h
@@ -116,12 +122,17 @@ func (h *Hub) SetWriteTimeout(d time.Duration) {
 // A printers view read before the latest successful confirm does not commit.
 // When both reads are canceled, Refresh broadcasts nothing.
 func (h *Hub) Refresh(ctx context.Context) {
+	h.refresh(ctx, true)
+}
+
+func (h *Hub) refresh(ctx context.Context, wait bool) {
 	if ctx.Err() != nil {
 		return
 	}
 	h.mu.Lock()
 	h.seq++
 	seq := h.seq
+	version := h.telemetryVersion
 	previous := h.view
 	h.mu.Unlock()
 
@@ -129,6 +140,7 @@ func (h *Hub) Refresh(ctx context.Context) {
 	next := h.server.buildQueueView(ctx, previous, p)
 	queueOK := ctx.Err() == nil
 
+retryPrinters:
 	var nextPrinters *printersLiveView
 	printersBadge := ""
 	printersBadgeKnown := false
@@ -137,6 +149,8 @@ func (h *Hub) Refresh(ctx context.Context) {
 		built := h.server.buildPrintersView(ctx, p)
 		if built.commit {
 			nextPrinters = parsePrintersLive(built.HTML)
+			nextPrinters.source = p
+			nextPrinters.rendered = built
 			printersOK = true
 			printersBadge = built.NextPrinter
 			printersBadgeKnown = built.NextPrinterKnown
@@ -149,6 +163,13 @@ func (h *Hub) Refresh(ctx context.Context) {
 	text := h.lockWithStatus()
 	commitQueue := queueOK && seq >= h.queueApplied
 	commitPrinters := printersOK && seq >= h.printersApplied
+	// A telemetry commit must not discard an in-flight collection change.
+	// Re-read only printer inputs if its samples were superseded.
+	if commitPrinters && p != nil && version != h.telemetryVersion {
+		version = h.telemetryVersion
+		h.mu.Unlock()
+		goto retryPrinters
+	}
 	if !commitQueue && !commitPrinters {
 		h.mu.Unlock()
 		return
@@ -171,7 +192,7 @@ func (h *Hub) Refresh(ctx context.Context) {
 		h.printersApplied = seq
 	}
 	var status []LiveMessage
-	if badge, known := nextPrinterFrame(commitPrinters, printersBadgeKnown, printersBadge, commitQueue, next); known {
+	if badge, known := nextPrinterFrame(commitPrinters, printersBadgeKnown, printersBadge, commitQueue && seq >= h.printersApplied && version == h.telemetryVersion, next); known {
 		if !h.nextPrinterKnown || badge != h.nextPrinter {
 			status = append(status, LiveMessage{Type: "next-printer", Text: badge})
 			h.nextPrinter = badge
@@ -186,7 +207,11 @@ func (h *Hub) Refresh(ctx context.Context) {
 	if ctx.Err() != nil {
 		broadcastCtx = context.WithoutCancel(ctx)
 	}
-	h.drop(h.writeClients(broadcastCtx, starters, timeout))
+	if wait {
+		h.drop(h.writeClients(broadcastCtx, starters, timeout))
+	} else {
+		h.startWriters(broadcastCtx, starters, timeout)
+	}
 }
 
 // nextPrinterFrame chooses the badge from the printers build when that build
@@ -215,7 +240,9 @@ func (h *Hub) PlanListener() func(*smartqueue.Plan) {
 // Health transitions can precede a new plan or any collection change.
 func (h *Hub) Start(ctx context.Context) {
 	var changes <-chan printago.Change
-	if store, ok := h.server.client.(*printago.Store); ok {
+	if store, ok := h.server.client.(interface {
+		SubscribeChanges() (<-chan printago.Change, func())
+	}); ok {
 		var unsubscribe func()
 		changes, unsubscribe = store.SubscribeChanges()
 		defer unsubscribe()
@@ -224,12 +251,13 @@ func (h *Hub) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case change := <-changes:
-			if change&printago.HealthChanged != 0 {
-				h.Refresh(ctx)
-			}
+		case <-changes:
+			// Every collection revision can invalidate assignments on both pages.
+			h.refresh(ctx, false)
+		case <-h.telemetry:
+			h.refreshTelemetry(ctx)
 		case <-h.wake:
-			h.Refresh(ctx)
+			h.refresh(ctx, false)
 		}
 	}
 }
@@ -385,6 +413,18 @@ func (h *Hub) enqueuePages(clients []*liveConn, queueMsgs, printerMsgs []LiveMes
 		}
 	}
 	return starters
+}
+
+// Background events must keep draining even if one socket stalls. Only
+// clients without a running writer appear in starters.
+func (h *Hub) startWriters(ctx context.Context, starters []*liveConn, timeout time.Duration) {
+	for _, client := range starters {
+		go func() {
+			if err := h.drain(ctx, client, timeout); err != nil {
+				h.drop([]*liveConn{client})
+			}
+		}()
+	}
 }
 
 // writeClients drains starters. Each starter has writing set. h.mu is not held.
@@ -715,4 +755,91 @@ func headerHasToken(header http.Header, key, token string) bool {
 		}
 	}
 	return false
+}
+
+// TelemetryChanged coalesces progress, heater, light and plug notifications.
+func (h *Hub) TelemetryChanged() {
+	select {
+	case h.telemetry <- struct{}{}:
+	default:
+	}
+}
+
+// Reuse the exact collection/plan pair behind the published articles. If a
+// full refresh won the race, resample against its new printer order.
+func (h *Hub) refreshTelemetry(ctx context.Context) {
+	for ctx.Err() == nil {
+		h.mu.Lock()
+		base := h.printers
+		if base == nil || base.source == nil {
+			// Fence a first snapshot that may already have sampled telemetry.
+			h.telemetryVersion++
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+		next := h.server.updateTelemetry(base)
+		h.mu.Lock()
+		if h.printers != base {
+			h.mu.Unlock()
+			continue
+		}
+		h.telemetryVersion++
+		h.printers = next
+		var badge []LiveMessage
+		if next.rendered.NextPrinter != h.nextPrinter {
+			h.nextPrinter = next.rendered.NextPrinter
+			badge = []LiveMessage{{Type: "next-printer", Text: h.nextPrinter}}
+		}
+		frames := append(printersDiff(base, next), badge...)
+		var starters []*liveConn
+		for client := range h.clients {
+			msgs := badge
+			if client.page == "printers" {
+				msgs = frames
+			}
+			starters = append(starters, h.enqueue([]*liveConn{client}, msgs)...)
+		}
+		timeout := h.writeTimeout
+		h.mu.Unlock()
+		h.startWriters(ctx, starters, timeout)
+		return
+	}
+}
+
+func (s *Server) updateTelemetry(base *printersLiveView) *printersLiveView {
+	p := base.source
+	next := *base
+	next.Articles = slices.Clone(base.Articles)
+	cards := slices.Clone(base.rendered.cards)
+	stats := s.printerStatMap()
+	ha, _ := s.applyPlugStates(cards)
+	progress := false
+	for i, printer := range p.printers {
+		stat := stats[printer.ID]
+		old := base.rendered.cards[i]
+		chamber := s.chamberOn(printer.ID, stat)
+		changed := stat.ProgressChanged(base.rendered.stats[printer.ID])
+		progress = progress || changed
+		if !changed && old.ChamberOn == chamber && old.PlugState == cards[i].PlugState && slices.Equal(old.Temps, FormatHeaters(stat.Heaters)) {
+			continue
+		}
+		card := printerCardFor(p, printer, stat)
+		card.Plug, card.PlugState, card.ChamberOn = cards[i].Plug, cards[i].PlugState, chamber
+		cards[i] = card
+		html := s.renderPrintersTemplate("printer-article", card)
+		next.HTML = strings.Replace(next.HTML, next.Articles[i].HTML, html, 1)
+		next.Articles[i].HTML = html
+	}
+	if ha != base.HA {
+		next.HTML = s.renderPrintersTemplate("printers-live", printersLiveData{Banner: base.rendered.banner, Printers: cards, HA: ha, HASet: true})
+		next.HA = ha
+	}
+	if progress {
+		next.rendered.NextPrinter = NextPrinterAvailable(p.printers, p.active, stats)
+	}
+	next.rendered.HTML = next.HTML
+	next.rendered.cards = cards
+	next.rendered.stats = stats
+	return &next
 }

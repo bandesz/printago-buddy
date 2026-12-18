@@ -292,7 +292,15 @@
 {{if .Printers}}
 <div id="printers">
 {{range .Printers}}
-{{if eq .Status "running"}}
+{{template "printer-article" .}}
+{{end}}
+</div>
+{{else if not .Banner}}
+<p id="printers-empty" class="empty">No printers.</p>
+{{end}}
+</div>{{end}}
+
+{{define "printer-article"}}{{if eq .Status "running"}}
 <article class="printer status-running" id="printer-{{.ID}}" data-status="running">
 {{template "printer-head" .}}
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder{{if .LocalPrint}} local-print-name{{end}}">{{if .LocalPrint}}{{.JobName}}{{end}}</div>{{end}}
@@ -328,8 +336,3 @@
 <article class="printer" id="printer-{{.ID}}">{{template "printer-head" .}}{{template "panel-fragment" .}}</article>
 {{end}}
 {{end}}
-</div>
-{{else if not .Banner}}
-<p id="printers-empty" class="empty">No printers.</p>
-{{end}}
-</div>{{end}}
