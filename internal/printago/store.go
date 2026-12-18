@@ -59,6 +59,7 @@ type readStamp struct {
 
 // Store holds rows applied from entity messages.
 type Store struct {
+	jobReads      map[*jobRead]struct{}
 	jobs          map[string]PrintJob
 	activeJobs    map[string]PrintJob
 	telemetry     map[string]PrintTelemetry
@@ -122,6 +123,7 @@ type entityMessage struct {
 // That opening pause does not record a broker drop.
 func NewStore(inner ClientInterface) *Store {
 	s := &Store{
+		jobReads:      make(map[*jobRead]struct{}),
 		jobs:          map[string]PrintJob{},
 		activeJobs:    map[string]PrintJob{},
 		telemetry:     map[string]PrintTelemetry{},
@@ -235,8 +237,7 @@ func (s *Store) GetPrintJobs(context.Context) ([]PrintJob, error) {
 	return sortedPrintJobCopies(s.jobs), nil
 }
 
-// GetPrintJob returns the active row when that id is active, otherwise the
-// pending row. A miss returns an error and does not call REST.
+// GetPrintJob returns the indexed pending or active row. A miss returns an error and does not call REST.
 func (s *Store) GetPrintJob(_ context.Context, id string) (PrintJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -300,8 +301,7 @@ func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
 		return err
 	}
 	s.mu.Lock()
-	delete(s.jobs, jobID)
-	s.dropActiveJob(jobID)
+	s.transitionJob(jobID, PrintJob{})
 	s.mu.Unlock()
 	return nil
 }
@@ -340,7 +340,8 @@ func (s *Store) holdActiveStatus(jobID, status string) {
 		return
 	}
 	job.Status = status
-	s.activeJobs[jobID] = job
+	delete(s.jobStatusHold, jobID)
+	s.transitionJob(jobID, job)
 	s.jobStatusHold[jobID] = status
 }
 
@@ -531,6 +532,7 @@ func (s *Store) Connected(ctx context.Context) {
 	s.connection, s.cancelConnection = context.WithCancel(ctx)
 	s.generation++
 	gen := s.generation
+	read := s.trackJobs()
 	s.signal()
 	s.mu.Unlock()
 
@@ -558,6 +560,7 @@ func (s *Store) Connected(ctx context.Context) {
 	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
 
 	s.mu.Lock()
+	delete(s.jobReads, read)
 	if s.generation != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
@@ -584,13 +587,13 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	s.rememberRead(materialVariantsEntity, variantsErr)
 	if jobsErr == nil {
-		s.jobs = indexByID(jobs, func(row PrintJob) string { return row.ID })
+		s.replaceJobs(printJobsEntity, jobs, read)
 		s.restAt[printJobsEntity] = now
 		s.partBuildAt = now
 	}
 	s.rememberRead(printJobsEntity, jobsErr)
 	if activeErr == nil {
-		s.activeJobs = s.applyActiveHolds(mergeJobMap(s.activeJobs, activeJobs, map[string]struct{}{}), nil)
+		s.replaceJobs(activePrintJobsEntity, activeJobs, read)
 		s.restAt[activePrintJobsEntity] = now
 		s.activeKnown = true
 	}
@@ -621,11 +624,13 @@ func (s *Store) Connected(ctx context.Context) {
 // that id. Any other error keeps the previous active map and clock.
 // It does not call GetPrintJobTelemetry.
 func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
-	stamp, printers := s.beginActiveRead()
+	s.mu.Lock()
+	read, printers := s.trackJobs(), s.printerList()
+	s.mu.Unlock()
 	jobs, err := s.readActivePrintJobs(ctx, printers)
 	s.mu.Lock()
-	touched := s.takeTouched(activePrintJobsEntity)
-	if s.staleRead(stamp) {
+	delete(s.jobReads, read)
+	if s.staleRead(read.stamp) {
 		s.mu.Unlock()
 		return
 	}
@@ -634,21 +639,12 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	s.activeJobs = s.applyActiveHolds(mergeJobMap(s.activeJobs, jobs, touched), touched)
+	s.replaceJobs(activePrintJobsEntity, jobs, read)
 	s.restAt[activePrintJobsEntity] = s.now()
 	s.activeKnown = true
 	s.rememberRead(activePrintJobsEntity, nil)
 	s.mu.Unlock()
 	s.changed()
-}
-
-// beginActiveRead opens the active-job touch window and copies the printers
-// whose printingJobId values this refresh will fill. The caller does not hold s.mu.
-func (s *Store) beginActiveRead() (readStamp, []Printer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.touched[activePrintJobsEntity] = map[string]struct{}{}
-	return readStamp{generation: s.generation, epoch: s.epoch}, s.printerList()
 }
 
 func (s *Store) storedPrinters() []Printer {
@@ -739,11 +735,13 @@ func isMissingPrintJob(err error) bool {
 // RefreshPrintJobs reads print jobs outside the lock and merges them.
 // Job ids applied while the read is in flight keep their MQTT fields.
 func (s *Store) RefreshPrintJobs(ctx context.Context) {
-	stamp := s.beginTouch(printJobsEntity)
+	s.mu.Lock()
+	read := s.trackJobs()
+	s.mu.Unlock()
 	jobs, err := s.inner.GetPrintJobs(ctx)
 	s.mu.Lock()
-	touched := s.takeTouched(printJobsEntity)
-	if s.staleRead(stamp) {
+	delete(s.jobReads, read)
+	if s.staleRead(read.stamp) {
 		s.mu.Unlock()
 		return
 	}
@@ -752,7 +750,7 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	s.mergePrintJobs(jobs, touched)
+	s.replaceJobs(printJobsEntity, jobs, read)
 	now := s.now()
 	s.restAt[printJobsEntity] = now
 	s.partBuildAt = now
@@ -883,39 +881,39 @@ func (s *Store) noteCollectionTouched(collection string) {
 	s.noteTouched(collection, "*")
 }
 
-// mergePrintJobs replaces jobs that were not applied during the fetch.
-// A touched id keeps the stored job and copies partBuild and the thumbnail
-// URIs from the REST job, including when those REST values are nil.
-// Active rows are left in place.
-func (s *Store) mergePrintJobs(jobs []PrintJob, touched map[string]struct{}) {
-	s.jobs = mergeJobMap(s.jobs, jobs, touched)
+// Each in-flight job read tracks both indexes, including deletions of absent IDs.
+type jobRead struct {
+	stamp   readStamp
+	touched map[string]bool
 }
 
-// mergeJobMap keeps a touched id's stored row, copies partBuild and the
-// thumbnail URIs from REST onto that row, replaces every other returned id,
-// and drops an id that is in neither set.
-func mergeJobMap(stored map[string]PrintJob, jobs []PrintJob, touched map[string]struct{}) map[string]PrintJob {
-	next := make(map[string]PrintJob, len(jobs)+len(touched))
-	for id, job := range stored {
-		if _, ok := touched[id]; ok {
-			next[id] = job
+func (s *Store) trackJobs() *jobRead {
+	read := &jobRead{stamp: readStamp{s.generation, s.epoch}, touched: make(map[string]bool)}
+	s.jobReads[read] = struct{}{}
+	return read
+}
+
+func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
+	index := s.jobs
+	if collection == activePrintJobsEntity {
+		index = s.activeJobs
+	}
+	next := indexByID(rows, func(job PrintJob) string { return job.ID })
+	for id := range index {
+		if _, ok := next[id]; !ok && !read.touched[id] {
+			s.transitionJob(id, PrintJob{})
 		}
 	}
-	for _, job := range jobs {
-		if _, ok := touched[job.ID]; !ok {
-			next[job.ID] = job
+	for id, job := range next {
+		if read.touched[id] {
 			continue
 		}
-		kept, exists := stored[job.ID]
-		if !exists {
-			continue
+		// GetPrintJobs is already scoped to pending jobs.
+		if job.Status == "" && collection == printJobsEntity {
+			job.Status = "pending"
 		}
-		kept.PartBuild = job.PartBuild
-		kept.BuildThumbnailURI = job.BuildThumbnailURI
-		kept.ThumbnailURI = job.ThumbnailURI
-		next[job.ID] = kept
+		s.transitionJob(id, s.applyJobStatusHold(id, job))
 	}
-	return next
 }
 
 func (s *Store) pauseAutomation() {
@@ -1477,144 +1475,113 @@ func (s *Store) upsertPrintJobs(msg entityMessage) (bool, error) {
 	return changed, nil
 }
 
+func (s *Store) indexedJob(id string) (PrintJob, bool) {
+	job, ok := s.jobs[id]
+	if !ok {
+		job, ok = s.activeJobs[id]
+	}
+	return job, ok
+}
+
+// transitionJob is the sole membership writer. An empty job removes the ID.
+func (s *Store) transitionJob(id string, job PrintJob) {
+	for read := range s.jobReads {
+		read.touched[id] = true
+	}
+	delete(s.jobs, id)
+	delete(s.activeJobs, id)
+	job.ID = id
+	if !job.Hidden && activePrintJobStatus(job.Status) {
+		if job.Status == "failed" || job.Status == "sending-to-printer" {
+			delete(s.jobStatusHold, id)
+		}
+		s.activeJobs[id] = copyPrintJob(job)
+		s.activeKnown = true
+		return
+	}
+	delete(s.jobStatusHold, id)
+	if !job.Hidden && job.Status == "pending" {
+		s.jobs[id] = copyPrintJob(job)
+	}
+}
+
+func (s *Store) eventJob(id string, job PrintJob) {
+	_, active := s.activeJobs[id]
+	s.transitionJob(id, job)
+	if _, nowActive := s.activeJobs[id]; active || nowActive {
+		s.touch(activePrintJobsEntity)
+	}
+}
+
 func (s *Store) replacePrintJob(id string, raw json.RawMessage) error {
 	keys, job, err := decodePrintJob(id, raw)
 	if err != nil {
 		return err
 	}
-	if prev, ok := s.jobs[id]; ok {
+	if prev, ok := s.indexedJob(id); ok {
 		keepAbsentPrintJobFields(&job, keys, &prev)
+		if _, present := keys["status"]; !present {
+			job.Status = prev.Status
+		}
+	} else if _, present := keys["status"]; !present {
+		return s.recoverJob(id)
 	}
-	s.jobs[id] = job
-	s.noteTouched(printJobsEntity, id)
-	s.applyActiveFromEntity(id, job, keys)
+	if _, present := keys["status"]; present {
+		job = s.applyJobStatusHold(id, job)
+	}
+	s.eventJob(id, job)
 	return nil
 }
 
 func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, error) {
-	wrote, err := s.mergePendingPrintJob(id, fields)
-	if err != nil {
-		return false, err
-	}
-	activeWrote, err := s.mergeActivePrintJob(id, fields)
-	if err != nil {
-		return false, err
-	}
-	return wrote || activeWrote, nil
-}
-
-func (s *Store) mergePendingPrintJob(id string, fields map[string]fieldChange) (bool, error) {
-	prev, ok := s.jobs[id]
+	prev, ok := s.indexedJob(id)
 	if !ok {
-		return false, nil
+		return false, s.recoverJob(id)
 	}
-	stored, err := json.Marshal(prev)
+	job, err := mergeRow(prev, id, fields)
 	if err != nil {
 		return false, err
 	}
-	var obj map[string]json.RawMessage
-	if err = json.Unmarshal(stored, &obj); err != nil {
-		return false, err
+	if _, present := fields["status"]; present {
+		job = s.applyJobStatusHold(id, job)
 	}
-	changed := make(map[string]json.RawMessage, len(fields))
-	for name, field := range fields {
-		obj[name] = field.New
-		changed[name] = field.New
-	}
-	merged, err := json.Marshal(obj)
-	if err != nil {
-		return false, err
-	}
-	var job PrintJob
-	if err = json.Unmarshal(merged, &job); err != nil {
-		return false, fmt.Errorf("print job %s: %w", id, err)
-	}
-	keepAbsentPrintJobFields(&job, changed, &prev)
-	s.jobs[id] = job
-	s.noteTouched(printJobsEntity, id)
+	s.eventJob(id, job)
 	return true, nil
 }
 
-func (s *Store) mergeActivePrintJob(id string, fields map[string]fieldChange) (bool, error) {
-	_, hasStatus := fields["status"]
-	prev, inActive := s.activeJobs[id]
-	if hasStatus {
-		if inActive {
-			job, err := mergeRow[PrintJob](prev, id, fields)
-			if err != nil {
-				return false, err
-			}
-			keepAbsentPrintJobFields(&job, fieldNews(fields), &prev)
-			if !activePrintJobStatus(job.Status) {
-				s.dropActiveJob(id)
-				s.noteActive(id)
-				return true, nil
-			}
-			s.putActiveJob(id, job)
-			s.activeKnown = true
-			s.noteActive(id)
-			return true, nil
-		}
-		pending, ok := s.jobs[id]
-		if !ok || !activePrintJobStatus(pending.Status) {
-			delete(s.jobStatusHold, id)
-			return false, nil
-		}
-		s.putActiveJob(id, pending)
-		s.activeKnown = true
-		s.noteActive(id)
-		return true, nil
+// A changes-only event cannot establish membership on its own. Fetch the
+// current row without holding the store lock and discard superseded results.
+func (s *Store) recoverJob(id string) error {
+	if s.inner == nil {
+		return nil
 	}
-	if !inActive {
-		return false, nil
+	// Protect this unknown ID from older list responses even on a 404.
+	s.transitionJob(id, PrintJob{})
+	parent := s.connection
+	if parent == nil {
+		parent = context.Background()
 	}
-	job, err := mergeRow[PrintJob](prev, id, fields)
+	ctx, cancel := context.WithTimeout(parent, pendingReadTimeout)
+	defer cancel()
+	read := s.trackJobs()
+	s.mu.Unlock()
+	job, err := s.inner.GetPrintJob(ctx, id)
+	s.mu.Lock()
+	delete(s.jobReads, read)
+	if s.staleRead(read.stamp) {
+		return context.Canceled
+	}
+	if read.touched[id] || isMissingPrintJob(err) {
+		return nil
+	}
 	if err != nil {
-		return false, err
+		return err
 	}
-	keepAbsentPrintJobFields(&job, fieldNews(fields), &prev)
-	s.activeJobs[id] = copyPrintJob(job)
-	s.noteActive(id)
-	return true, nil
-}
-
-// applyActiveFromEntity updates active membership from one entity replace.
-// The caller has already stored job in the pending map. The caller holds s.mu.
-func (s *Store) applyActiveFromEntity(id string, job PrintJob, keys map[string]json.RawMessage) {
-	if _, ok := keys["status"]; !ok {
-		if s.updateActiveIfMember(id, job, keys) {
-			s.noteActive(id)
-		}
-		return
+	if job.ID == id && job.Status != "" {
+		s.eventJob(id, job)
+		s.touch(printJobsEntity)
 	}
-	if !activePrintJobStatus(job.Status) {
-		if _, ok := s.activeJobs[id]; ok {
-			s.dropActiveJob(id)
-			s.noteActive(id)
-		} else {
-			delete(s.jobStatusHold, id)
-		}
-		return
-	}
-	if prev, ok := s.activeJobs[id]; ok {
-		keepAbsentPrintJobFields(&job, keys, &prev)
-	}
-	s.putActiveJob(id, job)
-	s.activeKnown = true
-	s.noteActive(id)
-}
-
-// updateActiveIfMember writes job onto an id that is already active.
-// Status stays as stored when the payload omits it. The caller holds s.mu.
-func (s *Store) updateActiveIfMember(id string, job PrintJob, keys map[string]json.RawMessage) bool {
-	prev, ok := s.activeJobs[id]
-	if !ok {
-		return false
-	}
-	keepAbsentPrintJobFields(&job, keys, &prev)
-	job.Status = prev.Status
-	s.activeJobs[id] = copyPrintJob(job)
-	return true
+	return nil
 }
 
 func activePrintJobStatus(status string) bool {
@@ -1626,30 +1593,23 @@ func activePrintJobStatus(status string) bool {
 	}
 }
 
-func fieldNews(fields map[string]fieldChange) map[string]json.RawMessage {
-	out := make(map[string]json.RawMessage, len(fields))
-	for name, field := range fields {
-		out[name] = field.New
-	}
-	return out
-}
-
 func (s *Store) deletePrintJobs(msg entityMessage) bool {
-	pending := deleteIDs(s.jobs, msg, func(id string) {
-		s.noteTouched(printJobsEntity, id)
-	})
-	active := deleteIDs(s.activeJobs, msg, func(id string) {
-		delete(s.jobStatusHold, id)
-		s.noteActive(id)
-	})
-	return pending || active
-}
-
-// noteActive records an active id applied while its refresh window is open
-// and moves the active-job mqtt clock. The caller holds s.mu.
-func (s *Store) noteActive(id string) {
-	s.noteTouched(activePrintJobsEntity, id)
-	s.touch(activePrintJobsEntity)
+	changed := false
+	remove := func(id string) {
+		_, ok := s.indexedJob(id)
+		changed = changed || ok
+		s.eventJob(id, PrintJob{})
+	}
+	if len(msg.Entities) == 0 {
+		for id := range msg.Changes {
+			remove(id)
+		}
+	} else {
+		for id := range msg.Entities {
+			remove(id)
+		}
+	}
+	return changed
 }
 
 func (s *Store) replacePrinters(rows map[string]Printer) {
@@ -1659,27 +1619,12 @@ func (s *Store) replacePrinters(rows map[string]Printer) {
 	s.printers = rows
 }
 
-// applyActiveHolds writes jobStatusHold onto active rows replaced from a
-// payload. A touched id keeps the row mergeJobMap stored, whose status is
-// already held. An id that left the map drops its hold. The caller holds s.mu.
-func (s *Store) applyActiveHolds(jobs map[string]PrintJob, touched map[string]struct{}) map[string]PrintJob {
-	for id, job := range jobs {
-		if _, kept := touched[id]; kept {
-			continue
-		}
-		jobs[id] = s.applyJobStatusHold(id, job)
-	}
-	for id := range s.jobStatusHold {
-		if _, ok := jobs[id]; !ok {
-			delete(s.jobStatusHold, id)
-		}
-	}
-	return jobs
-}
-
 // applyJobStatusHold writes a posted active status back onto job until a
 // decoded status echoes it. The caller holds s.mu.
 func (s *Store) applyJobStatusHold(id string, job PrintJob) PrintJob {
+	if job.Status != "printing" && job.Status != "paused" {
+		return job
+	}
 	hold, ok := s.jobStatusHold[id]
 	if !ok {
 		return job
@@ -1690,18 +1635,6 @@ func (s *Store) applyJobStatusHold(id string, job PrintJob) PrintJob {
 	}
 	job.Status = hold
 	return job
-}
-
-// putActiveJob stores job after applying jobStatusHold. The caller holds s.mu.
-func (s *Store) putActiveJob(id string, job PrintJob) {
-	s.activeJobs[id] = copyPrintJob(s.applyJobStatusHold(id, job))
-}
-
-// dropActiveJob removes id from the active map and drops its status hold.
-// The caller holds s.mu.
-func (s *Store) dropActiveJob(id string) {
-	delete(s.activeJobs, id)
-	delete(s.jobStatusHold, id)
 }
 
 // applyReadyHold writes a posted confirmedReady back onto row until a decoded

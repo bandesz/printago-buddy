@@ -47,6 +47,7 @@ type MaterialVariant struct {
 
 // PrintJob represents a print job in the Printago queue.
 type PrintJob struct {
+	Hidden              bool                `json:"hidden"`
 	ID                  string              `json:"id"`
 	ParentJobID         *string             `json:"parentJobId"`
 	GroupID             *string             `json:"groupId"`
