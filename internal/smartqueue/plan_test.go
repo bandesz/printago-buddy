@@ -1,6 +1,9 @@
 package smartqueue_test
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -354,6 +357,10 @@ func TestBuildPlanPlateDoesNotTakeOnlyPrinter(t *testing.T) {
 	if plan.Rows["older"] != (smartqueue.Row{PrinterID: "Beta", PrinterName: "Beta", Status: "assigned", Order: 1}) {
 		t.Errorf("older = %+v, want assigned to Beta", plan.Rows["older"])
 	}
+	in.Groups[0].Verdicts = in.Groups[0].Verdicts[:1]
+	plan = smartqueue.BuildPlan(in)
+	assertOrder(t, plan, "older", smartqueue.StatusAssigned, 1)
+	assertOrder(t, plan, "younger", smartqueue.StatusWaiting, 0)
 }
 
 func TestBuildPlanEachJobKeepsItsPlate(t *testing.T) {
@@ -860,4 +867,135 @@ func TestBuildPlanOldestThenIDAtCapacity(t *testing.T) {
 	assertOrder(t, plan, "z", smartqueue.StatusAssigned, 1)
 	assertOrder(t, plan, "a", smartqueue.StatusAssigned, 2)
 	assertOrder(t, plan, "b", smartqueue.StatusWaiting, 0)
+}
+
+// The fixture is in expected queue order. Enumerate every partial matching,
+// ranking by selected jobs, total plate count, individual counts, then IDs.
+func exhaustivePlacement(in smartqueue.PlanInput) []string {
+	n := len(in.Jobs)
+	current := make([]string, n)
+	score := make([]int, 3*n+1)
+	var best []string
+	var high []int
+	var visit func(int)
+	visit = func(i int) {
+		if i == n {
+			if slices.Compare(score, high) > 0 {
+				best = slices.Clone(current)
+				high = slices.Clone(score)
+			}
+			return
+		}
+		visit(i + 1)
+		if in.SkipLowPriority && in.Jobs[i].Priority == 1000 {
+			return
+		}
+		for _, v := range in.Groups[i].Verdicts {
+			id := v.PrinterID
+			if slices.Contains(current[:i], id) {
+				continue
+			}
+			count := 0
+			for plate := range in.Jobs[i].RequiredTags {
+				if slices.Contains(in.PrinterTags[id], plate) {
+					count++
+				}
+			}
+			current[i] = id
+			score[i] = 1
+			score[n] += count
+			score[n+1+i] = count
+			score[2*n+1+i] = -int(id[0])
+			visit(i + 1)
+			current[i] = ""
+			score[n] -= count
+			score[i], score[n+1+i], score[2*n+1+i] = 0, 0, 0
+		}
+	}
+	visit(0)
+	return best
+}
+
+func TestBuildPlanExhaustivePlacement(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 3)) // #nosec G404 -- fixed seed for reproducible graph fixtures
+	for trial := range 500 {
+		in := smartqueue.PlanInput{
+			Jobs: []smartqueue.PlanJob{
+				job("z", 100, ago(time.Hour)),
+				job("a", 100, "1200-01-01T00:00:00Z"),
+				job("b", 100, "1200-01-01T00:00:00Z"),
+				job("y", 1000, ago(time.Hour)),
+				job("c", 1000, ago(2*time.Hour)),
+			},
+			Prioritized:     map[string]struct{}{"z": {}, "y": {}},
+			SkipLowPriority: trial%2 == 0,
+			PrinterTags:     map[string][]string{"A": {"build_plate_a", "build_plate_b"}, "B": {"build_plate_b"}, "C": {"build_plate_c"}, "D": {}},
+		}
+		ids := make([]string, len(in.Jobs))
+		for i, j := range in.Jobs {
+			ids[i] = j.ID
+			tags := map[string]string{}
+			for _, tag := range []string{"build_plate_a", "build_plate_b", "build_plate_c"} {
+				if rng.IntN(2) == 0 {
+					tags[tag] = tag
+				}
+			}
+			in.Jobs[i].RequiredTags = tags
+			var printers []string
+			for _, p := range []string{"A", "B", "C", "D"} {
+				if rng.IntN(3) != 0 {
+					printers = append(printers, p)
+				}
+			}
+			in.Groups = append(in.Groups, plateGroup(j.ID, []string{j.ID}, printers))
+		}
+		want := exhaustivePlacement(in)
+		for range 2 {
+			rng.Shuffle(len(ids), func(i, j int) { in.Jobs[i], in.Jobs[j] = in.Jobs[j], in.Jobs[i] })
+			rng.Shuffle(len(ids), func(i, j int) { in.Groups[i], in.Groups[j] = in.Groups[j], in.Groups[i] })
+			for _, g := range in.Groups {
+				v := g.Verdicts
+				rng.Shuffle(len(v), func(i, j int) { v[i], v[j] = v[j], v[i] })
+			}
+			plan := smartqueue.BuildPlan(in)
+			order := 0
+			for i, id := range ids {
+				number := 0
+				if want[i] != "" {
+					order++
+					number = order
+				}
+				if row := plan.Rows[id]; row.PrinterID != want[i] || row.Order != number {
+					t.Fatalf("trial %d: %v got %v, want %v", trial, ids, plan.Rows, want)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkBuildPlan20Printers(b *testing.B) {
+	for _, n := range []int{100, 500, 1000, 5000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			in := smartqueue.PlanInput{PrinterTags: map[string][]string{}}
+			var printers, members []string
+			for i := range 20 {
+				id := fmt.Sprintf("p%02d", i)
+				printers = append(printers, id)
+				if i%2 == 0 {
+					in.PrinterTags[id] = []string{"build_plate_a"}
+				}
+			}
+			for i := range n {
+				id := fmt.Sprintf("j%04d", i)
+				members = append(members, id)
+				j := job(id, 100, ago(time.Hour))
+				j.RequiredTags = map[string]string{"build_plate_a": "build_plate_a"}
+				in.Jobs = append(in.Jobs, j)
+			}
+			in.Groups = []smartqueue.PlanGroup{plateGroup(members[0], members, printers)}
+			for b.Loop() {
+				smartqueue.BuildPlan(in)
+			}
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package smartqueue
 
 import (
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -101,79 +102,51 @@ func assignOrdered(jobs []Job, edges []Edge) map[string]string {
 	return assigned
 }
 
-type link struct {
-	job, printer int
-	weight       float64
-}
-
-// maximumWeightMatching returns job index to printer index.
-// Hungarian minimization uses negated scaled weights, so the chosen edges
-// are a maximum-weight matching. Dummy columns leave jobs unmatched.
-func maximumWeightMatching(nJobs, nPrinters int, links []link) map[int]int {
-	cols := nPrinters + nJobs
-	cost := make([][]float64, nJobs)
-	for job := range cost {
-		cost[job] = make([]float64, cols)
-		for printer := range nPrinters {
-			cost[job][printer] = 1
-		}
-	}
-	for _, link := range links {
-		cost[link.job][link.printer] = -link.weight
-	}
-
-	assigned := make(map[int]int)
-	for job, col := range hungarianMin(cost) {
-		if col >= 0 && col < nPrinters {
-			assigned[job] = col
-		}
-	}
-	return assigned
-}
-
 // hungarianMin assigns each row to a distinct column at minimum cost.
-// The cost matrix must have at least as many columns as rows.
-func hungarianMin(cost [][]float64) []int {
+// Nil entries are forbidden. A complete assignment must exist.
+func hungarianMin(cost [][]*big.Int) []int {
 	n := len(cost)
 	m := len(cost[0])
-	u := make([]float64, n+1)
-	v := make([]float64, m+1)
+	u := make([]big.Int, n+1)
+	v := make([]big.Int, m+1)
 	p := make([]int, m+1)
 	way := make([]int, m+1)
-	const inf = 1e18
+	var cur, delta big.Int
 	for i := 1; i <= n; i++ {
 		p[0] = i
 		j0 := 0
-		minv := make([]float64, m+1)
+		minv := make([]big.Int, m+1)
+		reached := make([]bool, m+1)
 		used := make([]bool, m+1)
-		for j := range minv {
-			minv[j] = inf
-		}
 		for {
 			used[j0] = true
 			i0 := p[j0]
-			delta := inf
+
 			j1 := 0
 			for j := 1; j <= m; j++ {
 				if used[j] {
 					continue
 				}
-				cur := cost[i0-1][j-1] - u[i0] - v[j]
-				if cur < minv[j] {
-					minv[j] = cur
-					way[j] = j0
+				if c := cost[i0-1][j-1]; c != nil {
+					cur.Sub(c, &u[i0])
+					cur.Sub(&cur, &v[j])
+					if !reached[j] || cur.Cmp(&minv[j]) < 0 {
+						minv[j].Set(&cur)
+						reached[j] = true
+						way[j] = j0
+					}
 				}
-				if minv[j] < delta {
-					delta = minv[j]
+				if reached[j] && (j1 == 0 || minv[j].Cmp(&minv[j1]) < 0) {
 					j1 = j
 				}
 			}
+			delta.Set(&minv[j1])
 			for j := 0; j <= m; j++ {
 				if used[j] {
-					u[p[j]] += delta
-					v[j] -= delta
-				} else {
-					minv[j] -= delta
+					u[p[j]].Add(&u[p[j]], &delta)
+					v[j].Sub(&v[j], &delta)
+				} else if reached[j] {
+					minv[j].Sub(&minv[j], &delta)
 				}
 			}
 			j0 = j1

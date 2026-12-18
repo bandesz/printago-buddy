@@ -1,6 +1,9 @@
 package smartqueue
 
 import (
+	"maps"
+	"math/big"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -77,6 +80,10 @@ func BuildPlan(in PlanInput) Plan {
 	vertex := make(map[string]PlanJob, len(in.Jobs))
 
 	for _, job := range in.Jobs {
+		// Repeated snapshot rows share one selection and one placement row.
+		if _, seen := vertex[job.ID]; seen {
+			continue
+		}
 		if job.ParentJobID != "" {
 			rows[job.ID] = Row{Status: StatusMerged}
 			continue
@@ -130,7 +137,7 @@ func BuildPlan(in PlanInput) Plan {
 			matched = append(matched, vertex[job.ID])
 		}
 	}
-	assigned = preferPlatePrinters(assigned, matched, in.Groups, in.PrinterTags, edges)
+	preferPlatePrinters(assigned, matched, in.Groups, in.PrinterTags, edges)
 	hasEdge := make(map[string]struct{}, len(edges))
 	for _, edge := range edges {
 		hasEdge[edge.JobID] = struct{}{}
@@ -170,104 +177,58 @@ func edgePrinters(group PlanGroup, printerTags map[string][]string) []string {
 	return printers
 }
 
-// preferPlatePrinters re-pairs jobs Assign already matched, on those jobs' edges.
-// Every matched job stays matched, and every unmatched job stays unmatched.
-// A printer's score is how many of the job's distinct plate tokens it carries.
-// One extra token outweighs which job is earlier. The same best score keeps
-// Assign's printers, unless giving the plate printer to the earlier job breaks the tie.
-func preferPlatePrinters(assigned map[string]string, matched []PlanJob, groups []PlanGroup, printerTags map[string][]string, edges []Edge) map[string]string {
-	if len(matched) == 0 {
-		return assigned
+// preferPlatePrinters uses only the selected rows and their allowed printers.
+// Selection guarantees a complete matching, so no dummy columns are needed.
+func preferPlatePrinters(assigned map[string]string, matched []PlanJob, groups []PlanGroup, printerTags map[string][]string, edges []Edge) {
+	n := len(matched)
+	if n == 0 {
+		return
 	}
 	tokens := plateTokensByJob(matched, groups)
-	weights, printers, links := plateLinks(matched, tokens, printerTags, edges)
-	if len(links) == 0 {
-		return assigned
+	rows := make(map[string]int, n)
+	maxScore := 0
+	for i, job := range matched {
+		rows[job.ID] = i
+		maxScore = max(maxScore, len(tokens[job.ID]))
 	}
-
-	chosen := maximumWeightMatching(len(matched), len(printers), links)
-	if len(chosen) != len(matched) {
-		return assigned
-	}
-	reassigned := make(map[string]string, len(matched))
-	newScore := 0
-	for jobIndex, printerIndex := range chosen {
-		newScore += weights[[2]int{jobIndex, printerIndex}]
-		reassigned[matched[jobIndex].ID] = printers[printerIndex]
-	}
-	oldScore, ok := plateAssignmentScore(assigned, matched, printers, weights)
-	if !ok || newScore <= oldScore {
-		return assigned
-	}
-	return reassigned
-}
-
-// plateLinks scores each edge of a matched job.
-// The stay-matched base is larger than any plate bonus, so dropping a job never wins.
-// The plate scale is larger than the rank term, so one token outweighs which job is earlier.
-func plateLinks(matched []PlanJob, tokens map[string][]string, printerTags map[string][]string, edges []Edge) (map[[2]int]int, []string, []link) {
-	maxTokens := 0
-	for _, job := range matched {
-		if n := len(tokens[job.ID]); n > maxTokens {
-			maxTokens = n
+	cols := make(map[string]int)
+	for _, edge := range edges {
+		if _, ok := rows[edge.JobID]; ok {
+			cols[edge.PrinterID] = 0
 		}
 	}
-	jobCount := len(matched)
-	plateScale := jobCount*jobCount*maxTokens + 1
-	maxEdge := maxTokens*plateScale + maxTokens*jobCount
-	base := jobCount*maxEdge + 1
-
-	jobIndex := make(map[string]int, jobCount)
-	for i, job := range matched {
-		jobIndex[job.ID] = i
+	printers := slices.Sorted(maps.Keys(cols))
+	for i, id := range printers {
+		cols[id] = i
 	}
-	printerIndex := make(map[string]int)
-	var printers []string
-	weights := make(map[[2]int]int)
-	var links []link
+
+	// Pack the objective into an exact integer, most significant first:
+	// total plate matches, per-job matches in order, then inverse printer ranks
+	// in order. Only one edge contributes to each per-job field, so summing
+	// cannot carry into another field. The total has unlimited width.
+	scoreBits := bits.Len(uint(maxScore))
+	rankBits := bits.Len(uint(len(printers)))
+	totalShift := uint(n * (scoreBits + rankBits))
+	cost := make([][]*big.Int, n)
+	for i := range cost {
+		cost[i] = make([]*big.Int, len(printers))
+	}
 	for _, edge := range edges {
-		ji, ok := jobIndex[edge.JobID]
+		i, ok := rows[edge.JobID]
 		if !ok {
 			continue
 		}
-		pi, seen := printerIndex[edge.PrinterID]
-		if !seen {
-			pi = len(printers)
-			printerIndex[edge.PrinterID] = pi
-			printers = append(printers, edge.PrinterID)
-		}
-		key := [2]int{ji, pi}
-		if _, dup := weights[key]; dup {
-			continue
-		}
-		score := plateScore(tokens[edge.JobID], printerTags[edge.PrinterID])
-		weight := base + score*plateScale + score*(jobCount-ji)
-		weights[key] = weight
-		links = append(links, link{job: ji, printer: pi, weight: float64(weight)})
+		j := cols[edge.PrinterID]
+		score := big.NewInt(int64(plateScore(tokens[edge.JobID], printerTags[edge.PrinterID])))
+		rank := big.NewInt(int64(len(printers) - j))
+		value := new(big.Int).Lsh(score, totalShift)
+		value.Add(value, score.Lsh(score, uint(n*rankBits+(n-1-i)*scoreBits)))
+		value.Add(value, rank.Lsh(rank, uint((n-1-i)*rankBits)))
+		cost[i][j] = value.Neg(value)
 	}
-	return weights, printers, links
-}
-
-func plateAssignmentScore(assigned map[string]string, matched []PlanJob, printers []string, weights map[[2]int]int) (int, bool) {
-	index := make(map[string]int, len(matched))
-	for i, job := range matched {
-		index[job.ID] = i
+	for i, j := range hungarianMin(cost) {
+		assigned[matched[i].ID] = printers[j]
 	}
-	printerIndex := make(map[string]int, len(printers))
-	for i, printerID := range printers {
-		printerIndex[printerID] = i
-	}
-	score := 0
-	for id, printerID := range assigned {
-		jobIndex, okJob := index[id]
-		printerAt, okPrinter := printerIndex[printerID]
-		weight, okWeight := weights[[2]int{jobIndex, printerAt}]
-		if !okJob || !okPrinter || !okWeight {
-			return 0, false
-		}
-		score += weight
-	}
-	return score, true
 }
 
 func plateTokensByJob(jobs []PlanJob, groups []PlanGroup) map[string][]string {
