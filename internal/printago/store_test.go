@@ -3549,6 +3549,41 @@ func pauseCalls(client *snapshotClient) []string {
 	return ids
 }
 
+func TestStoreCancelPrintJobPreservesNewerPendingJob(t *testing.T) {
+	for _, scenario := range []string{"cancel then requeue", "reconnect"} {
+		t.Run(scenario, func(t *testing.T) {
+			client := &snapshotClient{cancelSet: true, jobs: []printago.PrintJob{{ID: "job-a", Status: "pending"}}}
+			store := printago.NewStore(client)
+			store.Connected(t.Context())
+			started, release := make(chan struct{}), make(chan struct{})
+			client.blockCancelPrintJob = func() {
+				close(started)
+				<-release
+			}
+			done := make(chan error, 1)
+			go func() { done <- store.CancelPrintJob(t.Context(), "job-a") }()
+			<-started
+			func() {
+				defer close(release)
+				if scenario == "reconnect" {
+					store.ConnectionLost()
+					client.jobs[0].PartName = "new"
+					store.Connected(t.Context())
+					return
+				}
+				applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":"canceled"}}}}`)
+				insertPrintJob(t, store, "job-a", `{"id":"job-a","status":"pending","partName":"new"}`)
+			}()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if got := store.PrintJobs()["job-a"].PartName; got != "new" {
+				t.Fatalf("pending part name after late cancellation = %q, want new", got)
+			}
+		})
+	}
+}
+
 func TestStoreCancelPrintJobRemovesID(t *testing.T) {
 	now := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
 	client := &snapshotClient{
@@ -6323,6 +6358,7 @@ type snapshotClient struct {
 	blockGetActiveJobs       func()
 	blockGetAssignments      func()
 	cancelSet                bool
+	blockCancelPrintJob      func()
 	cancelErr                error
 	settingsSet              bool
 	settings                 printago.StoreSettings
@@ -6546,6 +6582,9 @@ func (c *snapshotClient) confirmPosts() []confirmPost {
 
 func (c *snapshotClient) CancelPrintJob(_ context.Context, jobID string) error {
 	c.record("CancelPrintJob", jobID)
+	if c.blockCancelPrintJob != nil {
+		c.blockCancelPrintJob()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cancelSet {

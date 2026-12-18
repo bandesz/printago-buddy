@@ -297,13 +297,9 @@ func (s *Store) GetPartMaterialAssignments(_ context.Context, partID string) ([]
 }
 
 func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
-	if err := s.inner.CancelPrintJob(ctx, jobID); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.transitionJob(jobID, PrintJob{})
-	s.mu.Unlock()
-	return nil
+	return s.patchJob(ctx, jobID, s.inner.CancelPrintJob, func() {
+		s.transitionJob(jobID, PrintJob{})
+	})
 }
 
 func (s *Store) PausePrintJob(ctx context.Context, jobID string) error {
@@ -322,9 +318,21 @@ func (s *Store) SetChamberLight(ctx context.Context, printerID string, on bool) 
 	return s.inner.SetChamberLight(ctx, printerID, on)
 }
 
-// An echo and a reversal can both arrive before the PATCH returns.
-// Only predict the new status if the original row stayed untouched.
 func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, patch func(context.Context, string) error) error {
+	return s.patchJob(ctx, jobID, patch, func() {
+		job := s.activeJobs[jobID]
+		if job.Status != from {
+			return
+		}
+		job.Status = to
+		s.transitionJob(jobID, job)
+		s.jobStatusHold[jobID] = to
+	})
+}
+
+// An echo and a reversal can both arrive before the PATCH returns.
+// Apply the prediction under the lock only if the original row stayed untouched.
+func (s *Store) patchJob(ctx context.Context, jobID string, patch func(context.Context, string) error, apply func()) error {
 	s.mu.Lock()
 	read := s.trackJobs()
 	s.mu.Unlock()
@@ -334,13 +342,10 @@ func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, p
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.jobReads, read)
-	job := s.activeJobs[jobID]
-	if err != nil || s.staleRead(read.stamp) || read.touched[jobID] || job.Status != from {
+	if err != nil || s.staleRead(read.stamp) || read.touched[jobID] {
 		return err
 	}
-	job.Status = to
-	s.transitionJob(jobID, job)
-	s.jobStatusHold[jobID] = to
+	apply()
 	return nil
 }
 
