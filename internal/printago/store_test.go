@@ -7334,6 +7334,7 @@ func TestStoreOptionalAssignmentRepair(t *testing.T) {
 func TestStoreRowRecovery(t *testing.T) {
 	for name, payload := range map[string]string{
 		"unknown patch":  entityEnvelope("UPDATE", "printers", "", `{"row":{"name":{"new":"fresh"}}}`),
+		"null patch":     entityEnvelope("UPDATE", "printers", "", `{"row":null}`),
 		"empty object":   entityEnvelope("UPDATE", "printers", `"row":{}`, ""),
 		"wrong identity": entityEnvelope("UPDATE", "printers", `"row":{"id":"other"}`, ""),
 	} {
@@ -7377,6 +7378,7 @@ func TestStoreJobIdentityRepair(t *testing.T) {
 		entityEnvelope("UPDATE", "print_jobs", `"j":{"id":"other","status":"printing"}`, ""),
 		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"id":{"new":"other"},"status":{"new":"printing"}}}`),
 		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"id":{"new":null},"hidden":{"new":true}}}`),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":null}`),
 	} {
 		c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", Status: "pending"}}}
 		s := printago.NewStore(c)
@@ -7539,5 +7541,43 @@ func TestStoreSuccessiveRepairOccupancy(t *testing.T) {
 	}
 	if p := s.Printers()["p"]; p.PrintingJobID == nil || *p.PrintingJobID != job {
 		t.Errorf("stale occupancy %+v", p)
+	}
+}
+
+func TestStoreMalformedPatchDuringRead(t *testing.T) {
+	for _, collection := range []string{"printers", "print_jobs"} {
+		t.Run(collection, func(t *testing.T) {
+			c := &snapshotClient{
+				printers: []printago.Printer{{ID: "row"}},
+				jobs:     []printago.PrintJob{{ID: "row", Status: "pending"}},
+			}
+			s := printago.NewStore(c)
+			refresh := s.RefreshPrinters
+			if collection == "print_jobs" {
+				refresh = s.RefreshPrintJobs
+			}
+			refresh(t.Context())
+			entered, release := make(chan struct{}), make(chan struct{})
+			c.printers, c.jobs = nil, nil
+			c.blockGetPrinters = blockFirstCall(entered, release)
+			c.blockGetPrintJobs = c.blockGetPrinters
+			done := startRefresh(t, entered, func() { refresh(t.Context()) })
+			for _, payload := range []string{
+				entityEnvelope("UPDATE", collection, "", `{"row":null}`),
+				entityEnvelope("UPDATE", collection, "", `{"row":{}}`),
+				entityEnvelope("UPDATE", collection, "", ""),
+				entityEnvelope("UPDATE", collection, `"row":{}`, ""),
+				entityEnvelope("UPDATE", collection, "", `{"":{"name":{"new":"bad"}}}`),
+			} {
+				if s.Apply(collection, []byte(payload)) == nil {
+					t.Errorf("accepted %s", payload)
+				}
+			}
+			close(release)
+			waitSnapshot(t, done)
+			if len(s.Printers())+len(s.PrintJobs()) != 0 {
+				t.Fatal("malformed patch preserved a row omitted from REST")
+			}
+		})
 	}
 }

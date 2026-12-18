@@ -1477,10 +1477,10 @@ func (s *Store) applyLocked(topic string, payload []byte) error {
 		s.scheduleRepair(suffix)
 		return nil
 	}
-	invalid := false
+	invalid := len(msg.Entities) == 0 && len(msg.Changes) == 0
 	if msg.Action != "DELETE" {
 		for id, raw := range msg.Entities {
-			if len(raw) == 0 || raw[0] != '{' {
+			if id == "" || len(raw) == 0 || raw[0] != '{' {
 				delete(msg.Entities, id)
 				invalid = true
 			}
@@ -1489,8 +1489,13 @@ func (s *Store) applyLocked(topic string, payload []byte) error {
 			if _, full := msg.Entities[id]; full {
 				continue
 			}
-			for _, field := range fields {
-				if len(field.New) == 0 {
+			if id == "" || len(fields) == 0 || msg.Action != "UPDATE" {
+				delete(msg.Changes, id)
+				invalid = true
+				continue
+			}
+			for name, field := range fields {
+				if name == "" || len(field.New) == 0 {
 					delete(msg.Changes, id)
 					invalid = true
 					break
@@ -1752,6 +1757,9 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 	keys, job, err := decodePrintJob(id, raw)
 	if err != nil {
 		return false, err
+	}
+	if len(keys) == 0 {
+		return false, fmt.Errorf("%s: empty print job", id)
 	}
 	if id == "" || (keys["id"] != nil || job.ID != "") && job.ID != id {
 		return false, fmt.Errorf("%s: invalid print job ID", id)
