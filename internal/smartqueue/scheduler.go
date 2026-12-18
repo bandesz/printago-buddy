@@ -1327,8 +1327,8 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 			// Keep uncertain writes until pollSnapshot reconciles jobs.
 			if done := printago.ConnectionDone(ctx); done != s.streamDone {
 				s.streamDone = done
+				// Refresh evidence but compare it to the last successful pass.
 				s.revalidate = true
-				s.hasSig = false
 				s.pendingPlan = nil
 			}
 			s.revision, s.revisionDone, s.reservationTags = 0, nil, nil
@@ -1452,6 +1452,13 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, pr
 	for _, group := range result.Groups {
 		if group.RepresentativePrintJobID == "" || !slices.Contains(group.MemberPrintJobIDs, group.RepresentativePrintJobID) {
 			return nil, errors.New("group matching omitted representative")
+		}
+		seen := make(map[string]bool, len(group.Printers))
+		for _, v := range group.Printers {
+			if strings.TrimSpace(v.PrinterID) == "" || seen[v.PrinterID] {
+				return nil, errors.New("missing or repeated matching printer ID")
+			}
+			seen[v.PrinterID] = true
 		}
 		for _, id := range group.MemberPrintJobIDs {
 			if !pending[id] {
@@ -1637,7 +1644,10 @@ func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchin
 			if err != nil {
 				return nil, err
 			}
-			checks = troubleChecks(trouble)
+			checks, err = troubleChecks(trouble)
+			if err != nil {
+				return nil, err
+			}
 			for _, printer := range group.Printers {
 				if printer.FirstFailedCheck != "tags-match" {
 					continue
@@ -1648,6 +1658,9 @@ func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchin
 				}
 				if !previewTagsMatchEdge(evidence, tags[printer.PrinterID]) {
 					continue
+				}
+				if !slices.ContainsFunc(evidence, func(c Check) bool { return c.Code == "ready" }) {
+					return nil, errors.New("missing readiness evidence")
 				}
 				for _, id := range group.MemberPrintJobIDs {
 					if !directTagsCovered(required[id], evidence) {
@@ -1675,11 +1688,21 @@ func tagsMatchFailure(printers []printago.MatchPrinterVerdict) bool {
 	return false
 }
 
-func troubleChecks(result printago.MatchingTroubleshootResult) map[string][]Check {
+func troubleChecks(result printago.MatchingTroubleshootResult) (map[string][]Check, error) {
 	checks := make(map[string][]Check, len(result.Printers))
 	for _, printer := range result.Printers {
+		if _, exists := checks[printer.PrinterID]; exists || strings.TrimSpace(printer.PrinterID) == "" {
+			return nil, errors.New("missing or repeated troubleshoot printer ID")
+		}
+		sawReady := false
 		converted := make([]Check, len(printer.Checks))
 		for i, check := range printer.Checks {
+			if check.Code == "ready" {
+				if sawReady {
+					return nil, errors.New("repeated readiness evidence")
+				}
+				sawReady = true
+			}
 			comparisons := make([]Comparison, len(check.Comparisons))
 			for j, comparison := range check.Comparisons {
 				comparisons[j] = Comparison{
@@ -1696,7 +1719,7 @@ func troubleChecks(result printago.MatchingTroubleshootResult) map[string][]Chec
 		}
 		checks[printer.PrinterID] = converted
 	}
-	return checks
+	return checks, nil
 }
 
 func verdictsOf(printers []printago.MatchPrinterVerdict) []Verdict {
@@ -1803,7 +1826,7 @@ func printerReady(verdict Verdict, checks []Check) bool {
 	if sawReady {
 		return true
 	}
-	return verdict.FirstFailedCheck != "ready"
+	return verdict.FirstFailedCheck != "ready" && verdict.FirstFailedCheck != "tags-match"
 }
 
 func memberVerdict(groups []PlanGroup, jobID, printerID string) (Verdict, []Check, bool) {

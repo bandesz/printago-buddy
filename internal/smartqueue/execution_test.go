@@ -323,3 +323,70 @@ func TestStoreInterruptedRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreSuccessfulDispatchAfterRecovery(t *testing.T) {
+	for _, phase := range []string{"slots", "reconnect"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			e.api.setSingleJob("old", true, "")
+			store := printago.NewStore(e.api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if e.api.runCalls != 1 {
+				t.Fatal("missing initial dispatch")
+			}
+			if phase == "slots" {
+				e.api.slotsErr = errors.New("slots unavailable")
+				store.RefreshPrinterSlots(t.Context())
+				e.api.slotsErr = nil
+				store.RefreshPrinterSlots(t.Context())
+			} else {
+				store.ConnectionLost()
+				e.api.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+				store.Connected(t.Context())
+			}
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.api.groupIDs) != 2 || e.api.runCalls != 1 || len(e.api.tagPatches) != 1 {
+				t.Fatalf("expected revalidation without writes: %v", e.api.calls)
+			}
+		})
+	}
+}
+
+func TestRejectMalformedMatchingEvidence(t *testing.T) {
+	for _, phase := range []string{"missing ready", "duplicate ready", "empty verdict", "duplicate verdict", "empty troubleshoot", "duplicate troubleshoot"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			setTagsMatchReady(e.api, true)
+			g := &e.api.groups.Groups[0]
+			tr := &e.api.trouble
+			p := &tr.Printers[0]
+			switch phase {
+			case "missing ready":
+				p.Checks = p.Checks[1:]
+			case "duplicate ready":
+				p.Checks = append(p.Checks, p.Checks[0])
+			case "empty verdict":
+				g.Printers = append(g.Printers, printago.MatchPrinterVerdict{})
+			case "duplicate verdict":
+				g.Printers = append(g.Printers, g.Printers[0])
+			case "empty troubleshoot":
+				tr.Printers = append(tr.Printers, printago.TroubleshootPrinter{})
+			case "duplicate troubleshoot":
+				tr.Printers = append(tr.Printers, *p)
+			}
+			saveSchedulerState(t, e.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+			if err := e.sched.Poll(t.Context()); err == nil || len(e.api.userTags)+len(e.api.tagPatches) != 0 || e.api.runCalls != 0 {
+				t.Fatalf("err=%v calls=%v", err, e.api.calls)
+			}
+		})
+	}
+}
