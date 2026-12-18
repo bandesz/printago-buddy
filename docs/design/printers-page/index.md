@@ -1,5 +1,7 @@
 # Printers page
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on refresh intervals, stale-data warnings and assignment presentation throughout this design.
+
 A printers floor page at `/printers`, first in the left nav. Each printer is a fixed block. The block colour is the printer's status. A running printer shows the current job. An idle printer with a next job shows that job.
 
 The page reads [mqtt-store](../mqtt-store/) and pushes block fragments on the live socket from [live-updates](../live-updates/). It does not fetch those collections again while rendering, and it does not reload the document.

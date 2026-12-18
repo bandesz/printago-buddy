@@ -1,5 +1,7 @@
 # Design catalogue
 
+[Event-driven Smart Queue](event-driven-queue/) supersedes earlier planning, refresh, outage and assignment display rules. The switch lifecycle and shared setup numbers remain in effect.
+
 | Design | Status | Progress |
 |---|---|---|
 | [event-driven-queue](event-driven-queue/) | in progress | Through 6.2 approved, next 6.3 · [Implementation tasks](event-driven-queue/tasks.md) |

@@ -1,5 +1,7 @@
 # Assignment sequence
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on poll timing, assignment ordering and plate tie-breaking throughout this design.
+
 One smart queue plan chooses the job for each printer. A `build_plate_*` tag does not block that choice. When several printers are equal, the plan prefers the printer whose plate tag matches the job. `/queue` and `/printers` show that plan. Each assigned pair has the same setup number on both pages.
 
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.

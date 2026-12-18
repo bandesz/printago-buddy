@@ -1,5 +1,7 @@
 # Smart queue
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on weighted planning, half-life settings and polling throughout this design.
+
 Buddy chooses the next job for each eligible printer by maximum-weight matching, shows that plan on `/queue`, and, while smart queue is on, makes Printago start those pairs and no others.
 
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.

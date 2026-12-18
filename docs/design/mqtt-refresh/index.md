@@ -1,5 +1,7 @@
 # MQTT refresh
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on pending-only refresh and delayed disconnect warnings throughout this design.
+
 After the connect snapshot, printers, slots, materials, variants, part assignments, and job rows stay on MQTT. The background loop reads pending print jobs once a minute so `partBuild` can refresh. It does not read the other collections, and it does not read telemetry. `#data-status` follows the broker connection.
 
 `user-flows.md` is the behaviour contract. If another file in this directory disagrees with it, `user-flows.md` wins and the other file is updated.

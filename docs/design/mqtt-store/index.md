@@ -1,5 +1,7 @@
 # MQTT store
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on refresh intervals and stale-data warnings throughout this design.
+
 Buddy keeps one in-memory store of the Printago collections it reads. MQTT entity messages update that store. REST fills it on connect and refreshes it in the background. A failed refresh keeps the last good copy. When that copy is older than its interval, `/queue` shows `Data is stale`.
 
 `user-flows.md` is the behaviour contract. If another file in this directory disagrees with it, `user-flows.md` wins and the other file is updated.

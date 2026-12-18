@@ -1,5 +1,7 @@
 # Smart queue reconcile
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on poll timing and automated writes during outages throughout this design.
+
 The smart queue switch is the desired state. Saving it and updating Printago matching return to the operator immediately. A background pass then makes job tags match that choice. `buddy-hold` is added or removed with `PATCH /v1/print-jobs/tags`. `printer.id` stays a per-job patch.
 
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win.

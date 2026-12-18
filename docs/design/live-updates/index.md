@@ -1,5 +1,7 @@
 # Live updates
 
+> [Event-driven Smart Queue](../event-driven-queue/) supersedes the sections on REST refetches on entity changes and queue rendering throughout this design.
+
 The queue page stops reloading itself. Buddy keeps one MQTT session to Printago, refetches over REST when an entity changes, and pushes HTML fragments to the browser over a WebSocket.
 
 `user-flows.md` is the behaviour contract. If another file disagrees with it, this index and `user-flows.md` win, then the other file is updated to match.

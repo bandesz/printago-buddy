@@ -4,6 +4,7 @@ golangci-lint = "2.15.0"
 
 [env]
 _.file = ".env"
+# Local state includes the desired switch. Use a separate file for each test store.
 SMART_QUEUE_STATE_FILE = ".data/smart-queue.json"
 
 [tasks.dev]
