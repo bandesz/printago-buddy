@@ -64,4 +64,4 @@ GET /queue and GET /printers retain their live subscriptions and manual controls
 
 ## Implementation status
 
-Baseline SHA `eafc9936199d8149c8fb15df9d255ae48ab0df86`. No deferrals. See [task ledger](tasks.md) for gates and commits.
+Baseline SHA `eafc9936199d8149c8fb15df9d255ae48ab0df86`. No deferrals. Batch 1 in progress, task 1.1 blocked on retry metrics after three reviews. See [task ledger](tasks.md) for gates and commits.

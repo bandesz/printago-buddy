@@ -4,7 +4,12 @@
 
 ## Batch 1 — Establish the baseline and stop unsafe writes
 
+Batch in progress. Baseline 2b65df6683a6c66f6c783fd99cd91e516d3e2d47
+
 - [ ] **1.1 Count requests.** In `internal/printago/client.go` record method, endpoint template, outcome and duration. Count actual pages and retries. Add test counters for cache hits, planner passes, view builds and writes. Capture current idle, burst and reconnect traffic. Avoid IDs, tokens and payloads in metric labels.
+  - In progress. Baseline 2b65df6683a6c66f6c783fd99cd91e516d3e2d47. 257558cfdb078d18c3537db0f45121220ca1e695 review 1 requested retry classification fix. 2e04a9cca21848dcd97920f8ad75a71992f6e942 review 2 requested settings and split retry fix. e71b58029a0e02c0808d19d794db88c1be7b8874 review 3 requested changes. Task review blocked at cycle limit.
+  - Open finding (Important). In internal/smartqueue/scheduler.go the cleanup paths at 584 and 688 omit retries. The enabled path at 615 marks the entire pass including previously unattempted pins. Track failed operations individually across polls, clear on success or supersession and keep identifiers out of logs. Add HTTP log tests for a repeated failed cleanup and a first pin failing before the second is attempted. Repeat batch verification and independent review before 1.2.
+  - Local baseline (GETs, matching calls, writes) for explicit preview polls and one view per phase was (11,1,0) cold, (5,4,0) idle minute, (2,1,0) after 100 inserts and (11,1,0) reconnect. Batch 1 Verify and TestQueueTrafficBaseline passed at the reviewed head. Security and feature gates remain open.
 - [ ] **1.2 Order and validate the stream.** In `internal/realtime/session.go` preserve delivery order using lightweight callbacks. Check subscription acknowledgments including rejected topics. Retry failures. Fence callbacks and queued batches by connection generation. Test a disconnect during subscribe and during snapshot load.
 - [ ] **1.3 Gate automation.** Wire store health through `cmd/printago-buddy/main.go`, `internal/smartqueue/scheduler.go` and `internal/jobs/filament_tagger.go`. Start paused. Cancel obsolete work and check health before each automated settings, reservation, dispatch or tag write. Preserve manual actions and defer automatic follow-up until recovery. F4 must pass even between tag batches and immediately before dispatch.
 
