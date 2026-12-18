@@ -5240,3 +5240,56 @@ func TestSuccessfulRunSurvivesCancellation(t *testing.T) {
 		t.Fatalf("runs = %d", env.api.runCalls)
 	}
 }
+
+type loggedMatchingAPI struct {
+	*enableAPI
+	client       *printago.Client
+	troubleshoot bool
+}
+
+func (a loggedMatchingAPI) GroupMatching(ctx context.Context, ids []string) (printago.GroupMatchingResult, error) {
+	if a.troubleshoot {
+		return a.enableAPI.GroupMatching(ctx, ids)
+	}
+	return a.client.GroupMatching(ctx, ids)
+}
+func (a loggedMatchingAPI) MatchingTroubleshoot(ctx context.Context, id string) (printago.MatchingTroubleshootResult, error) {
+	return a.client.MatchingTroubleshoot(ctx, id)
+}
+func TestMatchingRequestRetryLog(t *testing.T) {
+	for _, trouble := range []bool{false, true} {
+		t.Run(fmt.Sprintf("troubleshoot=%t", trouble), func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(old)
+			attempt := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt++
+				if attempt != 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if trouble {
+					fmt.Fprint(w, `{"printers":[{"printerId":"p1","checks":[{"code":"tags-match","comparisons":[{"key":"filament.type","matched":false}]}]}]}`)
+					return
+				}
+				fmt.Fprint(w, `{"groups":[{"memberPrintJobIds":["a"],"representativePrintJobId":"a","printers":[{"printerId":"p1","matched":true}]}]}`)
+			}))
+			defer server.Close()
+			env := newEnableEnv(t)
+			env.api.setSingleJob("a", false, "tags-match")
+			api := loggedMatchingAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL), trouble}
+			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
+			for i := range 4 {
+				if i == 3 {
+					env.api.setSingleJob("b", false, "tags-match")
+				}
+				if err := sched.Poll(t.Context()); (err == nil) != (i == 1) {
+					t.Fatalf("attempt %d: %v", i, err)
+				}
+			}
+			assertRetryFlags(t, logs.String(), []bool{false, true, false, false})
+		})
+	}
+}

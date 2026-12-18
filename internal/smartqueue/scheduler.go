@@ -41,6 +41,7 @@ type Scheduler struct {
 	notifications   []func()
 	notifying       bool
 	stateOps        chan struct{}
+	matchFailure    matchingFailure
 	evidence        matchingEvidence // owned by the active pass
 	revalidate      bool
 	mu              sync.Mutex
@@ -350,7 +351,7 @@ func (s *Scheduler) recompute(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
-	groups, err := s.loadGroups(ctx, jobs, printers)
+	groups, err := s.loadGroups(ctx, jobs, printers, signatureDigest([]any{jobs, printers, slots}))
 	if err != nil {
 		return err
 	}
@@ -432,7 +433,7 @@ func (s *Scheduler) poll(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
-	groups, err := s.loadGroups(ctx, jobs, printers)
+	groups, err := s.loadGroups(ctx, jobs, printers, signatureDigest([]any{jobs, printers, slots}))
 	if err != nil {
 		return s.groupsFailed(ctx, gen, state, jobs, err)
 	}
@@ -1422,12 +1423,28 @@ func (s *Scheduler) dropStalePriorities(gen uint64, state State, jobs []printago
 	return current, nil
 }
 
-func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, printers []printago.Printer) ([]PlanGroup, error) {
+// A troubleshooting failure survives the fresh group request on the next
+// pass. Only a repeat of the failed operation with the same inputs is a retry.
+type matchingFailure struct {
+	inputs       string
+	group        bool
+	troubleshoot string
+}
+
+func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, printers []printago.Printer, inputs string) ([]PlanGroup, error) {
+	if s.matchFailure.inputs != inputs {
+		s.matchFailure = matchingFailure{inputs: inputs}
+	}
 	if len(jobs) == 0 {
 		return nil, nil
 	}
 	ids := jobIDs(jobs)
-	result, err := s.client.GroupMatching(ctx, ids)
+	groupCtx := ctx
+	if s.matchFailure.group {
+		groupCtx = printago.WithRetry(ctx)
+	}
+	result, err := s.client.GroupMatching(groupCtx, ids)
+	s.matchFailure.group = err != nil
 	if err != nil {
 		return nil, err
 	}
@@ -1470,7 +1487,11 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, pr
 	if len(pending) != 0 {
 		return nil, errors.New("group matching omitted requested jobs")
 	}
-	return s.planGroups(ctx, result, jobs, printerTags(printers))
+	groups, err := s.planGroups(ctx, result, jobs, printerTags(printers))
+	if err == nil {
+		s.matchFailure = matchingFailure{}
+	}
+	return groups, err
 }
 
 func notLoaded(err error) bool {
@@ -1640,9 +1661,18 @@ func (s *Scheduler) planGroups(ctx context.Context, result printago.GroupMatchin
 	for _, group := range result.Groups {
 		var checks map[string][]Check
 		if tagsMatchFailure(group.Printers) {
-			trouble, err := s.client.MatchingTroubleshoot(ctx, group.RepresentativePrintJobID)
+			key := signatureDigest([]any{group.RepresentativePrintJobID, sortedCopy(group.MemberPrintJobIDs)})
+			troubleCtx := ctx
+			if key == s.matchFailure.troubleshoot {
+				troubleCtx = printago.WithRetry(ctx)
+			}
+			trouble, err := s.client.MatchingTroubleshoot(troubleCtx, group.RepresentativePrintJobID)
 			if err != nil {
+				s.matchFailure.troubleshoot = key
 				return nil, err
+			}
+			if key == s.matchFailure.troubleshoot {
+				s.matchFailure.troubleshoot = ""
 			}
 			checks, err = troubleChecks(trouble)
 			if err != nil {

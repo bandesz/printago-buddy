@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/bandesz/printago-buddy/internal/jobs"
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -475,6 +476,34 @@ func TestFilamentPreservesSparsePrinterRequirements(t *testing.T) {
 	store.Connected(t.Context())
 	if err := store.Apply("printers", []byte(`{"entityType":"printers","action":"UPDATE","entities":{"p":{"id":"p","name":"new"}}}`)); err != nil {
 		t.Fatal(err)
+	}
+	jobs.NewFilamentTaggerJob(store).Run()
+	if calls := api.updateTagsCalls; len(calls) != 1 || len(calls[0].tags) != 2 || calls[0].tags[1] != "operator" {
+		t.Fatalf("writes %v", calls)
+	}
+}
+
+func TestBufferedSparseInsertPreservesFilamentInputs(t *testing.T) {
+	m := "m"
+	api := &mockClient{printers: []printago.Printer{{ID: "p", Tags: []string{"operator"}}}, slots: []printago.PrinterSlot{{ID: "s", PrinterID: "p", MaterialID: &m}}, materials: []printago.Material{{ID: m, Name: "PLA"}}}
+	store := printago.NewStore(api)
+	done := make(chan struct{}, 1)
+	store.SetIdleWait(time.Millisecond)
+	store.SetOnChange(func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	})
+	store.ConnectedAfterDrain(t.Context(), func() {
+		store.Enqueue("printers", []byte(`{"entityType":"printers","action":"INSERT","entities":{"p":{"id":"p","name":"new"}}}`))
+		store.Enqueue("printer_slots", []byte(`{"entityType":"printer_slots","action":"INSERT","entities":{"s":{"id":"s","slotIndex":2}}}`))
+	})
+	go store.Run(t.Context())
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("batch not drained")
 	}
 	jobs.NewFilamentTaggerJob(store).Run()
 	if calls := api.updateTagsCalls; len(calls) != 1 || len(calls[0].tags) != 2 || calls[0].tags[1] != "operator" {

@@ -2158,6 +2158,22 @@ func invalidPrinterNull(collection, name string, value json.RawMessage) bool {
 	return false
 }
 
+// A new row needs a baseline for the fields used to compute filament tags.
+// Explicit null slot references are known empty, unlike absent references.
+func needsInsertBaseline(collection string, values map[string]json.RawMessage) bool {
+	switch collection {
+	case printersEntity:
+		return values["tags"] == nil
+	case printerSlotsEntity:
+		return values["printerId"] == nil || values["materialId"] == nil || values["variantId"] == nil
+	case materialsEntity, materialVariantsEntity:
+		return values["name"] == nil
+	case partAssignmentsEntity:
+		return values["partId"] == nil
+	}
+	return false
+}
+
 func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity func(T) string) (bool, error) {
 	changed := false
 	var errs []error
@@ -2193,6 +2209,9 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 		s.recordRows(msg.EntityType, id, fields)
 		changed = putRow(rows, id, row) || changed
 	}
+	if msg.Action == "INSERT" {
+		msg.Changes = nil // INSERT payloads are carried by entities alone.
+	}
 entities:
 	for id, raw := range msg.Entities {
 		var values map[string]json.RawMessage
@@ -2200,9 +2219,10 @@ entities:
 			errs = append(errs, fmt.Errorf("%s: invalid entity", id))
 			continue
 		}
-		// UPDATE entities can be just as sparse as changes. Use the same
-		// merge and repair path, retaining explicit nullable clears.
-		if msg.Action == "UPDATE" {
+		// Buffered inserts may already be in the REST snapshot. Preserve
+		// omitted fields and repair incomplete new rows before automation.
+		_, known := rows[id]
+		if msg.Action == "UPDATE" || known || s.connection != nil && s.connection.Err() == nil && needsInsertBaseline(msg.EntityType, values) {
 			fields := make(map[string]fieldChange, len(values))
 			maps.Copy(fields, msg.Changes[id])
 			for name, value := range values {
@@ -2229,9 +2249,6 @@ entities:
 	}
 changes:
 	for id, fields := range msg.Changes {
-		if msg.Action != "UPDATE" {
-			continue
-		}
 		for name, field := range fields {
 			if name == "" || len(field.New) == 0 || invalidPrinterNull(msg.EntityType, name, field.New) {
 				errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
@@ -2249,7 +2266,7 @@ changes:
 					errs = append(errs, err)
 					continue
 				}
-				if pending[id] == nil {
+				if pending[id] == nil || msg.Action == "INSERT" {
 					// Assignment lists cover only referenced parts. Bound orphan
 					// patches awaiting a job that may never arrive.
 					const maxPendingAssignments = 1024

@@ -115,8 +115,9 @@ func (s *Scheduler) matchSnapshot(ctx context.Context, snap printago.Snapshot, p
 				jobs = append(jobs, job)
 			}
 		}
-		return s.loadGroups(ctx, jobs, printers)
+		return s.loadGroups(ctx, jobs, printers, signatureDigest([]any{next.fleet, missing}))
 	}
+	s.matchFailure = matchingFailure{}
 	return nil, nil
 }
 

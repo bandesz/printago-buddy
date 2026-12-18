@@ -7343,6 +7343,7 @@ func TestStoreOptionalAssignmentRepair(t *testing.T) {
 
 func TestStoreRowRecovery(t *testing.T) {
 	for name, payload := range map[string]string{
+		"unknown insert": entityEnvelope("INSERT", "printers", `"row":{"id":"row","name":"fresh"}`, ""),
 		"unknown entity": entityEnvelope("UPDATE", "printers", `"row":{"id":"row","name":"fresh"}`, ""),
 		"unknown patch":  entityEnvelope("UPDATE", "printers", "", `{"row":{"name":{"new":"fresh"}}}`),
 		"null patch":     entityEnvelope("UPDATE", "printers", "", `{"row":null}`),
