@@ -69,16 +69,24 @@ type Store struct {
 	revisions      map[Change]uint64
 	listeners      map[chan Change]bool
 
-	jobReads      map[*jobRead]struct{}
-	jobs          map[string]PrintJob
-	activeJobs    map[string]PrintJob
-	telemetry     map[string]PrintTelemetry
-	activeKnown   bool
-	printers      map[string]Printer
-	slots         map[string]PrinterSlot
-	materials     map[string]Material
-	variants      map[string]MaterialVariant
-	assignments   map[string]PartMaterialAssignment
+	jobReads    map[*jobRead]struct{}
+	jobs        map[string]PrintJob
+	activeJobs  map[string]PrintJob
+	telemetry   map[string]PrintTelemetry
+	activeKnown bool
+	printers    map[string]Printer
+	slots       map[string]PrinterSlot
+	materials   map[string]Material
+	variants    map[string]MaterialVariant
+	assignments map[string]PartMaterialAssignment
+
+	assignmentIDs    map[string]map[string]bool
+	assignmentLoaded map[string]bool
+	assignmentReads  map[string]*assignmentRead
+
+	notifyingAssignments bool
+	assignmentsDirty     bool
+
 	mqttAt        map[string]time.Time
 	restAt        map[string]time.Time
 	loadErr       map[string]error
@@ -147,6 +155,11 @@ func NewStore(inner ClientInterface) *Store {
 		materials:   map[string]Material{},
 		variants:    map[string]MaterialVariant{},
 		assignments: map[string]PartMaterialAssignment{},
+
+		assignmentIDs:    map[string]map[string]bool{},
+		assignmentLoaded: map[string]bool{},
+		assignmentReads:  map[string]*assignmentRead{},
+
 		mqttAt:      map[string]time.Time{},
 		restAt:      map[string]time.Time{},
 		loadErr:     map[string]error{},
@@ -302,18 +315,6 @@ func (s *Store) GetActivePrintJobs(context.Context) ([]PrintJob, error) {
 		return nil, err
 	}
 	return nil, ErrActivePrintJobsNotLoaded
-}
-
-func (s *Store) GetPartMaterialAssignments(_ context.Context, partID string) ([]PartMaterialAssignment, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]PartMaterialAssignment, 0)
-	for _, row := range s.assignments {
-		if row.PartID == partID {
-			out = append(out, row)
-		}
-	}
-	return out, nil
 }
 
 func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
@@ -569,7 +570,9 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	for _, rows := range s.pendingRows {
 		clear(rows)
 	}
+	clear(s.assignmentReads)
 	window := s.trackRows("")
+	window.assignmentsDone = make(chan struct{})
 	read := s.trackJobs()
 	s.signal()
 	s.mu.Unlock()
@@ -595,12 +598,13 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	default:
 		partIDs = unionPartIDs(partIDsFromJobs(jobs), partIDsFromJobs(activeJobs))
 	}
-	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
+	assignments := s.readAssignments(ctx, partIDs)
 	drain()
 
 	s.mu.Lock()
 	delete(s.jobReads, read)
 	delete(s.rowReads, window)
+	close(window.assignmentsDone)
 	if s.generation != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
@@ -638,10 +642,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 		s.activeKnown = true
 	}
 	s.rememberRead(activePrintJobsEntity, activeErr)
-	if assignmentsErr == nil {
-		s.saveRows(window, partAssignmentsEntity, indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID }), &s.assignments)
-		s.restAt[partAssignmentsEntity] = now
-	}
+	s.saveAssignments(window, assignments, now)
 	s.epoch++
 	s.paused = false
 	s.draining = len(s.queue) > 0
@@ -812,13 +813,6 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	}
 }
 
-// RefreshPartAssignments reads assignments for the current print jobs' part ids.
-func (s *Store) RefreshPartAssignments(ctx context.Context) {
-	s.refreshIndexed(ctx, partAssignmentsEntity, func(ctx context.Context) ([]PartMaterialAssignment, error) {
-		return s.readAssignments(ctx, s.storedPartIDs())
-	}, func(row PartMaterialAssignment) string { return row.ID }, &s.assignments)
-}
-
 // RefreshPrinters reads printers outside the lock and replaces the stored printers.
 func (s *Store) RefreshPrinters(ctx context.Context) {
 	s.refreshIndexed(ctx, printersEntity,
@@ -890,12 +884,13 @@ func (s *Store) refreshIndexed[T any](
 
 // A separate window per read preserves deletion fences even for absent rows.
 type rowRead struct {
-	sequence   uint64
-	stamp      readStamp
-	collection string
-	touched    map[string]map[string]bool
-	superseded bool
-	repair     uint64
+	assignmentsDone chan struct{}
+	sequence        uint64
+	stamp           readStamp
+	collection      string
+	touched         map[string]map[string]bool
+	superseded      bool
+	repair          uint64
 }
 
 func (s *Store) trackRows(collection string) *rowRead {
@@ -1448,18 +1443,6 @@ func unionPartIDs(groups ...[]string) []string {
 	return ids
 }
 
-func (s *Store) readAssignments(ctx context.Context, partIDs []string) ([]PartMaterialAssignment, error) {
-	assignments := make([]PartMaterialAssignment, 0)
-	for _, id := range partIDs {
-		rows, err := s.inner.GetPartMaterialAssignments(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		assignments = append(assignments, rows...)
-	}
-	return assignments, nil
-}
-
 func indexByID[T any](rows []T, id func(T) string) map[string]T {
 	indexed := make(map[string]T, len(rows))
 	for _, row := range rows {
@@ -1984,7 +1967,7 @@ func (s *Store) deleteRows(suffix string, msg entityMessage) bool {
 	case materialVariantsEntity:
 		return deleteIDs(s.variants, msg, nil)
 	case partAssignmentsEntity:
-		return deleteIDs(s.assignments, msg, nil)
+		return deleteIDs(s.assignments, msg, s.unindexAssignment)
 	default:
 		return false
 	}
@@ -2024,8 +2007,13 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 			}
 		case PartMaterialAssignment:
 			if v.PartID == "" {
+				if _, exists := s.assignments[id]; exists {
+					s.scheduleRepair(partAssignmentsEntity)
+				}
 				return
 			}
+			s.unindexAssignment(id)
+			s.indexAssignment(v)
 		}
 		s.recordRows(msg.EntityType, id, fields)
 		changed = putRow(rows, id, row) || changed
@@ -2145,10 +2133,10 @@ func deleteIDs[T any](rows map[string]T, msg entityMessage, onRemove func(string
 		if _, ok := rows[id]; !ok {
 			return
 		}
-		delete(rows, id)
 		if onRemove != nil {
 			onRemove(id)
 		}
+		delete(rows, id)
 		changed = true
 	}
 	if len(msg.Entities) == 0 {

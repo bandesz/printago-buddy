@@ -492,6 +492,7 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	}
 	nextByPrinter := NextJobs(printers, pending, active, plan, s.processLowPriority(matchCtx))
 
+	assignments := s.partLookup(ctx)
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
 		var next *printago.PrintJob
@@ -502,7 +503,7 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 				order = plan.Rows[job.ID].Order
 			}
 		}
-		cards = append(cards, s.printerCard(ctx, printer, active, next, order, variantsByID, materialsByID))
+		cards = append(cards, s.printerCard(assignments, printer, active, next, order, variantsByID, materialsByID))
 	}
 	view := s.renderPrinterCards(banner, cards)
 	view.NextPrinter = NextPrinterAvailable(printers, active, s.printerStatMap())
@@ -683,7 +684,7 @@ func degradedPrinterCards(printers []printago.Printer) []printerCard {
 }
 
 func (s *Server) printerCard(
-	ctx context.Context,
+	assignments partLookup,
 	printer printago.Printer,
 	active []printago.PrintJob,
 	next *printago.PrintJob,
@@ -721,19 +722,19 @@ func (s *Server) printerCard(
 		card.JobName = panelJobName(current)
 		card.ShowPlaceholder = true
 		card.Thumbnail = current.PreviewURI()
-		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
+		card.Materials = JobFilaments(*current, assignments(*current), variantsByID, materialsByID)
 		card.Progress, card.TimeLeft = runningProgress(s.printStat(printer.ID, current.ID))
 	case card.Status == "error":
 		card.JobID = current.ID
 		card.JobName = panelJobName(current)
 		card.Thumbnail = current.PreviewURI()
-		card.Materials = s.jobMaterials(ctx, current, variantsByID, materialsByID)
+		card.Materials = JobFilaments(*current, assignments(*current), variantsByID, materialsByID)
 		card.Overlay = ErrorOverlay(current)
 	case card.Status == "ready":
 		card.Order = order
 		card.JobName = panelJobName(next)
 		card.Thumbnail = next.PreviewURI()
-		card.Materials = s.jobMaterials(ctx, next, variantsByID, materialsByID)
+		card.Materials = JobFilaments(*next, assignments(*next), variantsByID, materialsByID)
 	}
 	return card
 }
@@ -803,24 +804,6 @@ func runningProgress(stat realtime.PrinterStat) (string, string) {
 		left = FormatTimeLeft(*stat.PrintMinutesLeft * 60)
 	}
 	return FormatPercent(*stat.PrintPercent), left
-}
-
-func (s *Server) jobMaterials(
-	ctx context.Context,
-	job *printago.PrintJob,
-	variantsByID map[string]printago.MaterialVariant,
-	materialsByID map[string]printago.Material,
-) []JobMaterial {
-	var assignments []printago.PartMaterialAssignment
-	if job.PartID != nil {
-		rows, err := s.client.GetPartMaterialAssignments(ctx, *job.PartID)
-		if err != nil {
-			slog.Warn("web: failed to fetch part material assignments", "job", job.ID, "error", err)
-		} else {
-			assignments = rows
-		}
-	}
-	return JobFilaments(*job, assignments, variantsByID, materialsByID)
 }
 
 func (s *Server) renderPrintersTemplate(name string, data any) string {

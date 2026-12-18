@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -335,38 +334,25 @@ func groupSlotsByPrinter(slots []printago.PrinterSlot) map[string][]printago.Pri
 	return m
 }
 
-// fetchAllPartAssignments fetches part material assignments for each job concurrently.
-func fetchAllPartAssignments(
-	ctx context.Context,
-	client printago.ClientInterface,
-	jobs []printago.PrintJob,
-) map[string][]printago.PartMaterialAssignment {
-	type result struct {
-		jobID       string
-		assignments []printago.PartMaterialAssignment
-	}
-	ch := make(chan result, len(jobs))
-	var wg sync.WaitGroup
-	for _, job := range jobs {
-		if job.PartID == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(j printago.PrintJob) {
-			defer wg.Done()
-			a, err := client.GetPartMaterialAssignments(ctx, *j.PartID)
-			if err != nil {
-				slog.Warn("web: failed to fetch part material assignments", "job", j.ID, "error", err)
-			}
-			ch <- result{j.ID, a}
-		}(job)
-	}
-	wg.Wait()
-	close(ch)
+// Share one lookup per distinct part within a render, including failures.
+type partLookup func(printago.PrintJob) []printago.PartMaterialAssignment
 
-	m := make(map[string][]printago.PartMaterialAssignment, len(jobs))
-	for r := range ch {
-		m[r.jobID] = r.assignments
+func (s *Server) partLookup(ctx context.Context) partLookup {
+	cache := map[string][]printago.PartMaterialAssignment{}
+	return func(job printago.PrintJob) []printago.PartMaterialAssignment {
+		if job.PartID == nil || *job.PartID == "" {
+			return nil
+		}
+		id := *job.PartID
+		rows, ok := cache[id]
+		if !ok {
+			var err error
+			rows, err = s.client.GetPartMaterialAssignments(ctx, id)
+			if err != nil {
+				slog.Warn("web: failed to fetch part material assignments", "job", job.ID, "error", err)
+			}
+			cache[id] = rows
+		}
+		return rows
 	}
-	return m
 }

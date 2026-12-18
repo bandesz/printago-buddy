@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -231,10 +232,21 @@ func (c *Client) ConfirmPrinterReady(ctx context.Context, printerID string, read
 // describing what filament is required in each slot.
 func (c *Client) GetPartMaterialAssignments(ctx context.Context, partID string) ([]PartMaterialAssignment, error) {
 	var assignments []PartMaterialAssignment
-	if err := c.do(ctx, http.MethodGet, "/v1/part-material-assignments?partId="+partID, nil, &assignments); err != nil {
-		return nil, err
+	const limit = 1000
+	for {
+		path := fmt.Sprintf("/v1/part-material-assignments?partId=%s&limit=%d&sort=id", url.QueryEscape(partID), limit)
+		if len(assignments) > 0 {
+			path += fmt.Sprintf("&offset=%d", len(assignments))
+		}
+		var page []PartMaterialAssignment
+		if err := c.do(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		assignments = append(assignments, page...)
+		if len(page) < limit {
+			return assignments, nil
+		}
 	}
-	return assignments, nil
 }
 
 // GetPrintJobs returns every pending print job that is still visible in the

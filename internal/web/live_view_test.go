@@ -947,3 +947,44 @@ func (c *viewClient) RunQueue(context.Context) error {
 	c.record("run-queue")
 	return nil
 }
+
+func TestQueueDistinctParts(t *testing.T) {
+	api := richViewClient()
+	part := "one"
+	for i := range api.jobs {
+		api.jobs[i].PartID = &part
+	}
+	srv := newViewServer(t, api, &smartqueue.Plan{})
+	srv.BuildQueueView(t.Context(), nil)
+	assertViewCalls(t, api, "get-jobs", "get-printers", "get-slots", "get-materials", "get-variants", "get-part-assignments")
+}
+
+func TestAssignmentArrivalRefreshesBothViews(t *testing.T) {
+	api := richViewClient()
+	job := api.jobs[4]
+	job.Status = "pending"
+	api.jobs = []printago.PrintJob{job}
+	api.printers[0].IsOnline = true
+	api.activeJobs = []printago.PrintJob{{ID: "active", Status: "printing", AssignedPrinterID: &api.printers[0].ID, PartID: job.PartID}}
+	api.partErr = errors.New("temporarily unavailable")
+	store := printago.NewStore(api)
+	ctx := t.Context()
+	store.Connected(ctx)
+	hub := NewHub(newSwitchServer(t, store, &stubScheduler{plan: &smartqueue.Plan{}}))
+	store.SetOnChange(func() { hub.Refresh(ctx) })
+	hub.Refresh(ctx)
+	check := func(want bool) {
+		t.Helper()
+		for page, html := range map[string]string{"queue": rowByID(t, hub.view, job.ID).HTML, "printers": hub.printers.HTML} {
+			if strings.Contains(html, "Crimson") != want {
+				t.Fatalf("%s Crimson want %v: %s", page, want, html)
+			}
+		}
+	}
+	check(false)
+	api.partErr = nil
+	if _, err := store.GetPartMaterialAssignments(ctx, *job.PartID); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+}

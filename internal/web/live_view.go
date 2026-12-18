@@ -82,7 +82,7 @@ func (s *Server) BuildQueueView(ctx context.Context, previous *QueueView) *Queue
 		return s.queueLoadError(previous, "Failed to load material variants: "+err.Error())
 	}
 
-	assignments := fetchAllPartAssignments(ctx, s.client, jobs)
+	assignments := s.partLookup(ctx)
 	plan := s.currentPlan()
 	view := s.queueSuccess(jobs, printers, slots, materials, variants, assignments, plan)
 	view.NextPrinter = NextPrinterAvailable(printers, nil, s.printerStatMap())
@@ -113,7 +113,7 @@ func (s *Server) queueSuccess(
 	slots []printago.PrinterSlot,
 	materials []printago.Material,
 	variants []printago.MaterialVariant,
-	assignments map[string][]printago.PartMaterialAssignment,
+	assignments partLookup,
 	plan *smartqueue.Plan,
 ) *QueueView {
 	smartOn := plan != nil && plan.Enabled
@@ -138,7 +138,7 @@ func (s *Server) queueSuccess(
 		if job.Priority == 1000 {
 			section = "low"
 		}
-		jobAssignments := assignments[job.ID]
+		jobAssignments := assignments(job)
 		name, order := assignedTarget(plan, job.ID)
 		pending = append(pending, queuedJob{
 			section: section,

@@ -1300,11 +1300,8 @@ func TestStoreSnapshotPartAssignmentFailureKeepsRows(t *testing.T) {
 	if gotParts["part-1"] != 1 || gotParts["part-2"] != 1 || len(gotParts) != 2 {
 		t.Fatalf("part assignment calls = %+v, want part-1 and part-2 once", calls)
 	}
-	if _, ok := store.PartMaterialAssignments()["a-new"]; ok {
-		t.Fatal("partial assignment read was stored")
-	}
-	if got := store.PartMaterialAssignments()["a1"]; got.PartID != "part-1" || got.MaterialID != "m1" {
-		t.Errorf("a1 = %+v, want the previous assignment", got)
+	if _, ok := store.PartMaterialAssignments()["a-new"]; !ok {
+		t.Fatal("lost successful part during partial failure")
 	}
 	if _, ok := store.PartMaterialAssignments()["a2"]; !ok {
 		t.Fatal("previous assignment a2 was removed")
@@ -4374,14 +4371,10 @@ func TestStoreRefreshPartAssignmentsFailureKeepsRows(t *testing.T) {
 
 	store.RefreshPartAssignments(context.Background())
 
-	if _, ok := store.PartMaterialAssignments()["a-new"]; ok {
-		t.Fatal("partial assignment read was stored")
+	if _, ok := store.PartMaterialAssignments()["a-new"]; !ok {
+		t.Fatal("lost successful part during partial failure")
 	}
-	got, ok := store.PartMaterialAssignments()["a1"]
-	if !ok || got.PartID != "part-1" || got.MaterialID != "m1" {
-		t.Errorf("a1 = %+v present %v, want the previous assignment", got, ok)
-	}
-	got, ok = store.PartMaterialAssignments()["a2"]
+	got, ok := store.PartMaterialAssignments()["a2"]
 	if !ok || got.PartID != "part-2" || got.MaterialID != "m2" {
 		t.Errorf("a2 = %+v present %v, want the previous assignment", got, ok)
 	}
@@ -4874,11 +4867,8 @@ func TestStoreRefreshActivePrintJobsPartIDs(t *testing.T) {
 
 	store.RefreshPartAssignments(ctx)
 
-	if _, ok := store.PartMaterialAssignments()["a-new"]; ok {
-		t.Fatal("failed assignment read replaced the map")
-	}
-	if got := store.PartMaterialAssignments()["a-pending"]; got.MaterialID != "m-old" {
-		t.Errorf("a-pending = %+v, want the previous assignment", got)
+	if _, ok := store.PartMaterialAssignments()["a-new"]; !ok {
+		t.Fatal("lost successful part during partial failure")
 	}
 	if got := store.PartMaterialAssignments()["a-active"]; got.PartID != partActive || got.MaterialID != "m-old" {
 		t.Errorf("a-active = %+v, want the previous assignment", got)
@@ -7622,5 +7612,102 @@ func TestStoreMalformedPatchDuringRead(t *testing.T) {
 				t.Fatal("malformed patch preserved a row omitted from REST")
 			}
 		})
+	}
+}
+
+func TestAssignmentDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		c := &snapshotClient{blockGetAssignments: func() { <-release }, assignments: map[string][]printago.PartMaterialAssignment{"p": {{ID: "a", PartID: "p"}, {ID: "b", PartID: "p"}}}}
+		s := printago.NewStore(c)
+		go s.Run(t.Context())
+		get := func(part string, want int) {
+			rows, err := s.GetPartMaterialAssignments(t.Context(), part)
+			if err != nil || len(rows) != want {
+				t.Errorf("%s: %+v, %v, want %d", part, rows, err, want)
+			}
+		}
+		go get("p", 0)
+		go get("p", 0)
+		synctest.Wait()
+		if n := partAssignmentCalls(c)["p"]; n != 1 {
+			t.Errorf("calls during miss %d", n)
+		}
+		applyEntity(t, s, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"a":{"id":"a","partId":"q"}`, ""))
+		applyEntity(t, s, assignmentTopic, entityEnvelope("DELETE", "part_material_assignments", `"b":{"id":"b"}`, ""))
+		close(release)
+		synctest.Wait()
+		get("p", 0)
+		c.assignments["q"] = []printago.PartMaterialAssignment{{ID: "a", PartID: "q"}}
+		get("q", 1)
+		applyEntity(t, s, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", "", `{"a":{"partId":{"new":"p"}}}`))
+		get("q", 0)
+		get("p", 1)
+		applyEntity(t, s, assignmentTopic, entityEnvelope("DELETE", "part_material_assignments", `"a":{"id":"a"}`, ""))
+		get("p", 0)
+		if calls := partAssignmentCalls(c); calls["p"] != 1 || calls["q"] != 1 {
+			t.Fatalf("calls %v", calls)
+		}
+	})
+}
+
+func TestAssignmentRetry(t *testing.T) {
+	a, b := "a", "b"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "1", PartID: &a}, {ID: "2", PartID: &b}}, assignmentErr: map[string]error{a: errors.New("failed")}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	if _, err := s.GetPartMaterialAssignments(t.Context(), a); err == nil {
+		t.Fatal("failure became known empty")
+	}
+	c.assignmentErr = nil
+	changes, stop := s.SubscribeChanges()
+	defer stop()
+	for _, id := range []string{a, b, a, b} {
+		if rows, err := s.GetPartMaterialAssignments(t.Context(), id); err != nil || rows == nil || len(rows) != 0 {
+			t.Fatalf("%s: %v %v", id, rows, err)
+		}
+	}
+	if calls := partAssignmentCalls(c); calls[a] != 3 || calls[b] != 1 {
+		t.Fatalf("calls %v", calls)
+	}
+	select {
+	case change := <-changes:
+		if change&printago.AssignmentsChanged == 0 {
+			t.Fatal(change)
+		}
+	default:
+		t.Fatal("no arrival notification")
+	}
+}
+
+func TestAssignmentArrivalDoesNotReenterRender(t *testing.T) {
+	s := printago.NewStore(&snapshotClient{})
+	depth := 0
+	s.SetOnChange(func() {
+		depth++
+		defer func() { depth-- }()
+		if depth > 1 {
+			t.Error("recursive render")
+			return
+		}
+		_, _ = s.GetPartMaterialAssignments(t.Context(), "second")
+	})
+	_, _ = s.GetPartMaterialAssignments(t.Context(), "first")
+}
+
+func TestAssignmentReconnectFencesDemand(t *testing.T) {
+	c := loadedClient()
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.blockGetAssignments = blockFirstCall(entered, release)
+	s := printago.NewStore(c)
+	done := startRefresh(t, entered, func() { _, _ = s.GetPartMaterialAssignments(t.Context(), "part-1") })
+	c.mu.Lock()
+	c.assignments = nil
+	c.mu.Unlock()
+	s.Connected(t.Context())
+	close(release)
+	waitSnapshot(t, done)
+	if rows, err := s.GetPartMaterialAssignments(t.Context(), "part-1"); err != nil || len(rows) != 0 {
+		t.Fatalf("stale demand %v %v", rows, err)
 	}
 }

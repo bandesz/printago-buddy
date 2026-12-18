@@ -1,0 +1,234 @@
+package printago
+
+import (
+	"context"
+	"errors"
+
+	"sort"
+	"time"
+)
+
+// A row from MQTT establishes membership but cannot establish completeness.
+// assignmentLoaded has no entry for unknown parts, false for failed reads and
+// true after a successful list (including an empty one).
+func (s *Store) indexAssignment(row PartMaterialAssignment) {
+	if s.assignmentIDs[row.PartID] == nil {
+		s.assignmentIDs[row.PartID] = map[string]bool{}
+	}
+	s.assignmentIDs[row.PartID][row.ID] = true
+}
+
+func (s *Store) unindexAssignment(id string) {
+	part := s.assignments[id].PartID
+	ids := s.assignmentIDs[part]
+	delete(ids, id)
+	if len(ids) == 0 {
+		delete(s.assignmentIDs, part)
+	}
+}
+
+func (s *Store) partAssignments(part string) []PartMaterialAssignment {
+	ids := s.assignmentIDs[part]
+	rows := make([]PartMaterialAssignment, 0, len(ids))
+	for id := range ids {
+		rows = append(rows, s.assignments[id])
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	return rows
+}
+
+type assignmentRead struct {
+	done chan struct{}
+	err  error
+}
+
+// GetPartMaterialAssignments joins a current lookup, including snapshot reads.
+// Failed reads return last known rows with an error and remain retryable.
+func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]PartMaterialAssignment, error) {
+	s.mu.Lock()
+	for !s.assignmentLoaded[part] {
+		var batch chan struct{}
+		for window := range s.rowReads {
+			if window.assignmentsDone != nil && !s.staleRead(window.stamp) {
+				batch = window.assignmentsDone
+				break
+			}
+		}
+		if batch == nil {
+			break
+		}
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-batch:
+		}
+		s.mu.Lock()
+	}
+	if s.assignmentLoaded[part] {
+		rows := s.partAssignments(part)
+		s.mu.Unlock()
+		return rows, nil
+	}
+	if call := s.assignmentReads[part]; call != nil {
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.partAssignments(part), call.err
+	}
+	call := &assignmentRead{done: make(chan struct{})}
+	s.assignmentReads[part] = call
+	window := s.trackRows(partAssignmentsEntity)
+	s.mu.Unlock()
+	rows, err := s.readPart(ctx, part)
+	s.mu.Lock()
+	delete(s.rowReads, window)
+	if s.assignmentReads[part] == call {
+		delete(s.assignmentReads, part)
+	}
+	switch {
+	case s.staleRead(window.stamp) || window.superseded || window.repair != s.repair[partAssignmentsEntity]:
+		err = context.Canceled
+	case err != nil:
+		s.assignmentLoaded[part] = false
+	default:
+		touched := window.touched[partAssignmentsEntity]
+		for id := range s.assignmentIDs[part] {
+			if !touched[id] {
+				s.unindexAssignment(id)
+				delete(s.assignments, id)
+			}
+		}
+		for _, row := range rows {
+			if !touched[row.ID] {
+				s.unindexAssignment(row.ID)
+				s.assignments[row.ID] = row
+				s.indexAssignment(row)
+			}
+		}
+		s.assignmentLoaded[part] = true
+		s.publish(AssignmentsChanged)
+	}
+	call.err = err
+	close(call.done)
+	out := s.partAssignments(part)
+	s.mu.Unlock()
+	if err == nil {
+		s.assignmentArrived()
+	}
+	return out, err
+}
+
+// The web change callback renders both pages synchronously and may discover
+// more missing parts. Fold those arrivals into one follow-up render.
+func (s *Store) assignmentArrived() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notifyingAssignments {
+		s.assignmentsDirty = true
+		return
+	}
+	s.notifyingAssignments = true
+	for {
+		s.assignmentsDirty = false
+		s.mu.Unlock()
+		s.changed()
+		s.mu.Lock()
+		if !s.assignmentsDirty {
+			break
+		}
+	}
+	s.notifyingAssignments = false
+}
+
+func (s *Store) readPart(ctx context.Context, part string) ([]PartMaterialAssignment, error) {
+	rows, err := s.inner.GetPartMaterialAssignments(ctx, part)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.ID == "" || row.PartID != part {
+			return nil, errors.New("invalid assignment identity")
+		}
+	}
+	return rows, ctx.Err()
+}
+
+type assignmentBatch struct {
+	loaded map[string]bool
+	rows   map[string]PartMaterialAssignment
+}
+
+func (s *Store) readAssignments(ctx context.Context, parts []string) assignmentBatch {
+	b := assignmentBatch{loaded: map[string]bool{}, rows: map[string]PartMaterialAssignment{}}
+	for _, part := range parts {
+		rows, err := s.readPart(ctx, part)
+		b.loaded[part] = err == nil
+		for _, row := range rows {
+			b.rows[row.ID] = row
+		}
+	}
+	return b
+}
+
+func (s *Store) saveAssignments(window *rowRead, b assignmentBatch, now time.Time) {
+	complete := true
+	for part, loaded := range b.loaded {
+		if loaded {
+			continue
+		}
+		complete = false
+		for id := range s.assignmentIDs[part] {
+			if _, moved := b.rows[id]; !moved {
+				b.rows[id] = s.assignments[id]
+			}
+		}
+	}
+	before := s.revision
+	s.saveRows(window, partAssignmentsEntity, b.rows, &s.assignments)
+	clear(s.assignmentIDs)
+	for _, row := range s.assignments {
+		s.indexAssignment(row)
+	}
+	if before == s.revision {
+		for part, ok := range b.loaded {
+			if ok && !s.assignmentLoaded[part] {
+				s.publish(AssignmentsChanged)
+				break
+			}
+		}
+	}
+	s.assignmentLoaded = b.loaded
+	if complete {
+		s.restAt[partAssignmentsEntity] = now
+		s.repaired(partAssignmentsEntity, window.repair)
+	}
+}
+
+// RefreshPartAssignments reconciles current pending and active parts.
+func (s *Store) RefreshPartAssignments(ctx context.Context) {
+	s.mu.Lock()
+	window := s.trackRows(partAssignmentsEntity)
+	window.assignmentsDone = make(chan struct{})
+	s.mu.Unlock()
+	b := s.readAssignments(ctx, s.storedPartIDs())
+	s.mu.Lock()
+	delete(s.rowReads, window)
+	close(window.assignmentsDone)
+	if s.staleRead(window.stamp) || ctx.Err() != nil || window.superseded || s.staleRepair(ctx, partAssignmentsEntity, window.repair) {
+		s.mu.Unlock()
+		return
+	}
+	before := s.revision
+	s.saveAssignments(window, b, s.now())
+	changed := s.revision != before
+	s.mu.Unlock()
+	if changed {
+		s.changed()
+	}
+}

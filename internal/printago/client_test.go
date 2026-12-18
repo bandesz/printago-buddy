@@ -1904,3 +1904,25 @@ func TestRequestErrorsRedacted(t *testing.T) {
 		t.Errorf("request data in logs: %s", got)
 	}
 }
+
+func TestAssignmentPagination(t *testing.T) {
+	_, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("partId") != "x&y" || q.Get("limit") != "1000" {
+			t.Errorf("query %v", q)
+		}
+		if q.Get("offset") == "1000" {
+			_, _ = w.Write([]byte(`[{"id":"last","partId":"x&y"}]`))
+			return
+		}
+		rows := make([]printago.PartMaterialAssignment, 1000)
+		for i := range rows {
+			rows[i] = printago.PartMaterialAssignment{ID: fmt.Sprint(i), PartID: "x&y"}
+		}
+		_ = json.NewEncoder(w).Encode(rows)
+	}))
+	rows, err := client.GetPartMaterialAssignments(t.Context(), "x&y")
+	if err != nil || len(rows) != 1001 || rows[1000].ID != "last" {
+		t.Fatalf("got %d %v", len(rows), err)
+	}
+}
