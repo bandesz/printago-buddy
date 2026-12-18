@@ -246,6 +246,9 @@ func (s *Scheduler) recompute(ctx context.Context) (result error) {
 	defer cancel()
 	gen, err := s.beginPass(ctx)
 	if err != nil {
+		// The saved priority invalidated the active pass, but this
+		// request can no longer replace it.
+		s.signal()
 		return err
 	}
 	defer s.endPass()

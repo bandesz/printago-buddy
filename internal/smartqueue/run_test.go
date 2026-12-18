@@ -305,6 +305,33 @@ func TestFailedPassDoesNotDelayRetry(t *testing.T) {
 	})
 }
 
+func TestQuietQueueAppliesPriorityAfterWaiterCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newEnableEnv(t)
+		saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+		api := &eventAPI{enableAPI: env.api, block: make(chan struct{})}
+		sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path})
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go sched.Run(ctx)
+		synctest.Wait()
+
+		request, cancel := context.WithCancel(ctx)
+		result := make(chan error, 1)
+		go func() { result <- sched.Prioritize(request, "young") }()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("priority waiter returned %v", err)
+		}
+		close(api.block)
+		synctest.Wait()
+		if plan := sched.Snapshot(); plan == nil || plan.Rows["young"].PrinterID != "p1" {
+			t.Fatalf("saved priority missing after matching resumed: %+v", plan)
+		}
+	})
+}
+
 func TestQuietQueueRetriesFailedPriority(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
