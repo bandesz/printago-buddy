@@ -121,6 +121,8 @@ type Store struct {
 
 	connection       context.Context
 	cancelConnection context.CancelFunc
+	outage           context.Context
+	automation       [2]automationEpoch
 	queueReady       bool
 	refreshes        map[string]refreshState
 	workers          sync.WaitGroup
@@ -1066,6 +1068,8 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 
 func (s *Store) pauseAutomation() {
 	s.paused = true
+	s.outage = nil
+	clear(s.automation[:])
 	if s.cancelConnection != nil {
 		s.cancelConnection()
 	}
@@ -1078,13 +1082,22 @@ const (
 	FilamentAutomation
 )
 
+type automationEpoch struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 func (s *Store) automationConnection(kind AutomationKind) context.Context {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.readyLocked(kind) {
 		return nil
 	}
-	return s.connection
+	epoch := &s.automation[kind]
+	if epoch.ctx == nil {
+		epoch.ctx, epoch.cancel = context.WithCancel(s.connection)
+	}
+	return epoch.ctx
 }
 
 type connectionKey struct{}
@@ -1131,6 +1144,12 @@ func (s *Store) ConnectionLost() {
 	s.pauseAutomation()
 	s.queue = nil
 	s.lostAt = s.now()
+	// Keep scoped reads alive until the next snapshot or shutdown. Never
+	// use this generation for automation or MQTT delivery.
+	clear(s.repairing)
+	if !s.stopApply {
+		s.outage, s.cancelConnection = context.WithCancel(context.WithValue(context.Background(), recoveryRequest, true))
+	}
 	s.publish(HealthChanged)
 	s.generation++
 	s.signal()
@@ -1196,7 +1215,7 @@ func (s *Store) DataStatusText() string {
 	return ""
 }
 
-// Run reconciles connected collections and joins the workers on shutdown.
+// Run reconciles collections and joins the workers on shutdown.
 func (s *Store) Run(ctx context.Context) {
 	s.mu.Lock()
 	short, status := s.shortEvery, s.statusEvery

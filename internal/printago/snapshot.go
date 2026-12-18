@@ -92,6 +92,16 @@ func (s *Store) SubscribeChanges() (<-chan Change, func()) {
 }
 
 func (s *Store) publish(change Change) {
+	// A recovered collection permits new passes only. Cancel the affected
+	// epochs before waking subscribers, including on malformed MQTT events.
+	if change&HealthChanged != 0 {
+		for kind, epoch := range s.automation {
+			if epoch.cancel != nil && !s.readyLocked(AutomationKind(kind)) {
+				epoch.cancel()
+				s.automation[kind] = automationEpoch{}
+			}
+		}
+	}
 	s.revision++
 	s.revisions[change]++
 	for ch := range s.listeners {
@@ -145,7 +155,7 @@ func (s *Store) scheduleRepair(collection string) {
 	// reads keep their own touched rows until their responses arrive.
 	s.repairEvents[collection] = map[string]map[string]fieldChange{}
 	s.publish(HealthChanged)
-	s.startRefresh(collection)
+	s.startRefresh(s.connection, collection)
 }
 
 type repairTargetKey struct{}

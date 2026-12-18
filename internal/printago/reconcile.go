@@ -36,7 +36,11 @@ func (s *Store) recordRefresh(name string, failed bool) {
 func (s *Store) reconcile(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx.Err() != nil || s.paused || s.connection == nil || s.connection.Err() != nil {
+	parent := s.connection
+	if s.paused {
+		parent = s.outage
+	}
+	if ctx.Err() != nil || parent == nil || parent.Err() != nil {
 		return
 	}
 	for name, state := range s.refreshes {
@@ -58,18 +62,18 @@ func (s *Store) reconcile(ctx context.Context) {
 			}
 		}
 		if time.Since(state.at) >= interval {
-			s.startRefresh(name)
+			s.startRefresh(parent, name)
 		}
 	}
 }
 
 // Periodic reads and MQTT repairs share one worker per collection and generation.
-func (s *Store) startRefresh(name string) {
+func (s *Store) startRefresh(parent context.Context, name string) {
 	if s.stopApply || s.repairing[name] {
 		return
 	}
 	s.repairing[name] = true
-	parent, gen, scheduled := s.connection, s.generation, s.refreshes[name]
+	gen, scheduled := s.generation, s.refreshes[name]
 	s.workers.Go(func() { s.runRefresh(parent, gen, name, scheduled) })
 }
 

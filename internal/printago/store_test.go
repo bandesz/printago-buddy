@@ -7949,11 +7949,10 @@ func TestReconciliationTimeoutAndDisconnect(t *testing.T) {
 		}
 		s.ConnectionLost()
 		synctest.Wait()
-		before := len(c.snapshotCalls())
-		time.Sleep(30 * time.Minute)
+		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		if before != len(c.snapshotCalls()) {
-			t.Fatal("requests continued during disconnect")
+		if calls := c.snapshotCalls(); callCount(calls, "GetPrintJobs") != 3 || callCount(calls, "GetPrinters") != 1 || s.Snapshot().Ready {
+			t.Fatal("expected scoped retry while paused", calls)
 		}
 		c.mu.Lock()
 		c.onGetPrintJobs = nil
@@ -7961,7 +7960,7 @@ func TestReconciliationTimeoutAndDisconnect(t *testing.T) {
 		s.Connected(ctx)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if !s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPrintJobs") != 3 {
+		if !s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPrintJobs") != 4 {
 			t.Fatal("expected one reconnect snapshot")
 		}
 	})
@@ -7987,5 +7986,53 @@ func TestReconciliationRetriesOnlyFailedStartupParts(t *testing.T) {
 		if !s.Snapshot().Ready || callCount(c.snapshotCalls(), "GetPartMaterialAssignments") != 3 {
 			t.Fatal("expected only failed startup part to retry")
 		}
+	})
+}
+
+func TestAutomationBetweenWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		s := printago.NewStore(c)
+		s.Connected(t.Context())
+		go s.Run(t.Context())
+		begin := func(kind printago.AutomationKind) context.Context {
+			ctx, cancel, ok := printago.BeginAutomation(t.Context(), s, kind)
+			if !ok || printago.AutomationError(ctx) != nil {
+				t.Fatal("first write blocked", kind)
+			}
+			t.Cleanup(cancel)
+			return ctx
+		}
+		queue, tags := begin(printago.QueueAutomation), begin(printago.FilamentAutomation)
+		c.materialsErr = errors.New("offline")
+		s.RefreshMaterials(t.Context())
+		if printago.AutomationError(queue) != nil || printago.AutomationError(tags) == nil {
+			t.Error("only tag writes should stop")
+		}
+		c.materialsErr = nil
+		s.RefreshMaterials(t.Context())
+		if printago.AutomationError(tags) == nil {
+			t.Error("old tag pass revived")
+		}
+		tags = begin(printago.FilamentAutomation)
+		c.printersErr = errors.New("offline")
+		s.RefreshPrinters(t.Context())
+		if printago.AutomationError(queue) == nil || printago.AutomationError(tags) == nil {
+			t.Error("critical failure allowed second write")
+		}
+		c.printersErr = nil
+		s.RefreshPrinters(t.Context())
+		if printago.AutomationError(queue) == nil || printago.AutomationError(tags) == nil {
+			t.Error("old passes revived")
+		}
+		queue = begin(printago.QueueAutomation)
+		if err := s.Apply(printerTopic, []byte("{")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if printago.AutomationError(queue) == nil {
+			t.Error("repair allowed stale write")
+		}
+		begin(printago.QueueAutomation)
 	})
 }
