@@ -35,27 +35,25 @@ type printersLiveData struct {
 // printerCard is one floor block. running, ready, error, unmatched, and offline
 // render their blocks. Any other status renders the name only.
 type printerCard struct {
-	Presentation    jobPresentation
-	SmartQueueOn    bool
-	ID              string
-	Name            string
-	Status          string
-	ReadyChecked    bool
-	ChamberOn       bool
-	ShowPlaceholder bool
-	Thumbnail       string
-	Materials       []JobMaterial
-	Progress        string
-	TimeLeft        string
-	Overlay         string
-	Badge           string
-	JobName         string
-	JobID           string
-	Order           int
-	Temps           []string
-	LocalPrint      bool
-	Plug            bool
-	PlugState       string
+	Presentation jobPresentation
+	ID           string
+	Name         string
+	Status       string
+	ReadyChecked bool
+	ChamberOn    bool
+	Thumbnail    string
+	Materials    []JobMaterial
+	Progress     string
+	TimeLeft     string
+	Overlay      string
+	Badge        string
+	JobName      string
+	JobID        string
+	Order        int
+	Temps        []string
+	LocalPrint   bool
+	Plug         bool
+	PlugState    string
 }
 
 // readyConfirmKey marks the refresh started by a successful ready post.
@@ -657,7 +655,7 @@ func printerCardFor(p *presentation, printer printago.Printer, stat realtime.Pri
 	if job, ok := p.next[printer.ID]; ok {
 		next = &job
 	}
-	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady, SmartQueueOn: p.plan != nil && p.plan.Enabled}
+	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady}
 	card.Temps = FormatHeaters(stat.Heaters)
 	current := CurrentJob(printer, p.active)
 	card.Status = Classify(printer.IsOnline, current, next)
@@ -679,7 +677,6 @@ func printerCardFor(p *presentation, printer printago.Printer, stat realtime.Pri
 	switch {
 	case card.LocalPrint:
 		card.JobName = localJobName(stat.TaskName)
-		card.ShowPlaceholder = true
 		card.Progress, card.TimeLeft = runningProgress(stat)
 	case card.Status == "running", card.Status == "error", card.Status == "ready":
 		job := current
@@ -693,7 +690,6 @@ func printerCardFor(p *presentation, printer printago.Printer, stat realtime.Pri
 		card.JobName, card.Thumbnail, card.Materials, card.Order = data.Name, data.Thumbnail, data.Materials, data.Order
 		switch card.Status {
 		case "running":
-			card.ShowPlaceholder = true
 			if current.ID != "" && stat.PrintJobID == current.ID {
 				card.Progress, card.TimeLeft = runningProgress(stat)
 			}

@@ -73,8 +73,8 @@ func TestReplayBurst(t *testing.T) {
 			t.Fatalf("placements %v %v rows %d calls %v", plan.Rows["j00"], plan.Rows["j01"], len(plan.Rows), api.calls)
 		}
 		q, p := server.BuildQueueView(ctx, nil), server.BuildPrintersView(ctx)
-		for _, html := range []string{q.SnapshotHTML, p.HTML} {
-			for _, want := range []string{"Preview", `data-job-id="j00"`, `data-job-id="j01"`, "Clip"} {
+		for label, html := range map[string]string{"Preview": q.SnapshotHTML, "Next": p.HTML} {
+			for _, want := range []string{label, `data-job-id="j00"`, `data-job-id="j01"`, "Clip"} {
 				if !strings.Contains(html, want) {
 					t.Fatalf("missing %s in %.900s", want, html)
 				}
@@ -170,7 +170,7 @@ func TestReplayInterruptedRestart(t *testing.T) {
 			t.Fatalf("leftover %+v", j)
 		}
 	}
-	if !api.settings.PlateMerging.AutomaticMerging || api.runCalls != 1 || server.BuildQueueView(ctx, nil).SmartQueueOn || !strings.Contains(server.BuildPrintersView(ctx).HTML, ">Preview<") {
+	if !api.settings.PlateMerging.AutomaticMerging || api.runCalls != 1 || server.BuildQueueView(ctx, nil).SmartQueueOn || !strings.Contains(server.BuildPrintersView(ctx).HTML, ">Next<") {
 		t.Fatalf("cleanup %v", api.calls)
 	}
 }

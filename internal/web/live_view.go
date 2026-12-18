@@ -72,10 +72,33 @@ type jobPresentation struct {
 	Materials           []JobMaterial
 }
 
+func plateName(tag string) string {
+	name := strings.TrimPrefix(tag, "build_plate_")
+	switch name {
+	case "bambu_gold":
+		return "Bambu Gold"
+	case "generic_black_gold":
+		return "Generic black/gold"
+	case "biqu_blue":
+		return "BIQU blue"
+	case "fysetc_grey", "fysetc_gray":
+		return "FYSETC grey"
+	}
+	name = strings.ReplaceAll(name, "_", " ")
+	if len(name) > 0 && name[0] >= 'a' && name[0] <= 'z' {
+		return strings.ToUpper(name[:1]) + name[1:]
+	}
+	return name
+}
+
 func (p *presentation) job(job printago.PrintJob, rows []printago.PartMaterialAssignment) jobPresentation {
 	_, order := assignedTarget(p.plan, job.ID)
+	plates := smartqueue.RequiredPlates(job.RequiredPrinterTags)
+	for i, tag := range plates {
+		plates[i] = plateName(tag)
+	}
 	return jobPresentation{ID: job.ID, Name: panelJobName(&job), Thumbnail: job.PreviewURI(), Priority: job.Priority, Order: order,
-		Plates: smartqueue.RequiredPlates(job.RequiredPrinterTags), Materials: JobFilaments(job, rows, p.variants, p.materials)}
+		Plates: plates, Materials: JobFilaments(job, rows, p.variants, p.materials)}
 }
 
 // Capture one store revision for both pages. Plain REST clients retain the

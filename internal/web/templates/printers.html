@@ -1,9 +1,8 @@
 {{define "job-preview"}}
-<div class="thumbnail-wrap">
 {{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
-{{if eq .Status "ready"}}<div class="next-label">{{if .SmartQueueOn}}Next{{else}}Preview{{end}}</div>{{end}}
-{{if gt .Order 0}}<span id="assignment-order-{{.ID}}" class="assignment-order">{{.Order}}</span>{{end}}
-</div>
+{{if eq .Status "ready"}}<div class="next-label">Next</div>{{end}}
+{{if and (eq .Status "ready") (gt .Order 0)}}<span id="assignment-order-{{.ID}}" class="assignment-order">{{.Order}}</span>{{end}}
+{{template "plate-label" .Presentation.Plates}}
 {{end}}
 
 {{define "materials"}}
@@ -41,12 +40,8 @@
 <span class="status-badge">{{.Badge}}</span>
 {{if .Temps}}<div id="panel-temps">{{range .Temps}}<div class="panel-temp">{{.}}</div>{{end}}</div>{{end}}
 {{if .JobName}}
+<div class="thumbnail-wrap">{{template "job-preview" .}}</div>
 <div id="panel-job-name">{{.JobName}}</div>
-{{template "job-preview" .}}
-{{if eq .Status "ready"}}<div class="setup-job" data-job-id="{{.Presentation.ID}}">
-{{template "job-meta" .Presentation}}
-<div class="job-meta">{{.Presentation.ID}}</div>
-</div>{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
@@ -75,12 +70,11 @@
     .empty { color: #64748b; font-size: 14px; }
     #printers { display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: 16px; }
     article.printer {
-        width: 240px; height: 320px; position: relative;
+        width: 240px; min-height: 320px; padding-bottom: 12px; position: relative;
         background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
         overflow: hidden; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
     }
-    article.printer.status-ready { height: auto; min-height: 320px; padding-bottom: 12px; }
-    .setup-job { margin: 8px 12px 0; font-size: 14px; overflow-wrap: anywhere; }
+    .card-job-name { font-weight: 700; margin: 8px 12px 0; font-size: 14px; overflow-wrap: anywhere; }
     .page-head, .page-status { flex-wrap: wrap; }
     article.printer::before {
         content: ""; display: block; height: 6px; background: #94a3b8;
@@ -124,24 +118,13 @@
     .thumbnail-wrap { position: relative; width: 216px; height: 148px; margin: 4px 12px 0; }
     .thumbnail-wrap .job-thumbnail,
     .thumbnail-wrap .job-thumbnail-placeholder { margin: 0; }
-    .next-label {
-        position: absolute; top: 6px; left: 6px;
+    .thumbnail-wrap :is(.next-label, .assignment-order) {
         background: rgba(15, 23, 42, 0.82); color: #fff;
         font-size: 11px; font-weight: 700; line-height: 1.2;
         padding: 2px 6px; border-radius: 4px; pointer-events: none;
     }
-    .assignment-order {
-        position: absolute; top: 6px; right: 6px;
-        background: rgba(15, 23, 42, 0.82); color: #fff;
-        font-size: 11px; font-weight: 700; line-height: 1.2;
-        padding: 2px 6px; border-radius: 4px; pointer-events: none;
-    }
-    .local-print-name {
-        display: flex; align-items: center; justify-content: center;
-        box-sizing: border-box; padding: 12px; text-align: center;
-        color: #0f172a; font-size: 14px; font-weight: 700; line-height: 1.3;
-        overflow: hidden; overflow-wrap: anywhere;
-    }
+    .next-label { position: absolute; top: 6px; left: 6px; }
+    .assignment-order { position: absolute; top: 6px; right: 6px; }
     .error-overlay {
         position: absolute; bottom: 0; left: 0; right: 0;
         display: -webkit-box; -webkit-box-orient: vertical;
@@ -149,6 +132,7 @@
         background: rgba(220,38,38,0.92); color: #fff;
         font-size: 12px; font-weight: 700; padding: 4px 8px;
     }
+    .plate-label + .error-overlay { top: 0; bottom: auto; }
     .material-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 0; }
     .material-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
     .material-name { color: #334155; }
@@ -249,7 +233,7 @@
     #printer-panel-body form[action="/printers/light"] { flex: 1 0 100%; }
     #panel-temps { display: flex; flex-direction: column; gap: 2px; }
     .panel-temp { font-size: 13px; color: #334155; }
-    #panel-job-name { font-size: 15px; font-weight: 700; color: #0f172a; }
+    #panel-job-name { overflow-wrap: anywhere; font-size: 15px; font-weight: 700; color: #0f172a; }
     #panel-job-error { color: #991b1b; font-size: 13px; font-weight: 600; }
     #printer-panel-body .thumbnail-wrap { width: 100%; height: 180px; margin: 0; flex: 1 0 100%; }
     #printer-panel-body .job-thumbnail,
@@ -300,33 +284,19 @@
 {{end}}
 </div>{{end}}
 
-{{define "printer-article"}}{{if eq .Status "running"}}
-<article class="printer status-running" id="printer-{{.ID}}" data-status="running">
+{{define "printer-article"}}{{if or (eq .Status "running") (eq .Status "ready") (eq .Status "error")}}
+<article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">
 {{template "printer-head" .}}
-{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else if .ShowPlaceholder}}<div class="job-thumbnail-placeholder{{if .LocalPrint}} local-print-name{{end}}">{{if .LocalPrint}}{{.JobName}}{{end}}</div>{{end}}
+{{if .JobName}}
+<div class="thumbnail-wrap">
+{{template "job-preview" .}}
+{{if .Overlay}}<div class="error-overlay" title="{{.Overlay}}">{{.Overlay}}</div>{{end}}
+</div>
+<div class="card-job-name"{{if eq .Status "ready"}} data-job-id="{{.Presentation.ID}}"{{end}}>{{.JobName}}</div>
+{{end}}
 {{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{if .Progress}}<div class="progress" style="--progress: {{.Progress}}">{{.Progress}}</div>{{end}}
 {{if .TimeLeft}}<div class="time-left">{{.TimeLeft}}</div>{{end}}
-{{template "panel-fragment" .}}</article>
-{{else if eq .Status "ready"}}
-<article class="printer status-ready" id="printer-{{.ID}}" data-status="ready">
-{{template "printer-head" .}}
-{{template "job-preview" .}}
-{{if eq .Status "ready"}}<div class="setup-job" data-job-id="{{.Presentation.ID}}">
-<strong>{{.Presentation.Name}}</strong>
-{{template "job-meta" .Presentation}}
-<div class="job-meta">{{.Presentation.ID}}</div>
-</div>{{end}}
-{{if .Materials}}{{template "materials" .Materials}}{{end}}
-{{template "panel-fragment" .}}</article>
-{{else if eq .Status "error"}}
-<article class="printer status-error" id="printer-{{.ID}}" data-status="error">
-{{template "printer-head" .}}
-<div class="thumbnail-wrap">
-{{if .Thumbnail}}<img class="job-thumbnail" src="{{.Thumbnail}}" alt="preview">{{else}}<div class="job-thumbnail-placeholder"></div>{{end}}
-<div class="error-overlay" title="{{.Overlay}}">{{.Overlay}}</div>
-</div>
-{{if .Materials}}{{template "materials" .Materials}}{{end}}
 {{template "panel-fragment" .}}</article>
 {{else if or (eq .Status "unmatched") (eq .Status "offline")}}
 <article class="printer status-{{.Status}}" id="printer-{{.ID}}" data-status="{{.Status}}">

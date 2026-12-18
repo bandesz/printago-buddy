@@ -1105,7 +1105,8 @@ func TestGroupedSetupPresentation(t *testing.T) {
 		job.ID = id
 		api.jobs = append(api.jobs, job)
 	}
-	api.jobs[5].RequiredPrinterTags = map[string]string{"build_plate_textured": "1"}
+	api.jobs[5].RequiredPrinterTags = map[string]string{"build_plate_generic_black_gold": "1"}
+	api.jobs[5].ThumbnailURI = nil
 	api.jobs[6].Priority = 200
 	for i := range api.printers {
 		api.printers[i].IsOnline = true
@@ -1123,15 +1124,15 @@ func TestGroupedSetupPresentation(t *testing.T) {
 	for _, on := range []bool{false, true, false} {
 		plan.Enabled = on
 		queue, printers := renderQueue(t, srv), renderPrinters(t, srv)
-		header, label := "Preview", "Preview"
+		header := "Preview"
 		if on {
-			header, label = "Assignment", "Next"
+			header = "Assignment"
 		}
-		if !strings.Contains(queue, "<th>"+header+"</th>") || strings.Contains(queue, "<th>Filament Matches</th>") == on || !strings.Contains(printers, `class="next-label">`+label+"</div>") {
+		if !strings.Contains(queue, "<th>"+header+"</th>") || strings.Contains(queue, "<th>Filament Matches</th>") == on || !strings.Contains(printers, `class="next-label">Next</div>`) {
 			t.Errorf("wrong mode on=%v", on)
 		}
 		for _, page := range []string{queue, printers} {
-			for _, want := range []string{"Widget", thumb, "Crimson", "Priority 100", "build_plate_smooth", "Alpha", ">2</span>", ">1</span>", `data-job-id="one"`, `data-job-id="two"`} {
+			for _, want := range []string{"Widget", thumb, "Crimson", "Alpha", ">2</span>", ">1</span>", `data-job-id="one"`, `data-job-id="two"`} {
 				if !strings.Contains(page, want) {
 					t.Errorf("missing %s", want)
 				}
@@ -1140,7 +1141,23 @@ func TestGroupedSetupPresentation(t *testing.T) {
 				t.Error("stale printer")
 			}
 		}
-		for _, want := range []string{">x5<", "3 × Waiting for a printer", "build_plate_textured", "Priority 200"} {
+		if strings.Count(printers, `<span class="plate-label">Smooth</span>`) != 4 {
+			t.Error("missing friendly plate on cards or panels")
+		}
+		for _, hidden := range []string{"Priority ", "Required plate", "build_plate_", ">one<", ">two<", ">Preview<"} {
+			if strings.Contains(printers, hidden) {
+				t.Errorf("unexpected printer text %q", hidden)
+			}
+		}
+		for _, hidden := range []string{"Priority ", "Required plate", "build_plate_", ">other-priority<"} {
+			if strings.Contains(queue, hidden) {
+				t.Errorf("unexpected queue text %q", hidden)
+			}
+		}
+		if strings.Count(queue, `<span class="plate-label">Smooth</span>`) != 2 {
+			t.Error("expected separate plate labels for groups with different priorities")
+		}
+		for _, want := range []string{`<span class="plate-label">Generic black/gold</span>`, ">x5<", "3 × Waiting for a printer"} {
 			if !strings.Contains(queue, want) {
 				t.Errorf("missing %s", want)
 			}

@@ -1344,11 +1344,13 @@ func TestPrintersPageBadge(t *testing.T) {
 		const id = "p-wait"
 		api := newAssignedClient(readyPrinter(id, "Wait", false))
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-wait", buildURI, "")}
+		api.jobs[0].PartName = "Bracket"
 		page := renderPrinters(t, newPrintersPlanServer(t, api, assignedPlan(row("job-wait", id))))
 		assertPrinterBadge(t, page, id, "Wait", "Waiting", "ready")
 		article := articleByID(t, page, "printer-"+id)
 		assertNextLabel(t, article, true)
 		assertNextLabel(t, panelTemplate(t, page, id), true)
+		assertCardJobName(t, article, "Bracket")
 		rule := cssRule(t, page, ".next-label {")
 		for _, want := range []string{"position: absolute", "top: 6px", "left: 6px"} {
 			if !strings.Contains(rule, want) {
@@ -1423,6 +1425,7 @@ func TestPrintersPageLocalPrint(t *testing.T) {
 		api := newAssignedClient(readyPrinter(id, "Bench", false))
 		api.jobs = []printago.PrintJob{pendingPreviewJob("job-next", buildURI, "")}
 		srv := newPrintersPlanServer(t, api, assignedPlan(row("job-next", id)))
+		api.printers[0].Tags = []string{"build_plate_bambu_gold"}
 		percent := 35.0
 		minutes := 163.0
 		srv.SetPrinterStats(func() map[string]realtime.PrinterStat {
@@ -1436,7 +1439,10 @@ func TestPrintersPageLocalPrint(t *testing.T) {
 		if strings.Contains(article, buildURI) {
 			t.Fatalf("local print showed the next Printago job:\n%s", article)
 		}
-		assertLocalPrintName(t, article, "Bottom_plate_2")
+		assertCardJobName(t, article, "Bottom_plate_2")
+		if strings.Contains(article, `class="plate-label"`) {
+			t.Fatal("local print showed the printer's plate")
+		}
 		if !strings.Contains(article, "35%") || !strings.Contains(article, "2h 43m") {
 			t.Fatalf("progress missing:\n%s", article)
 		}
@@ -1456,7 +1462,7 @@ func TestPrintersPageLocalPrint(t *testing.T) {
 		})
 		page := renderPrinters(t, srv)
 		assertPrinterBadge(t, page, id, "Bench", "Paused", "running")
-		assertLocalPrintName(t, articleByID(t, page, "printer-"+id), "base3_plate_2")
+		assertCardJobName(t, articleByID(t, page, "printer-"+id), "base3_plate_2")
 		assertIdlePrinterCommands(t, page, id, false, true, true, false)
 		frag := panelTemplate(t, page, id)
 		assertPanelJob(t, frag, "base3_plate_2", "", false)
@@ -1472,7 +1478,7 @@ func TestPrintersPageLocalPrint(t *testing.T) {
 		})
 		page := renderPrinters(t, srv)
 		assertPrinterBadge(t, page, id, "Bench", "Printing", "running")
-		assertLocalPrintName(t, articleByID(t, page, "printer-"+id), "Local print")
+		assertCardJobName(t, articleByID(t, page, "printer-"+id), "Local print")
 		frag := panelTemplate(t, page, id)
 		assertPanelJob(t, frag, "Local print", "", false)
 	})
@@ -2140,29 +2146,51 @@ func assertPanelHeading(t *testing.T, frag, name, word string) {
 	}
 }
 
-func assertLocalPrintName(t *testing.T, article, name string) {
+func assertCardJobName(t *testing.T, article, name string) {
 	t.Helper()
-	at := strings.Index(article, "<template")
-	if at < 0 {
-		t.Fatalf("panel template missing:\n%s", article)
+	face := cardFace(article)
+	start := strings.Index(face, `class="card-job-name"`)
+	if start < 0 || !strings.Contains(face[:start], `class="thumbnail-wrap"`) || strings.Count(face, ">"+html.EscapeString(name)+"<") != 1 {
+		t.Fatalf("expected job name %q once below preview:\n%s", name, face)
 	}
-	card := article[:at]
-	if strings.Contains(card, "card-job-name") {
-		t.Fatalf("name is outside the placeholder:\n%s", card)
-	}
-	const open = `<div class="job-thumbnail-placeholder local-print-name">`
-	i := strings.Index(card, open)
-	if i < 0 {
-		t.Fatalf("local print placeholder missing:\n%s", card)
-	}
-	rest := card[i+len(open):]
-	end := strings.Index(rest, "</div>")
-	if end < 0 || rest[:end] != name {
-		got := ""
-		if end >= 0 {
-			got = rest[:end]
+}
+
+func TestNoPlateLabelWithoutJobPlateTag(t *testing.T) {
+	api := newAssignedClient(readyPrinter("alpha", "Alpha", true))
+	api.printers[0].Tags = []string{"build_plate_bambu_gold"}
+	job := pendingPreviewJob("clip", "", "")
+	job.PartName = "Test clip"
+	job.RequiredPrinterTags = map[string]string{"printer.id": "alpha"}
+	api.jobs = []printago.PrintJob{job}
+	srv := newPrintersPlanServer(t, api, assignedPlan(row(job.ID, "alpha")))
+	for name, page := range map[string]string{"queue": renderQueue(t, srv), "printers": renderPrinters(t, srv)} {
+		if !strings.Contains(page, "Test clip") || strings.Contains(page, `class="plate-label"`) {
+			t.Errorf("%s should show the job without a plate label", name)
 		}
-		t.Fatalf("placeholder text = %q, want %q", got, name)
+	}
+}
+
+func TestPrinterJobPreviewLabels(t *testing.T) {
+	for _, status := range []string{"printing", "paused", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			job := runningJob(status, "", "")
+			job.PartName = "Blue clip"
+			job.RequiredPrinterTags = map[string]string{"build_plate_biqu_blue": "true"}
+			api := newRunningClient(job, nil)
+			api.printers[0].Tags = []string{"build_plate_bambu_gold"}
+			page := renderPrinters(t, newPrintersServer(t, api))
+			rule := cssRule(t, page, ".plate-label {")
+			for _, want := range []string{"position: absolute", "bottom: 6px", "left: 6px"} {
+				if !strings.Contains(rule, want) {
+					t.Fatalf(".plate-label = %s, want %s", rule, want)
+				}
+			}
+			article := articleByID(t, page, "printer-p-run")
+			assertCardJobName(t, article, job.PartName)
+			if strings.Count(article, `<span class="plate-label">BIQU blue</span>`) != 2 || !strings.Contains(article, `<div id="panel-job-name">Blue clip</div>`) {
+				t.Fatalf("missing plate or job name on card or panel:\n%s", article)
+			}
+		})
 	}
 }
 
@@ -2583,8 +2611,8 @@ func TestPrintersPageAssignmentOrder(t *testing.T) {
 		assertAssignmentChip(t, alpha, "Alpha", "1")
 		assertAssignmentChip(t, beta, "Beta", "2")
 		assertNoAssignmentOrder(t, gamma)
-		if !strings.Contains(alpha, `class="next-label">Preview</div>`) {
-			t.Fatal("missing preview label")
+		if !strings.Contains(alpha, `class="next-label">Next</div>`) {
+			t.Fatal("missing Next label")
 		}
 		rule := cssRule(t, page, ".assignment-order {")
 		for _, want := range []string{"position: absolute", "top: 6px", "right: 6px"} {
@@ -4707,5 +4735,19 @@ func (cs *countedStore) assertOthersFresh(t *testing.T) {
 	}
 	if at := cs.store.PartBuildAt(); at.IsZero() || cs.now.Sub(at) > time.Minute {
 		t.Fatalf("part build clock %s is not fresh at %s", at, cs.now)
+	}
+}
+
+func TestPrinterPlateName(t *testing.T) {
+	for tag, want := range map[string]string{
+		"build_plate_bambu_gold":         "Bambu Gold",
+		"build_plate_generic_black_gold": "Generic black/gold",
+		"build_plate_biqu_blue":          "BIQU blue",
+		"build_plate_fysetc_grey":        "FYSETC grey",
+		"build_plate_textured_pei":       "Textured pei",
+	} {
+		if got := plateName(tag); got != want {
+			t.Errorf("%s: got %q, want %q", tag, got, want)
+		}
 	}
 }
