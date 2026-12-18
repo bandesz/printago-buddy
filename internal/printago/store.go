@@ -1884,10 +1884,11 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage) (bool, error) {
 	_, hasStatus := keys["status"]
 	_, known := s.indexedJob(id)
 	// Both INSERT and UPDATE can be sparse even when they include a status.
-	// For unknown jobs require identity, visibility and ordering information.
+	// Active rows can requeue with only a status patch. Require the same
+	// planning inputs before indexing either pending or active jobs.
 	complete := job.ID == id && job.CreatedAt != "" && keys["hidden"] != nil &&
 		keys["partName"] != nil && keys["queueOrder"] != nil
-	if job.Status == "pending" {
+	if job.Status == "pending" || activePrintJobStatus(job.Status) {
 		complete = complete && keys["priority"] != nil && keys["requiredPrinterTags"] != nil
 	}
 	if !hasStatus || !complete || known {

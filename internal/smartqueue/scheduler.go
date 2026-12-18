@@ -90,7 +90,7 @@ var errMatchingTruncated = errors.New("group matching truncated")
 // NewScheduler returns a scheduler that reads and writes cfg.StateFile.
 // settingsPending starts set so the first enabled poll pauses Printago matching.
 func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
-	return &Scheduler{
+	s := &Scheduler{
 		client:          client,
 		stateOps:        make(chan struct{}, 1),
 		cfg:             cfg,
@@ -100,6 +100,12 @@ func NewScheduler(client printago.ClientInterface, cfg Config) *Scheduler {
 		passReady:       make(chan struct{}),
 		settingsReady:   make(chan struct{}),
 	}
+	// HTTP controls need the desired switch even when automation cannot
+	// start. Poll still reloads state and reports any read error.
+	if state, err := LoadState(cfg.StateFile); err == nil && state.Enabled {
+		s.publishLoaded(s.passGen, state)
+	}
+	return s
 }
 
 // Snapshot returns the published plan. It is nil before the first publish.

@@ -8087,3 +8087,19 @@ func TestPendingInsertRequiresPlanningFields(t *testing.T) {
 		t.Errorf("point reads = %d", got)
 	}
 }
+
+func TestActiveRequeueRetainsPlanningInputs(t *testing.T) {
+	for _, status := range []string{"printing", "paused", "sending-to-printer", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			store := printago.NewStore(&snapshotClient{jobsByID: map[string]printago.PrintJob{"j": {
+				ID: "j", Status: status, Priority: 1000, RequiredPrinterTags: map[string]string{"operator": "blue"},
+			}}})
+			store.Connected(t.Context())
+			applyPrintJobs(t, store, fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j":{"id":"j","partName":"plate","createdAt":"2026-12-09T15:00:00Z","hidden":false,"queueOrder":1,"status":%q}}}`, status))
+			applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"j":{"status":{"new":"pending"}}}}`)
+			if jobs := store.PrintJobs(); len(jobs) != 1 || jobs["j"].Priority != 1000 || jobs["j"].RequiredPrinterTags["operator"] != "blue" {
+				t.Fatalf("requeued jobs = %+v", jobs)
+			}
+		})
+	}
+}

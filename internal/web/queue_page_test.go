@@ -2379,3 +2379,45 @@ func TestQueueRetiresHalfLife(t *testing.T) {
 		}
 	}
 }
+
+type failedStartupClient struct{ *recordingClient }
+
+func (failedStartupClient) GetPrintJobs(context.Context) ([]printago.PrintJob, error) {
+	return nil, errors.New("snapshot unavailable")
+}
+
+func TestRestartSwitchBeforeSynchronization(t *testing.T) {
+	for _, stage := range []string{"subscription", "snapshot"} {
+		t.Run(stage, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := smartqueue.SaveState(path, smartqueue.State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true}); err != nil {
+				t.Fatal(err)
+			}
+			api := failedStartupClient{queueFixture()}
+			store := printago.NewStore(api)
+			if stage == "snapshot" {
+				store.Connected(t.Context())
+			} else {
+				store.ConnectionLost()
+			}
+			api.resetCalls()
+			sched := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: path})
+			srv, err := NewServer(store, sched, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sched.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertSmartQueueToggle(t, renderQueue(t, srv), "Smart queue: On", "off", confirmTurnOff)
+			if calls := api.callsCopy(); len(calls) != 0 {
+				t.Fatalf("automated calls: %v", calls)
+			}
+			assertNoContent(t, postInline(t, srv, "/smart-queue", url.Values{"enabled": {"off"}}))
+			assertSmartQueueToggle(t, renderQueue(t, srv), "Smart queue: Off", "on", confirmTurnOn)
+			if state, err := smartqueue.LoadState(path); err != nil || state.Enabled || api.callCount("patch-settings") != 1 {
+				t.Fatalf("state=%+v err=%v calls=%v", state, err, api.callsCopy())
+			}
+		})
+	}
+}
