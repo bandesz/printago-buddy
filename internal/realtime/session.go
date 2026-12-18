@@ -376,66 +376,84 @@ func (s *Session) SetConnectRetryInterval(interval time.Duration) {
 // Run connects to the broker and feeds entity messages to the store.
 // It returns ctx.Err() when ctx is canceled. A dial error is retried until then.
 func (s *Session) Run(ctx context.Context, dialer mqtt.OpenConnectionFunc) error {
-	client := mqtt.NewClient(s.clientOptions(ctx, dialer))
-	token := client.Connect()
-	defer client.Disconnect(0)
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-token.Done():
+	for {
+		s.runConnection(ctx, dialer)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(s.connectRetryInterval()):
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := token.Error(); err != nil {
-		return err
-	}
-	<-ctx.Done()
-	return ctx.Err()
 }
 
-func (s *Session) clientOptions(ctx context.Context, dialer mqtt.OpenConnectionFunc) *mqtt.ClientOptions {
+// A fresh client, context and inbox per attempt keep late callbacks out of
+// subsequent generations. Only this loop forwards messages into shared state.
+func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnectionFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	inbox := make(chan mqtt.Message, 1024)
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(s.cfg.DialURL)
 	opts.SetClientID(s.cfg.ClientID)
 	opts.SetUsername(s.cfg.Username)
 	opts.SetPassword(s.cfg.Password)
 	opts.SetCleanSession(s.cfg.CleanSession)
-	opts.SetAutoReconnect(true)
-	opts.SetConnectRetry(true)
-	opts.SetConnectRetryInterval(s.connectRetryInterval())
-	opts.SetOrderMatters(false)
-	opts.SetOnConnectHandler(func(client mqtt.Client) {
-		s.subscribe(client)
-		if store := s.currentStore(); store != nil {
-			store.Connected(ctx)
-		}
-	})
-	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
-		slog.Error("mqtt: broker connection lost", "error", err)
-		if store := s.currentStore(); store != nil {
-			store.ConnectionLost()
-		}
-	})
-	opts.SetConnectionNotificationHandler(func(_ mqtt.Client, notification mqtt.ConnectionNotification) {
-		failed, ok := notification.(mqtt.ConnectionNotificationBrokerFailed)
-		if !ok {
-			return
-		}
-		broker := ""
-		if failed.Broker != nil {
-			broker = failed.Broker.String()
-		}
-		slog.Error("mqtt: dial failed", "broker", broker, "error", failed.Reason)
-	})
+	opts.SetAutoReconnect(false)
+	opts.SetConnectRetry(false)
+	opts.SetOrderMatters(true)
+	opts.SetConnectionLostHandler(func(_ mqtt.Client, _ error) { cancel() })
 	opts.SetDefaultPublishHandler(func(_ mqtt.Client, message mqtt.Message) {
-		s.handleMessage(message.Topic(), message.Payload())
+		select {
+		case <-ctx.Done():
+		case inbox <- message:
+		default:
+			// A gap would make the snapshot unsafe. Recover on a fresh connection.
+			cancel()
+		}
 	})
 	if dialer != nil {
 		opts.SetCustomOpenConnectionFn(dialer)
 	}
-	return opts
+	client := mqtt.NewClient(opts)
+	token := client.Connect()
+	defer client.Disconnect(0)
+	select {
+	case <-ctx.Done():
+		return
+	case <-token.Done():
+	}
+	if err := token.Error(); err != nil {
+		slog.Error("mqtt: dial failed", "error", err)
+		return
+	}
+	store := s.currentStore()
+	if store != nil {
+		defer store.ConnectionLost()
+	}
+	if !s.subscribe(ctx, client) || ctx.Err() != nil || !client.IsConnectionOpen() {
+		slog.Warn("mqtt: subscription incomplete")
+		cancel()
+		return
+	}
+	if store != nil {
+		go store.Connected(ctx)
+	}
+	defer func() {
+		if parent.Err() == nil {
+			slog.Warn("mqtt: stream interrupted, reconnecting")
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case message := <-inbox:
+			if ctx.Err() != nil {
+				return
+			}
+			s.handleMessage(message.Topic(), message.Payload())
+		}
+	}
 }
 
 func (s *Session) connectRetryInterval() time.Duration {
@@ -447,16 +465,30 @@ func (s *Session) connectRetryInterval() time.Duration {
 	return defaultConnectRetryInterval
 }
 
-func (s *Session) subscribe(client mqtt.Client) {
+func (s *Session) subscribe(ctx context.Context, client mqtt.Client) bool {
 	filters := make(map[string]byte, len(s.cfg.Subscriptions))
 	for _, sub := range s.cfg.Subscriptions {
 		filters[sub.Topic] = sub.QoS
 	}
 	token := client.SubscribeMultiple(filters, nil)
-	token.Wait()
-	if err := token.Error(); err != nil {
-		slog.Error("mqtt: subscribe failed", "error", err)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(30 * time.Second):
+		return false
+	case <-token.Done():
 	}
+	ack, ok := token.(*mqtt.SubscribeToken)
+	if !ok || token.Error() != nil {
+		return false
+	}
+	grants := ack.Result()
+	for topic, requested := range filters {
+		if granted, ok := grants[topic]; !ok || granted > requested || granted > 2 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Session) currentStore() Store {

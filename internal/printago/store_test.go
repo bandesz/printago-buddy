@@ -2086,6 +2086,24 @@ func TestStoreRefreshStartedBeforeSnapshotCommitDoesNotWrite(t *testing.T) {
 	})
 }
 
+func TestLostSnapshotDiscardsBufferedMessages(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	store := printago.NewStore(&snapshotClient{blockGetPrinters: blockFirstCall(entered, release)})
+	_, changed := watchOnChange(store)
+	done := make(chan struct{})
+	go func() { defer close(done); store.Connected(t.Context()) }()
+	waitSnapshot(t, entered)
+	store.Enqueue(printJobTopic, []byte(printJobUpdate(`{"partName":"obsolete","status":"queued"}`)))
+	store.ConnectionLost()
+	close(release)
+	waitSnapshot(t, done)
+	store.Connected(t.Context())
+	waitFor(t, changed, "recovery")
+	if _, found := store.PrintJobs()["job1"]; found {
+		t.Fatal("old snapshot buffer replayed after reconnect")
+	}
+}
+
 func TestStoreConnectionLost(t *testing.T) {
 	const idle = 50 * time.Millisecond
 	firstBuild := "https://cdn.example/first-build.png"

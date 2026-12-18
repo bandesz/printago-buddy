@@ -688,6 +688,82 @@ func TestBrokerTLSConfig(t *testing.T) {
 	}
 }
 
+func TestStreamGeneration(t *testing.T) {
+	for _, failure := range []string{"reject", "short", "drop"} {
+		t.Run(failure, func(t *testing.T) {
+			s := testSession()
+			s.SetConnectRetryInterval(10 * time.Millisecond)
+			broker := newFakeBroker(t, nil)
+			broker.firstAck = failure
+			store := &recordingStore{broker: broker}
+			s.SetStore(store)
+			ctx, cancel := context.WithCancel(t.Context())
+			errCh := goRun(t, ctx, cancel, s, broker.dial)
+			waitConnected(t, errCh, store, 1)
+			if got := store.subsAtConnect(); len(got) != 1 || got[0] != 2 {
+				t.Fatalf("snapshot started on subscription attempts %v, want only 2", got)
+			}
+		})
+	}
+	t.Run("snapshotLoss", func(t *testing.T) {
+		s := testSession()
+		s.SetConnectRetryInterval(10 * time.Millisecond)
+		broker := newFakeBroker(t, nil)
+		store := &loadingStore{}
+		s.SetStore(store)
+		ctx, cancel := context.WithCancel(t.Context())
+		opts := make(chan mqtt.ClientOptions, 2)
+		errCh := goRun(t, ctx, cancel, s, func(uri *url.URL, options mqtt.ClientOptions) (net.Conn, error) {
+			opts <- options
+			return broker.dial(uri, options)
+		})
+		waitConnected(t, errCh, &store.recordingStore, 1)
+		broker.closeServer()
+		waitLost(t, errCh, &store.recordingStore, 1)
+		waitConnected(t, errCh, &store.recordingStore, 2)
+		old := <-opts
+		old.OnConnectionLost(nil, errors.New("late loss"))
+		old.DefaultPublishHandler(nil, lateMessage{})
+		if store.lostCount() != 1 || len(store.enqueues()) != 0 {
+			t.Fatal("late callbacks reached the new generation")
+		}
+		contexts := store.contexts()
+		if contexts[0].Err() == nil || contexts[1].Err() != nil {
+			t.Fatal("only the obsolete snapshot should be canceled")
+		}
+	})
+	t.Run("ordered", func(t *testing.T) {
+		s := testSession()
+		broker := newFakeBroker(t, nil)
+		for i := range 200 {
+			broker.pubs = append(broker.pubs, mqttPub{topic: "stores/store-42/entities/print_jobs", payload: []byte(strconv.Itoa(i))})
+		}
+		store := &recordingStore{}
+		s.SetStore(store)
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := goRun(t, ctx, cancel, s, broker.dial)
+		waitConnected(t, errCh, store, 1)
+		waitEnqueues(t, store, len(broker.pubs))
+		for i, m := range store.enqueues() {
+			if string(m.payload) != strconv.Itoa(i) {
+				t.Fatalf("delivery %d = %s", i, m.payload)
+			}
+		}
+	})
+}
+
+type lateMessage struct{ mqtt.Message }
+
+func (lateMessage) Topic() string   { return "stores/store-42/entities/print_jobs" }
+func (lateMessage) Payload() []byte { return []byte("obsolete") }
+
+type loadingStore struct{ recordingStore }
+
+func (s *loadingStore) Connected(ctx context.Context) {
+	s.recordingStore.Connected(ctx)
+	<-ctx.Done()
+}
+
 func TestSessionRun(t *testing.T) {
 	logs := captureLogs(t)
 	const storeID = "store-42"
@@ -859,7 +935,6 @@ func TestSessionRun(t *testing.T) {
 		var dials atomic.Int32
 		var mu sync.Mutex
 		var recordedAuto, recordedRetry, recordedClean bool
-		var recordedInterval time.Duration
 		var recordedServer string
 		dialer := func(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
 			mu.Lock()
@@ -867,7 +942,6 @@ func TestSessionRun(t *testing.T) {
 				recordedAuto = opts.AutoReconnect
 				recordedRetry = opts.ConnectRetry
 				recordedClean = opts.CleanSession
-				recordedInterval = opts.ConnectRetryInterval
 				if uri != nil {
 					recordedServer = uri.String()
 				}
@@ -900,14 +974,12 @@ func TestSessionRun(t *testing.T) {
 
 		mu.Lock()
 		gotAuto, gotRetry, gotClean := recordedAuto, recordedRetry, recordedClean
-		gotInterval, gotServer := recordedInterval, recordedServer
+		gotServer := recordedServer
 		mu.Unlock()
-		if !gotAuto || !gotRetry {
-			t.Fatalf("AutoReconnect=%v ConnectRetry=%v, want both on", gotAuto, gotRetry)
+		if gotAuto || gotRetry {
+			t.Fatalf("AutoReconnect=%v ConnectRetry=%v, want session-owned retries", gotAuto, gotRetry)
 		}
-		if gotInterval != interval {
-			t.Fatalf("ConnectRetryInterval = %s, want injected %s", gotInterval, interval)
-		}
+
 		if gotClean {
 			t.Fatal("CleanSession = true, want the SessionConfig value false")
 		}
@@ -928,6 +1000,7 @@ func TestSessionRun(t *testing.T) {
 
 	t.Run("reconnect", func(t *testing.T) {
 		s := testSession()
+		s.SetConnectRetryInterval(10 * time.Millisecond)
 		broker := newFakeBroker(t, &fakeBrokerConfig{reconnect: true})
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := goRun(t, ctx, cancel, s, broker.dial)
@@ -937,13 +1010,11 @@ func TestSessionRun(t *testing.T) {
 		assertTopics(t, first, wantTopics)
 		assertTopics(t, second, wantTopics)
 
-		auto, retry, clean, interval, server := broker.options()
-		if !auto || !retry {
-			t.Fatalf("AutoReconnect=%v ConnectRetry=%v, want both on", auto, retry)
+		auto, retry, clean, server := broker.options()
+		if auto || retry {
+			t.Fatalf("AutoReconnect=%v ConnectRetry=%v, want session-owned retries", auto, retry)
 		}
-		if interval != 5*time.Second {
-			t.Fatalf("ConnectRetryInterval = %s, want the production default 5s", interval)
-		}
+
 		if !clean {
 			t.Fatal("CleanSession = false, want the SessionConfig value true")
 		}
@@ -1289,6 +1360,7 @@ type subscribedRound struct {
 }
 
 type fakeBroker struct {
+	firstAck  string
 	reconnect bool
 	pubs      []mqttPub
 
@@ -1296,7 +1368,6 @@ type fakeBroker struct {
 	auto             bool
 	retry            bool
 	clean            bool
-	interval         time.Duration
 	server           string
 	serverConn       net.Conn
 	sawOptions       bool
@@ -1327,7 +1398,6 @@ func (b *fakeBroker) dial(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, erro
 		b.auto = opts.AutoReconnect
 		b.retry = opts.ConnectRetry
 		b.clean = opts.CleanSession
-		b.interval = opts.ConnectRetryInterval
 		if uri != nil {
 			b.server = uri.String()
 		}
@@ -1363,10 +1433,10 @@ func (b *fakeBroker) publish(pub mqttPub) error {
 	return pkt.Write(conn)
 }
 
-func (b *fakeBroker) options() (auto, retry, clean bool, interval time.Duration, server string) {
+func (b *fakeBroker) options() (auto, retry, clean bool, server string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.auto, b.retry, b.clean, b.interval, b.server
+	return b.auto, b.retry, b.clean, b.server
 }
 
 func (b *fakeBroker) serve(conn net.Conn) {
@@ -1393,10 +1463,20 @@ func (b *fakeBroker) serve(conn net.Conn) {
 		if !ok {
 			continue
 		}
-		b.subscribePackets.Add(1)
+		attempt := b.subscribePackets.Add(1)
 		reply := packets.NewControlPacket(packets.Suback).(*packets.SubackPacket)
 		reply.MessageID = sub.MessageID
 		reply.ReturnCodes = make([]byte, len(sub.Topics))
+		if attempt == 1 {
+			switch b.firstAck {
+			case "drop":
+				return
+			case "reject":
+				reply.ReturnCodes[2] = 0x80
+			case "short":
+				reply.ReturnCodes = reply.ReturnCodes[:len(reply.ReturnCodes)-1]
+			}
+		}
 		if err := reply.Write(conn); err != nil {
 			return
 		}

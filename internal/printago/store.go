@@ -514,6 +514,10 @@ func copyMaterialAssignments(in MaterialAssignments) MaterialAssignments {
 func (s *Store) Connected(ctx context.Context) {
 	ctx = context.WithValue(ctx, recoveryRequest, true)
 	s.mu.Lock()
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	s.paused = true
 	s.generation++
 	gen := s.generation
@@ -544,7 +548,7 @@ func (s *Store) Connected(ctx context.Context) {
 	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
 
 	s.mu.Lock()
-	if s.generation != gen {
+	if s.generation != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -907,6 +911,7 @@ func (s *Store) ConnectionLost() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.paused = true
+	s.queue = nil
 	s.lostAt = s.now()
 	s.generation++
 	s.signal()
@@ -1040,14 +1045,15 @@ func (s *Store) changed() {
 
 func (s *Store) runApply() {
 	for {
-		s.applyQueued(s.waitBatch())
-		if s.coalesce() {
-			s.fireOnChange()
+		batch, gen := s.waitBatch()
+		s.applyQueued(batch, gen)
+		if s.coalesce(gen) {
+			s.fireOnChange(gen)
 		}
 	}
 }
 
-func (s *Store) waitBatch() []queuedMessage {
+func (s *Store) waitBatch() ([]queuedMessage, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for s.paused || len(s.queue) == 0 {
@@ -1057,24 +1063,30 @@ func (s *Store) waitBatch() []queuedMessage {
 	}
 	batch := s.queue
 	s.queue = nil
-	return batch
+	return batch, s.generation
 }
 
-func (s *Store) applyQueued(batch []queuedMessage) {
+func (s *Store) applyQueued(batch []queuedMessage, gen uint64) {
 	for _, item := range batch {
-		_ = s.Apply(item.topic, item.payload)
+		s.mu.Lock()
+		if s.generation != gen {
+			s.mu.Unlock()
+			return
+		}
+		_ = s.applyLocked(item.topic, item.payload)
+		s.mu.Unlock()
 	}
 }
 
 // coalesce reports whether this burst stayed unpaused and quiet for idleWait.
 // More queued messages make it return false so the caller applies them first.
-func (s *Store) coalesce() bool {
+func (s *Store) coalesce(gen uint64) bool {
 	s.mu.Lock()
 	deadline := time.Now().Add(s.idleWait)
 	s.mu.Unlock()
 	for {
 		s.mu.Lock()
-		paused := s.paused
+		paused := s.paused || s.generation != gen
 		pending := len(s.queue) > 0
 		remaining := time.Until(deadline)
 		s.mu.Unlock()
@@ -1093,10 +1105,10 @@ func (s *Store) coalesce() bool {
 	}
 }
 
-func (s *Store) fireOnChange() {
+func (s *Store) fireOnChange(gen uint64) {
 	s.mu.Lock()
 	fn := s.onChange
-	paused := s.paused
+	paused := s.paused || s.generation != gen
 	pending := len(s.queue) > 0
 	s.mu.Unlock()
 	if paused || pending || fn == nil {
@@ -1212,6 +1224,10 @@ func indexByID[T any](rows []T, id func(T) string) map[string]T {
 func (s *Store) Apply(topic string, payload []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.applyLocked(topic, payload)
+}
+
+func (s *Store) applyLocked(topic string, payload []byte) error {
 	suffix := path.Base(topic)
 	switch suffix {
 	case printJobsEntity, printersEntity, printerSlotsEntity, materialsEntity, materialVariantsEntity, partAssignmentsEntity:
