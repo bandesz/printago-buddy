@@ -11,17 +11,16 @@ import (
 	"github.com/bandesz/printago-buddy/internal/printago"
 )
 
-const liveQueueHTML = `<form id="half-life" action="/half-life" method="POST"><input id="half-life-input" name="halfLife" value="2h"><button type="submit">Save</button></form>` +
-	`<span id="live-status">Connecting…</span>` +
+const liveQueueHTML = `<span id="live-status">Connecting…</span>` +
 	`<span id="data-status"></span>` +
-	`<div id="queue-live"><table><tbody>` +
+	`<div id="queue-live"><form id="smart-queue-toggle" method="POST" action="/smart-queue"><input type="hidden" name="enabled" value="on"></form>` +
+	`<table><tbody>` +
 	`<tr id="job-aaa"><td>old</td></tr>` +
 	`<tr class="section-divider"><td>Low priority</td></tr>` +
 	`<tr id="job-bbb"><td>low</td></tr>` +
 	`</tbody></table></div>`
 
-const liveQueryErrorHTML = `<form id="half-life" action="/half-life" method="POST"><input id="half-life-input" name="halfLife" value="2h"></form>` +
-	`<span id="live-status">Connecting…</span>` +
+const liveQueryErrorHTML = `<span id="live-status">Connecting…</span>` +
 	`<div id="queue-live"><div class="error">disk full</div><table><tbody>` +
 	`<tr id="job-aaa"><td>old</td></tr>` +
 	`</tbody></table></div>`
@@ -123,11 +122,9 @@ func TestLiveScript(t *testing.T) {
 	t.Run("queue body attributes", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueBodyHTML)
 		jsEqual(t, vm, "socketURL(0)", "ws://buddy.local:8889/live?page=queue")
-		jsRun(t, vm, `document.getElementById('half-life-input').value = 'draft'`)
 		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
 		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
-		jsEqual(t, vm, "halfLifeValue()", "draft")
 		jsEqual(t, vm, "queueText()", "No pending print jobs.")
 		jsEqual(t, vm, "hasJob('aaa')", "no")
 		jsEqual(t, vm, "hasJob('ccc')", "no")
@@ -174,14 +171,12 @@ func TestLiveScript(t *testing.T) {
 		jsRun(t, vm, `resolveFetch(422, 'invalid job id')`)
 		jsEqual(t, vm, "errorText()", "invalid job id")
 		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 
 		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
 		jsEqual(t, vm, "fetchCount()", "2")
 		jsRun(t, vm, `resolveFetch(204, '')`)
 		jsEqual(t, vm, "errorText()", "")
 		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 
 		jsRun(t, vm, `liveSetActionError('invalid job id')`)
 		jsEqual(t, vm, "submitForm(sentForm)", "prevented")
@@ -190,42 +185,15 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
 	})
 
-	t.Run("snapshot keeps half-life", func(t *testing.T) {
+	t.Run("snapshot replaces jobs", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
-		jsRun(t, vm, `document.getElementById('half-life-input').value = 'draft'`)
 		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
-		jsEqual(t, vm, "halfLifeValue()", "draft")
 		jsEqual(t, vm, "hasJob('aaa')", "no")
 		jsEqual(t, vm, "queueText()", "No pending print jobs.")
-		jsEqual(t, vm, "document.getElementById('half-life-input') !== null ? 'yes' : 'no'", "yes")
-	})
-
-	t.Run("half-life save", func(t *testing.T) {
-		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
-		jsRun(t, vm, `document.getElementById('half-life-input').value = ' 1h '`)
-		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
-		jsEqual(t, vm, "fetchCount()", "1")
-		jsEqual(t, vm, "inlineHeader()", "1")
-		jsEqual(t, vm, "fetchBody()", "halfLife=%201h%20")
-		jsEqual(t, vm, "fetchURL()", "/half-life")
-		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
-		jsEqual(t, vm, "fetchCount()", "1")
-		jsRun(t, vm, `resolveFetch(204, '')`)
-		jsEqual(t, vm, "halfLifeValue()", "1h")
-		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
-		jsEqual(t, vm, "errorText()", "")
-
-		jsRun(t, vm, `document.getElementById('half-life-input').value = 'abc'`)
-		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
-		jsRun(t, vm, `resolveFetch(422, 'Invalid half-life: abc')`)
-		jsEqual(t, vm, "errorText()", "Invalid half-life: abc")
-		jsEqual(t, vm, "halfLifeValue()", "abc")
-		jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
 	})
 
 	t.Run("upsert", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
-		jsRun(t, vm, `document.getElementById('half-life-input').value = ' 9h '`)
 		jsRun(t, vm, `liveApplyUpsert({id: 'ccc', section: 'normal', before: 'aaa', html: '<tr id="job-ccc"><td>c</td></tr>'})`)
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
 		jsRun(t, vm, `liveApplyUpsert({id: 'ddd', section: 'normal', before: '', html: '<tr id="job-ddd"><td>d</td></tr>'})`)
@@ -234,7 +202,6 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,job-ddd,divider,job-eee,job-bbb")
 		jsRun(t, vm, `liveApplyUpsert({id: 'fff', section: 'low', before: '', html: '<tr id="job-fff"><td>f</td></tr>'})`)
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,job-ddd,divider,job-eee,job-bbb,job-fff")
-		jsEqual(t, vm, "halfLifeValue()", " 9h ")
 
 		jsRun(t, vm, `liveApplyUpsert({id: 'aaa', section: 'low', before: '', html: '<tr id="job-aaa"><td>moved</td></tr>'})`)
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-ddd,divider,job-eee,job-bbb,job-fff,job-aaa")
@@ -261,7 +228,6 @@ func TestLiveScript(t *testing.T) {
 		jsRun(t, vm, `liveApplyRemove('aaa')`)
 		jsEqual(t, vm, "hasJob('aaa')", "no")
 		jsEqual(t, vm, "tbodyMarks()", "divider,job-bbb")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 	})
 
 	t.Run("action error", func(t *testing.T) {
@@ -273,7 +239,6 @@ func TestLiveScript(t *testing.T) {
 		jsEqual(t, vm, "tbodyMarks()", "job-ccc,job-aaa,divider,job-bbb")
 		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>')`)
 		jsEqual(t, vm, "errorText()", "invalid job id")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 		jsRun(t, vm, `liveSetActionError('')`)
 		jsEqual(t, vm, "errorText()", "")
 
@@ -355,7 +320,6 @@ func TestLiveScriptDataStatus(t *testing.T) {
 	vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
 	jsEqual(t, vm, "dataStatusText()", "")
 	jsEqual(t, vm, "statusText()", "Connecting…")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "tbodyMarks()", "job-aaa,divider,job-bbb")
 
 	jsRun(t, vm, "sockets[0].onopen()")
@@ -363,19 +327,16 @@ func TestLiveScriptDataStatus(t *testing.T) {
 	jsEqual(t, vm, "liveStatus()", "Live")
 	jsEqual(t, vm, "statusText()", "Live")
 	jsEqual(t, vm, "dataStatusText()", "")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "queueText()", "No pending print jobs.")
 
 	jsRun(t, vm, `liveApplyDataStatus("Data is stale")`)
 	jsEqual(t, vm, "dataStatusText()", "Data is stale")
 	jsEqual(t, vm, "statusText()", "Live")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "queueText()", "No pending print jobs.")
 
 	jsRun(t, vm, `liveApplyDataStatus("")`)
 	jsEqual(t, vm, "dataStatusText()", "")
 	jsEqual(t, vm, "statusText()", "Live")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "queueText()", "No pending print jobs.")
 
 	jsRun(t, vm, `liveApplyDataStatus()`)
@@ -385,19 +346,16 @@ func TestLiveScriptDataStatus(t *testing.T) {
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><table><tbody><tr id="job-aaa"><td>kept</td></tr></tbody></table></div>'})})`)
 	jsEqual(t, vm, "dataStatusText()", "Data is stale")
 	jsEqual(t, vm, "statusText()", "Live")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
 
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: ''})})`)
 	jsEqual(t, vm, "dataStatusText()", "")
 	jsEqual(t, vm, "statusText()", "Live")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
 
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status', text: 'Data is stale'})})`)
 	jsEqual(t, vm, "dataStatusText()", "Data is stale")
 	jsEqual(t, vm, "statusText()", "Live")
-	jsEqual(t, vm, "halfLifeValue()", "2h")
 	jsEqual(t, vm, "document.getElementById('job-aaa').textContent", "kept")
 
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'data-status'})})`)
@@ -420,7 +378,6 @@ func TestLiveScriptStaysConnecting(t *testing.T) {
 
 func TestLiveScriptReconnect(t *testing.T) {
 	vm := newLiveVM(t, "http:", "buddy.local:8889", liveQueueHTML)
-	jsRun(t, vm, `document.getElementById('half-life-input').value = 'unsaved'`)
 	jsRun(t, vm, "sockets[0].onopen()")
 	jsEqual(t, vm, "liveStatus()", "Connecting…")
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><table><tbody><tr id="job-aaa"><td>old</td></tr></tbody></table></div>'})})`)
@@ -430,7 +387,6 @@ func TestLiveScriptReconnect(t *testing.T) {
 	jsEqual(t, vm, "liveStatus()", "Reconnecting…")
 	jsEqual(t, vm, "document.getElementById('live-status').className", "is-reconnecting")
 	jsEqual(t, vm, "statusText()", "Reconnecting…")
-	jsEqual(t, vm, "halfLifeValue()", "unsaved")
 	jsEqual(t, vm, "hasJob('aaa')", "yes")
 	jsEqual(t, vm, "pendingDelay()", "1000")
 
@@ -489,7 +445,6 @@ func TestLiveScriptReconnect(t *testing.T) {
 	jsEqual(t, connecting, "socketCount()", "1")
 
 	again := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
-	jsRun(t, again, `document.getElementById('half-life-input').value = 'unsaved'`)
 	jsRun(t, again, "sockets[0].onopen()")
 	jsRun(t, again, "sockets[0].onclose()")
 	jsEqual(t, again, "fireNextTimer()", "1000")
@@ -498,7 +453,6 @@ func TestLiveScriptReconnect(t *testing.T) {
 	jsRun(t, again, `sockets[1].onmessage({data: JSON.stringify({type: 'snapshot', html: '<div id="queue-live"><p class="empty">No pending print jobs.</p></div>'})})`)
 	jsEqual(t, again, "liveStatus()", "Live")
 	jsEqual(t, again, "statusText()", "Live")
-	jsEqual(t, again, "halfLifeValue()", "unsaved")
 	jsEqual(t, again, "queueText()", "No pending print jobs.")
 }
 
@@ -756,11 +710,8 @@ func TestPrintersPanelScript(t *testing.T) {
 		jsRun(t, vm, `liveApplySnapshot('<div id="queue-live"><p class="empty">No pending print jobs.</p></div>')`)
 		jsEqual(t, vm, "queueText()", "No pending print jobs.")
 		jsEqual(t, vm, "panelHidden()", "missing")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
-		jsRun(t, vm, `click(document.getElementById('half-life-input'))`)
 		jsRun(t, vm, `pressKey('Escape')`)
 		jsEqual(t, vm, "queueText()", "No pending print jobs.")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 		jsEqual(t, vm, "panelHidden()", "missing")
 	})
 
@@ -947,12 +898,11 @@ func TestPrintersPanelScript(t *testing.T) {
 
 	t.Run("queue has no panel", func(t *testing.T) {
 		vm := newLiveVM(t, "http:", "buddy.local", liveQueueHTML)
-		jsEqual(t, vm, "submitForm(document.getElementById('half-life'))", "prevented")
-		jsRun(t, vm, `resolveFetch(422, 'Invalid half-life: abc')`)
-		jsEqual(t, vm, "errorText()", "Invalid half-life: abc")
+		jsEqual(t, vm, "submitForm(document.getElementById('smart-queue-toggle'))", "prevented")
+		jsRun(t, vm, `resolveFetch(422, 'Switch failed')`)
+		jsEqual(t, vm, "errorText()", "Switch failed")
 		jsEqual(t, vm, "panelHidden()", "missing")
 		jsEqual(t, vm, "panelErrorText()", "")
-		jsEqual(t, vm, "halfLifeValue()", "2h")
 	})
 }
 
@@ -1724,7 +1674,6 @@ function errorText() {
   return el.textContent;
 }
 
-function halfLifeValue() { return document.getElementById('half-life-input').value; }
 function statusText() { return document.getElementById('live-status').textContent; }
 function dataStatusText() { return document.getElementById('data-status').textContent; }
 function nextPrinterText() { return document.getElementById('next-printer').textContent; }

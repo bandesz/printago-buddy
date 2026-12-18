@@ -215,7 +215,6 @@ func TestBuildPlanAssignedMissingNameUsesPrinterID(t *testing.T) {
 }
 
 func TestBuildPlanWaitingWhenMatchIsLost(t *testing.T) {
-	// Younger is first, so an equal-weight tie would assign the younger job.
 	plan := smartqueue.BuildPlan(planInput(
 		[]smartqueue.PlanJob{
 			job("young", 100, ago(0)),
@@ -312,7 +311,6 @@ func TestBuildPlanUserTagsPlate(t *testing.T) {
 }
 
 func TestBuildPlanPrefersMatchingPlate(t *testing.T) {
-	// Beta is listed first, so the weight matching assigns Beta.
 	in := planInput(
 		[]smartqueue.PlanJob{job("job-1", 100, ago(time.Hour))},
 		map[string]string{"Alpha": "Alpha", "Beta": "Beta"},
@@ -364,8 +362,7 @@ func TestBuildPlanPlateDoesNotTakeOnlyPrinter(t *testing.T) {
 }
 
 func TestBuildPlanEachJobKeepsItsPlate(t *testing.T) {
-	// Beta is listed first, so the weight matching gives Beta to the older job.
-	// newest is lightest and has the most plate tokens on Alpha, so a second
+	// newest has the most plate tokens on Alpha, so a second
 	// pass over every job would take Alpha from the older job.
 	in := planInput(
 		[]smartqueue.PlanJob{
@@ -399,7 +396,6 @@ func TestBuildPlanEachJobKeepsItsPlate(t *testing.T) {
 }
 
 func TestBuildPlanEarlierJobGetsSharedPlate(t *testing.T) {
-	// Beta is listed first, so the weight matching gives Beta to the older job.
 	// The younger job is the representative, so both members must take its plate token.
 	in := planInput(
 		[]smartqueue.PlanJob{
@@ -767,8 +763,6 @@ func planInput(jobs []smartqueue.PlanJob, names map[string]string, groups []smar
 		Jobs:         jobs,
 		PrinterNames: names,
 		Groups:       groups,
-		HalfLife:     time.Hour,
-		Now:          planNow,
 	}
 }
 

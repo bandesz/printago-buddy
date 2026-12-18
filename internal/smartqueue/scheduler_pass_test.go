@@ -16,7 +16,7 @@ func TestReconcileRetryDispatchSkipsRunAfterDisable(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(api, Config{HalfLife: time.Hour, PollInterval: time.Hour, StateFile: path})
+	sched := NewScheduler(api, Config{PollInterval: time.Hour, StateFile: path})
 	sched.cache.Publish(readyPassPlan())
 	gen := sched.passGen
 
@@ -45,7 +45,7 @@ func TestReconcileRunIfReadySkipsRunAfterDisable(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(api, Config{HalfLife: time.Hour, PollInterval: time.Hour, StateFile: path})
+	sched := NewScheduler(api, Config{PollInterval: time.Hour, StateFile: path})
 	sched.cache.Publish(readyPassPlan())
 	gen := sched.passGen
 
@@ -154,7 +154,7 @@ func TestPublishIfCurrentKeepsNewerSwitch(t *testing.T) {
 	if err := SaveState(path, State{Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	sched := NewScheduler(&passClient{}, Config{StateFile: path})
 	gen, err := sched.beginPass(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func TestPublishIfCurrentListenerReleasesSchedulerLock(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	sched := NewScheduler(&passClient{}, Config{StateFile: path})
 	gen, err := sched.beginPass(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestPublishIfCurrentStoresTheCurrentPlan(t *testing.T) {
 	if err := SaveState(path, State{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	sched := NewScheduler(&passClient{}, Config{HalfLife: time.Hour, StateFile: path})
+	sched := NewScheduler(&passClient{}, Config{StateFile: path})
 	gen, err := sched.beginPass(context.Background())
 	if err != nil {
 		t.Fatal(err)

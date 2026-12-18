@@ -16,11 +16,8 @@ import (
 )
 
 // Config is the scheduler's poll interval and state file.
-// HalfLife is a fallback used only when the state file has no half-life.
-// A zero HalfLife means DefaultHalfLife.
 // Now, when set, is the clock for tag-write backoff. A nil Now uses time.Now.
 type Config struct {
-	HalfLife     time.Duration
 	PollInterval time.Duration
 	StateFile    string
 	Now          func() time.Time
@@ -55,7 +52,7 @@ type Scheduler struct {
 	dispatchSig     string
 	pendingPlan     *Plan
 	// passGen changes when the saved switch changes.
-	// workGen changes when a half-life or prioritize save supersedes the in-flight tag pass.
+	// workGen changes when a priority update supersedes the in-flight tag pass.
 	passGen    uint64
 	workGen    uint64
 	passBusy   bool
@@ -125,64 +122,6 @@ func (s *Scheduler) Snapshot() *Plan {
 // The cache invokes it after releasing its own mutex.
 func (s *Scheduler) SetPlanListener(listener func(*Plan)) {
 	s.cache.SetListener(listener)
-}
-
-// HalfLife is the saved age-weight half-life, or 1h when the state file does not set one.
-func (s *Scheduler) HalfLife() string {
-	state, err := LoadState(s.cfg.StateFile)
-	if err == nil {
-		if text := strings.TrimSpace(state.HalfLife); text != "" {
-			if _, parseErr := ParseHalfLife(text); parseErr == nil {
-				return text
-			}
-		}
-	}
-	if s.cfg.HalfLife > 0 {
-		if s.cfg.HalfLife == time.Hour {
-			return "1h"
-		}
-		return s.cfg.HalfLife.String()
-	}
-	return "1h"
-}
-
-// SetHalfLife saves a positive Go duration and recomputes the plan.
-func (s *Scheduler) SetHalfLife(ctx context.Context, raw string) error {
-	text := strings.TrimSpace(raw)
-	if text == "" {
-		return ErrInvalidHalfLife
-	}
-	if _, err := ParseHalfLife(text); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	state, err := LoadState(s.cfg.StateFile)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	state.HalfLife = text
-	if err = SaveState(s.cfg.StateFile, state); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	s.workGen++
-	s.mu.Unlock()
-	return s.recompute(ctx)
-}
-
-// halfLife is the duration used for the next plan.
-// A saved state value wins. Otherwise a positive Config.HalfLife is used, then 1h.
-func (s *Scheduler) halfLife(state State) time.Duration {
-	if strings.TrimSpace(state.HalfLife) != "" {
-		if d, err := ParseHalfLife(state.HalfLife); err == nil {
-			return d
-		}
-	}
-	if s.cfg.HalfLife > 0 {
-		return s.cfg.HalfLife
-	}
-	return DefaultHalfLife
 }
 
 // Enable turns smart queue on.
@@ -507,7 +446,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state), printago.ProcessLowPriority(s.client))
+	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, printago.ProcessLowPriority(s.client))
 	assignSig := AssignmentSignature(input)
 	dispatchSig := DispatchSignature(input)
 
@@ -554,8 +493,6 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 		PrinterNames:    printerNames(printers),
 		PrinterTags:     printerTags(printers),
 		Groups:          groups,
-		HalfLife:        s.halfLife(state),
-		Now:             time.Now(),
 		Prioritized:     idSet(state.PrioritizedJobIDs),
 		SkipLowPriority: !processLowPriority,
 	})
@@ -1241,7 +1178,7 @@ func (s *Scheduler) samePass(gen uint64) bool {
 	}
 }
 
-// passStale reports that a half-life or prioritize save bumped the plan generation
+// passStale reports that a priority update bumped the plan generation
 // of the tag pass that is in progress.
 func (s *Scheduler) passStale() bool {
 	s.mu.Lock()
@@ -1490,7 +1427,7 @@ func (s *Scheduler) storeSigs(assignment, dispatch string) {
 	s.dispatchSig = dispatch
 }
 
-func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prioritized []string, halfLife time.Duration, processLowPriority bool) SignatureInput {
+func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prioritized []string, processLowPriority bool) SignatureInput {
 	sigJobs := make([]SignatureJob, len(jobs))
 	for i, job := range jobs {
 		sigJobs[i] = SignatureJob{
@@ -1520,7 +1457,6 @@ func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots
 		Jobs:               sigJobs,
 		Printers:           sigPrinters,
 		PrioritizedJobIDs:  prioritized,
-		HalfLife:           halfLife,
 		ProcessLowPriority: processLowPriority,
 	}
 }

@@ -63,8 +63,6 @@ type PlanInput struct {
 	// A missing entry means the printer has no tags.
 	PrinterTags map[string][]string
 	Groups      []PlanGroup
-	HalfLife    time.Duration
-	Now         time.Time
 	Prioritized map[string]struct{}
 	// SkipLowPriority leaves priority 1000 jobs unassigned. The low-priority
 	// queue is off.

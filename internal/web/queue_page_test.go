@@ -84,11 +84,8 @@ func TestQueuePageGoesLive(t *testing.T) {
 	if strings.Count(html, `id="smart-queue-toggle"`) != 1 || !strings.Contains(live, `id="smart-queue-toggle"`) {
 		t.Fatalf("#smart-queue-toggle count = %d, want the one inside #queue-live:\n%s", strings.Count(html, `id="smart-queue-toggle"`), html)
 	}
-	if strings.Contains(live, `id="half-life-input"`) || strings.Contains(live, `id="live-status"`) {
-		t.Fatalf("#half-life-input or #live-status is inside #queue-live:\n%s", live)
-	}
-	if !strings.Contains(html, `id="half-life-input"`) {
-		t.Fatalf("#half-life-input missing:\n%s", html)
+	if strings.Contains(live, `id="live-status"`) {
+		t.Fatalf("#live-status is inside #queue-live:\n%s", live)
 	}
 	if strings.Contains(html, `id="last-refresh"`) || strings.Contains(html, "location.reload") {
 		t.Fatalf("reload chrome still present:\n%s", html)
@@ -148,8 +145,8 @@ func TestQueuePageGoesLive(t *testing.T) {
 			t.Fatalf("smart queue confirm = %s, want the turn-off question", form)
 		}
 		live := outerElementByID(t, html, "queue-live")
-		if !strings.Contains(live, `id="smart-queue-toggle"`) || strings.Contains(live, `id="half-life-input"`) {
-			t.Fatalf("toggle or half-life is in the wrong place:\n%s", html)
+		if !strings.Contains(live, `id="smart-queue-toggle"`) {
+			t.Fatalf("missing toggle inside #queue-live:\n%s", html)
 		}
 	})
 }
@@ -817,7 +814,6 @@ type stubScheduler struct {
 	prioritized []string
 	err         error
 	plan        *smartqueue.Plan
-	halfLife    string
 }
 
 func (s *stubScheduler) Snapshot() *smartqueue.Plan { return s.plan }
@@ -834,18 +830,6 @@ func (s *stubScheduler) Disable(context.Context) error {
 
 func (s *stubScheduler) Prioritize(_ context.Context, jobID string) error {
 	s.prioritized = append(s.prioritized, jobID)
-	return s.err
-}
-
-func (s *stubScheduler) HalfLife() string {
-	if s.halfLife == "" {
-		return "1h"
-	}
-	return s.halfLife
-}
-
-func (s *stubScheduler) SetHalfLife(_ context.Context, raw string) error {
-	s.halfLife = raw
 	return s.err
 }
 
@@ -985,7 +969,6 @@ func elementByID(t *testing.T, html, id string) string {
 func newQueuePage(t *testing.T, api *recordingClient) (*Server, *smartqueue.Scheduler) {
 	t.Helper()
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		HalfLife:  time.Hour,
 		StateFile: filepath.Join(t.TempDir(), "smart-queue.json"),
 	})
 	srv, err := NewServer(api, sched, 0)
@@ -1505,48 +1488,6 @@ func (c *recordingClient) RunQueue(context.Context) error {
 	return nil
 }
 
-func TestQueueHalfLife(t *testing.T) {
-	api := &recordingClient{}
-	srv, sched := newQueuePage(t, api)
-
-	html := renderQueue(t, srv)
-	form := elementByID(t, html, "half-life")
-	if !strings.Contains(form, `action="/half-life"`) || !strings.Contains(form, `value="1h"`) {
-		t.Fatalf("half-life form = %s, want action /half-life and value 1h", form)
-	}
-
-	rec := postForm(t, srv, "/half-life", url.Values{"halfLife": {"30m"}})
-	assertSeeOther(t, rec, "/queue")
-	if sched.HalfLife() != "30m" {
-		t.Fatalf("HalfLife() = %q, want 30m", sched.HalfLife())
-	}
-	html = renderQueue(t, srv)
-	if !strings.Contains(elementByID(t, html, "half-life"), `value="30m"`) {
-		t.Fatalf("saved half-life missing from page:\n%s", html)
-	}
-
-	rec = postForm(t, srv, "/half-life", url.Values{"halfLife": {"abc"}})
-	assertSeeOther(t, rec, "/queue?error=Invalid%20half-life%3A%20abc")
-	if sched.HalfLife() != "30m" {
-		t.Fatalf("HalfLife() = %q, want 30m after invalid save", sched.HalfLife())
-	}
-	html = renderQueueURL(t, srv, rec.Header().Get("Location"))
-	assertBannerTexts(t, html, "Invalid half-life: abc")
-	if !strings.Contains(elementByID(t, html, "half-life"), `value="30m"`) {
-		t.Fatalf("invalid half-life changed the saved value:\n%s", html)
-	}
-
-	for _, raw := range []string{"", "0", "-1s"} {
-		rec = postForm(t, srv, "/half-life", url.Values{"halfLife": {raw}})
-		if rec.Code != http.StatusSeeOther {
-			t.Fatalf("POST halfLife=%q status = %d, want 303", raw, rec.Code)
-		}
-		if sched.HalfLife() != "30m" {
-			t.Fatalf("HalfLife() = %q after %q, want 30m", sched.HalfLife(), raw)
-		}
-	}
-}
-
 const (
 	inlineOldID   = "abcdef0123456789abcdef01"
 	inlineYoungID = "abcdef0123456789abcdef02"
@@ -1635,7 +1576,7 @@ func TestPrioritizeInlineRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(parent, "smart-queue.json")
-		sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Hour, StateFile: path})
+		sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 		srv, err := NewServer(api, sched, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -2119,61 +2060,18 @@ func TestSmartQueueInline(t *testing.T) {
 	})
 }
 
-func TestHalfLifeInline(t *testing.T) {
-	api := &recordingClient{}
-	srv, sched := newQueuePage(t, api)
-
-	rec := postInline(t, srv, "/half-life", url.Values{"halfLife": {"30m"}})
-	assertNoContent(t, rec)
-	if sched.HalfLife() != "30m" {
-		t.Fatalf("HalfLife() = %q, want 30m", sched.HalfLife())
+func TestQueueActionTransport(t *testing.T) {
+	page, _ := newQueuePage(t, &recordingClient{})
+	for _, path := range []string{"/smart-queue", "/prioritize-job", "/cancel-job"} {
+		for _, inline := range []bool{false, true} {
+			rec := postRaw(t, page, http.MethodGet, path, "", "", inline)
+			assertStatusText(t, rec, http.StatusMethodNotAllowed, "method not allowed")
+			rec = postRaw(t, page, http.MethodPost, path, strings.Repeat("x", 1025), "application/x-www-form-urlencoded", inline)
+			assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+			rec = postRaw(t, page, http.MethodPost, path, "id=%zz", "application/x-www-form-urlencoded", inline)
+			assertStatusText(t, rec, http.StatusBadRequest, "bad request")
+		}
 	}
-
-	rec = postInline(t, srv, "/half-life", url.Values{"halfLife": {"abc"}})
-	assertUnprocessable(t, rec, "Invalid half-life: abc")
-	if sched.HalfLife() != "30m" {
-		t.Fatalf("HalfLife() = %q, want 30m after invalid save", sched.HalfLife())
-	}
-
-	bare, err := NewServer(api, nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec = postInline(t, bare, "/half-life", url.Values{"halfLife": {"45m"}})
-	assertUnprocessable(t, rec, "Failed to save half-life: smart queue is not running")
-
-	t.Run("save failure", func(t *testing.T) {
-		api := &recordingClient{}
-		parent := filepath.Join(t.TempDir(), "not-a-directory")
-		if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(parent, "smart-queue.json")
-		sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Hour, StateFile: path})
-		srv, err := NewServer(api, sched, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rec := postInline(t, srv, "/half-life", url.Values{"halfLife": {"30m"}})
-		assertUnprocessablePrefix(t, rec, "Failed to save half-life: ")
-		if sched.HalfLife() != "1h" {
-			t.Fatalf("HalfLife() = %q, want 1h", sched.HalfLife())
-		}
-	})
-
-	t.Run("transport", func(t *testing.T) {
-		page, _ := newQueuePage(t, &recordingClient{})
-		for _, path := range []string{"/smart-queue", "/prioritize-job", "/cancel-job", "/half-life"} {
-			for _, inline := range []bool{false, true} {
-				rec := postRaw(t, page, http.MethodGet, path, "", "", inline)
-				assertStatusText(t, rec, http.StatusMethodNotAllowed, "method not allowed")
-				rec = postRaw(t, page, http.MethodPost, path, strings.Repeat("x", 1025), "application/x-www-form-urlencoded", inline)
-				assertStatusText(t, rec, http.StatusBadRequest, "bad request")
-				rec = postRaw(t, page, http.MethodPost, path, "halfLife=%zz", "application/x-www-form-urlencoded", inline)
-				assertStatusText(t, rec, http.StatusBadRequest, "bad request")
-			}
-		}
-	})
 }
 
 func prioritizeInlineFixture(t *testing.T) (*recordingClient, *smartqueue.Scheduler, *Server) {
@@ -2220,7 +2118,6 @@ func newStatefulQueue(t *testing.T, api *recordingClient) (*Server, *smartqueue.
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "smart-queue.json")
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		HalfLife:  time.Hour,
 		StateFile: path,
 	})
 	srv, err := NewServer(api, sched, 0)
@@ -2461,6 +2358,20 @@ func TestSmartQueueErrorRedaction(t *testing.T) {
 	for _, got := range []string{logs.String(), location.Query().Get("error")} {
 		if strings.Contains(got, "private") || !strings.Contains(got, "API error 403 for GET /v1/settings/store") {
 			t.Errorf("expected redacted settings error, got %q", got)
+		}
+	}
+}
+
+func TestQueueRetiresHalfLife(t *testing.T) {
+	srv, _ := newQueuePage(t, &recordingClient{})
+	html := renderQueue(t, srv)
+	if strings.Contains(html, "half-life") || strings.Contains(html, "halfLife") {
+		t.Error("obsolete half-life control or script in queue page")
+	}
+	for _, inline := range []bool{false, true} {
+		rec := postRaw(t, srv, http.MethodPost, "/half-life", "halfLife=1h", "application/x-www-form-urlencoded", inline)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("POST /half-life inline=%t returned %d", inline, rec.Code)
 		}
 	}
 }

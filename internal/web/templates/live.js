@@ -354,7 +354,6 @@ document.onsubmit = function (ev) {
     var form = ev.target;
     if (form.__buddySending) return;
     form.__buddySending = true;
-    var halfLife = fieldValue(form, "halfLife");
     var inPanel = formInPrinterPanel(form);
     var power = isPowerForm(form);
     fetch(form.action, {
@@ -387,9 +386,6 @@ document.onsubmit = function (ev) {
                 setPrinterPanelError("");
             } else {
                 liveSetActionError("");
-            }
-            if (halfLife !== null) {
-                document.getElementById("half-life-input").value = String(halfLife).trim();
             }
         }
     }, function () {

@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -19,7 +18,6 @@ import (
 
 type queuePageData struct {
 	Page        string
-	HalfLife    string
 	QueueLive   template.HTML
 	DataStatus  string
 	NextPrinter string
@@ -40,7 +38,6 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	view := s.BuildQueueView(ctx, nil)
 	data := queuePageData{
 		Page:        "queue",
-		HalfLife:    s.halfLifeText(),
 		QueueLive:   template.HTML(applyQueryError(view.SnapshotHTML, r.URL.Query().Get("error"), view.Banner)), //nolint:gosec // query is escaped in applyQueryError; the rest is escaped template output
 		DataStatus:  s.dataStatusText(),
 		NextPrinter: knownNextPrinter(view.NextPrinter, view.NextPrinterKnown),
@@ -99,42 +96,6 @@ func (s *Server) currentPlan() *smartqueue.Plan {
 		return nil
 	}
 	return s.scheduler.Snapshot()
-}
-
-func (s *Server) halfLifeText() string {
-	if s.scheduler == nil {
-		return "1h"
-	}
-	return s.scheduler.HalfLife()
-}
-
-func (s *Server) handleHalfLife(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1024)
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	raw := r.FormValue("halfLife")
-	if s.scheduler == nil {
-		redirectQueue(w, r, "Failed to save half-life: smart queue is not running")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	if err := s.scheduler.SetHalfLife(ctx, raw); err != nil {
-		if errors.Is(err, smartqueue.ErrInvalidHalfLife) {
-			redirectQueue(w, r, "Invalid half-life: "+raw)
-			return
-		}
-		slog.Error("web: failed to save half-life", "error", err)
-		redirectQueue(w, r, "Failed to save half-life: "+err.Error())
-		return
-	}
-	redirectQueue(w, r, "")
 }
 
 func (s *Server) handleSmartQueue(w http.ResponseWriter, r *http.Request) {

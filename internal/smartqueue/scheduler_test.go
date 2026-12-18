@@ -391,7 +391,7 @@ func TestEnableStateFileErrorLeavesEnabledFalseAndSkipsSettingsPatch(t *testing.
 	}
 	api.setSingleJob("job-1", true, "")
 	path := blockedStatePath(t)
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Hour, StateFile: path})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 
 	err := sched.Enable(context.Background())
 	if err == nil {
@@ -1577,7 +1577,6 @@ func newEnableEnv(t *testing.T) *enableEnv {
 	}
 	api.statePath = path
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		HalfLife:     30 * time.Minute,
 		PollInterval: time.Hour,
 		StateFile:    path,
 	})
@@ -2116,7 +2115,7 @@ func TestStartupMissingStateFileDoesNotCallPrintago(t *testing.T) {
 	api := &enableAPI{}
 	api.setOlderWins()
 	path := filepath.Join(t.TempDir(), "missing", "smart-queue.json")
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: 30 * time.Minute, StateFile: path})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 
 	if err := sched.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll() error = %v", err)
@@ -2141,7 +2140,6 @@ func TestShutdownDoesNotDisable(t *testing.T) {
 	api.jobsSeen = make(chan struct{})
 	path := filepath.Join(t.TempDir(), "missing", "smart-queue.json")
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		HalfLife:     time.Hour,
 		PollInterval: time.Hour,
 		StateFile:    path,
 	})
@@ -3001,7 +2999,7 @@ func TestPollMissingFileFetchErrorPublishesDisabledPlan(t *testing.T) {
 	api.setOlderWins()
 	api.jobsErr = errors.New("jobs")
 	path := filepath.Join(t.TempDir(), "missing", "smart-queue.json")
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Minute, StateFile: path})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 
 	err := sched.Poll(context.Background())
 	if !errors.Is(err, api.jobsErr) {
@@ -3021,7 +3019,7 @@ func TestPollUndecodableStateFilePublishesError(t *testing.T) {
 	if writeErr := os.WriteFile(path, []byte("{"), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Minute, StateFile: path})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 
 	err := sched.Poll(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "decode state file") {
@@ -3355,7 +3353,7 @@ func TestPrioritizeStateFileErrorDoesNotMoveToFront(t *testing.T) {
 	api := &enableAPI{}
 	api.setOlderWins()
 	path := blockedStatePath(t)
-	sched := smartqueue.NewScheduler(api, smartqueue.Config{HalfLife: time.Hour, StateFile: path})
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: path})
 
 	err := sched.Prioritize(context.Background(), "young")
 	if err == nil {
@@ -3505,41 +3503,6 @@ func saveSchedulerState(t *testing.T, path string, state smartqueue.State) {
 	t.Helper()
 	if err := smartqueue.SaveState(path, state); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestSetHalfLife(t *testing.T) {
-	env := newEnableEnv(t)
-	if err := env.sched.SetHalfLife(context.Background(), "2h"); err != nil {
-		t.Fatal(err)
-	}
-	state, err := smartqueue.LoadState(env.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.HalfLife != "2h" || !slices.Equal(state.PrioritizedJobIDs, []string{"keep"}) {
-		t.Fatalf("state = %+v, want half-life 2h and prioritized keep", state)
-	}
-	if env.sched.HalfLife() != "2h" {
-		t.Fatalf("HalfLife() = %q, want 2h", env.sched.HalfLife())
-	}
-	if snap := env.sched.Snapshot(); snap == nil {
-		t.Fatal("Snapshot() = nil, want a recomputed plan")
-	}
-
-	before := state
-	for _, raw := range []string{"", "0", "-1s", "abc"} {
-		err = env.sched.SetHalfLife(context.Background(), raw)
-		if !errors.Is(err, smartqueue.ErrInvalidHalfLife) {
-			t.Fatalf("SetHalfLife(%q) error = %v, want ErrInvalidHalfLife", raw, err)
-		}
-	}
-	state, err = smartqueue.LoadState(env.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.HalfLife != before.HalfLife || !slices.Equal(state.PrioritizedJobIDs, before.PrioritizedJobIDs) {
-		t.Fatalf("state = %+v, want unchanged %+v", state, before)
 	}
 }
 
@@ -3912,44 +3875,6 @@ func TestPollYieldsTagPassToLaterSave(t *testing.T) {
 			PrioritizedJobIDs:  []string{"young"},
 		})
 	})
-
-	t.Run("half-life", func(t *testing.T) {
-		env, release, pollDone := startPollBlockedInTag(t)
-		defer release()
-		done := make(chan error, 1)
-		go func() {
-			done <- env.sched.SetHalfLife(context.Background(), "2h")
-		}()
-		waitForState(t, env.path, func(state smartqueue.State) bool {
-			return state.HalfLife == "2h"
-		})
-		assertTagPassStillBlocked(t, env, done)
-		release()
-
-		if err := waitCall(t, pollDone, "Poll"); err != nil {
-			t.Fatal(err)
-		}
-		if err := waitCall(t, done, "SetHalfLife"); err != nil {
-			t.Fatal(err)
-		}
-		snap := env.sched.Snapshot()
-		assertEnabled(t, snap)
-		assertRow(t, snap, "old", smartqueue.Row{PrinterID: "p1", PrinterName: "Alpha", Status: smartqueue.StatusAssigned, Order: 1})
-		assertRow(t, snap, "young", smartqueue.Row{Status: smartqueue.StatusWaiting})
-		if env.api.runCalls != 1 {
-			t.Fatalf("RunQueue calls = %d, want 1 from the later pass", env.api.runCalls)
-		}
-		if len(env.api.tagPatches) != 1 || env.api.tagPatches[0].id != "old" {
-			t.Fatalf("patches = %#v, want only the later pass to pin old", env.api.tagPatches)
-		}
-		state, err := smartqueue.LoadState(env.path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if state.HalfLife != "2h" || !state.Enabled || !state.HasMergingSnapshot || len(state.PrioritizedJobIDs) != 0 {
-			t.Fatalf("state = %+v, want enabled, half-life 2h, and no prioritize mark", state)
-		}
-	})
 }
 
 func TestPrioritizeCanceledWhileTagPassBlockedReturnsContext(t *testing.T) {
@@ -4073,45 +3998,22 @@ func TestReconcileCallUsesCallerDeadline(t *testing.T) {
 }
 
 func TestReconcileCancelAfterMatchPublishesPlan(t *testing.T) {
-	t.Run("set half-life", func(t *testing.T) {
-		env := freshEnabledQueue(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		env.api.duringRun = func() { cancel() }
+	env := freshEnabledQueue(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	env.api.duringRun = func() { cancel() }
 
-		err := env.sched.SetHalfLife(ctx, "2h")
-		assertCanceledPlanPublished(t, env, err)
-	})
-
-	t.Run("prioritize", func(t *testing.T) {
-		env := freshEnabledQueue(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		env.api.duringRun = func() { cancel() }
-
-		err := env.sched.Prioritize(ctx, "rush")
-		assertCanceledPlanPublished(t, env, err)
-	})
+	err := env.sched.Prioritize(ctx, "rush")
+	assertCanceledPlanPublished(t, env, err)
 }
 
 func TestReconcileCancelAfterTagWritesPublishesPlan(t *testing.T) {
-	t.Run("set half-life", func(t *testing.T) {
-		env := freshEnabledQueue(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		env.api.duringTag = func() { cancel() }
+	env := freshEnabledQueue(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env.api.duringTag = func() { cancel() }
 
-		err := env.sched.SetHalfLife(ctx, "2h")
-		assertCanceledPlanVisible(t, env, err)
-	})
-
-	t.Run("prioritize", func(t *testing.T) {
-		env := freshEnabledQueue(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		env.api.duringTag = func() { cancel() }
-
-		err := env.sched.Prioritize(ctx, "rush")
-		assertCanceledPlanVisible(t, env, err)
-	})
+	err := env.sched.Prioritize(ctx, "rush")
+	assertCanceledPlanVisible(t, env, err)
 }
 
 func TestReconcileCancelBeforeTagWritesFinishDoesNotPublish(t *testing.T) {
@@ -4132,9 +4034,9 @@ func TestReconcileCancelBeforeTagWritesFinishDoesNotPublish(t *testing.T) {
 		once.Do(func() { cancel() })
 	}
 
-	err := env.sched.SetHalfLife(ctx, "2h")
+	err := env.sched.Prioritize(ctx, "rush")
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("SetHalfLife() error = %v, want context.Canceled", err)
+		t.Fatalf("Prioritize() error = %v, want context.Canceled", err)
 	}
 	snap := env.sched.Snapshot()
 	if _, ok := snap.Rows["young"]; ok {
@@ -4160,8 +4062,8 @@ func TestReconcileGenerationChangeAfterTagWritesSkipsPlan(t *testing.T) {
 			}
 		}
 
-		if err := env.sched.SetHalfLife(context.Background(), "2h"); err != nil {
-			t.Fatalf("SetHalfLife() error = %v, want the ended pass ignored", err)
+		if err := env.sched.Prioritize(context.Background(), "rush"); err != nil {
+			t.Fatalf("Prioritize() error = %v, want the ended pass ignored", err)
 		}
 		assertStaleOnPlanUnpublished(t, env)
 	})
@@ -4177,9 +4079,9 @@ func TestReconcileGenerationChangeAfterTagWritesSkipsPlan(t *testing.T) {
 			}
 		}
 
-		err := env.sched.SetHalfLife(ctx, "2h")
+		err := env.sched.Prioritize(ctx, "rush")
 		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("SetHalfLife() error = %v, want nil or context.Canceled", err)
+			t.Fatalf("Prioritize() error = %v, want nil or context.Canceled", err)
 		}
 		assertStaleOnPlanUnpublished(t, env)
 	})
@@ -4217,8 +4119,8 @@ func TestReconcileGenerationChangeDuringRunSkipsStalePlan(t *testing.T) {
 		}
 	}
 
-	if err := env.sched.SetHalfLife(context.Background(), "2h"); err != nil {
-		t.Fatalf("SetHalfLife() error = %v, want the ended pass ignored", err)
+	if err := env.sched.Prioritize(context.Background(), "rush"); err != nil {
+		t.Fatalf("Prioritize() error = %v, want the ended pass ignored", err)
 	}
 	snap := env.sched.Snapshot()
 	if snap == nil || snap.Enabled {
@@ -4426,7 +4328,6 @@ func newClockEnv(t *testing.T, now func() time.Time) *enableEnv {
 	}
 	api.statePath = path
 	sched := smartqueue.NewScheduler(api, smartqueue.Config{
-		HalfLife:     30 * time.Minute,
 		PollInterval: time.Hour,
 		StateFile:    path,
 		Now:          now,
@@ -5290,5 +5191,27 @@ func TestPlateOnlyComparisonCannotHideMissingNozzle(t *testing.T) {
 	}
 	if got := env.sched.Snapshot().Rows["job-1"]; got.Status == smartqueue.StatusAssigned {
 		t.Errorf("assigned without nozzle: %+v", got)
+	}
+}
+
+func TestPrioritizeDropsLegacyHalfLife(t *testing.T) {
+	env := newEnableEnv(t)
+	const legacy = `{"enabled":true,"hasMergingSnapshot":true,"automaticMerging":true,"prioritizedJobIds":["old"],"halfLife":"2h"}`
+	if err := os.WriteFile(env.path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.sched.Prioritize(context.Background(), "young"); err != nil {
+		t.Fatal(err)
+	}
+	assertState(t, env.path, smartqueue.State{
+		Enabled: true, HasMergingSnapshot: true, AutomaticMerging: true,
+		PrioritizedJobIDs: []string{"old", "young"},
+	})
+	data, err := os.ReadFile(env.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("halfLife")) {
+		t.Fatalf("obsolete field retained in %s", data)
 	}
 }

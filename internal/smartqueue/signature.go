@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
-	"time"
 )
 
 // SignatureJob is a managed job or a merged-plate child in the signature input.
@@ -36,7 +35,6 @@ type SignatureInput struct {
 	Jobs              []SignatureJob
 	Printers          []SignaturePrinter
 	PrioritizedJobIDs []string
-	HalfLife          time.Duration
 	// ProcessLowPriority is whether the low-priority queue is being run.
 	ProcessLowPriority bool
 }
@@ -60,7 +58,6 @@ type digestDoc struct {
 	Printers           []digestPrinter `json:"printers"`
 	Prioritized        []string        `json:"prioritized,omitempty"`
 	Ready              []digestReady   `json:"ready,omitempty"`
-	HalfLife           int64           `json:"halfLife,omitempty"`
 	ProcessLowPriority bool            `json:"processLowPriority"`
 }
 
@@ -104,9 +101,6 @@ func assignmentDoc(in SignatureInput) digestDoc {
 		Jobs:        digestJobs(in.Jobs),
 		Printers:    digestPrinters(in.Printers),
 		Prioritized: canonicalIDs(in.PrioritizedJobIDs),
-	}
-	if in.HalfLife > 0 {
-		doc.HalfLife = int64(in.HalfLife)
 	}
 	doc.ProcessLowPriority = in.ProcessLowPriority
 	return doc
