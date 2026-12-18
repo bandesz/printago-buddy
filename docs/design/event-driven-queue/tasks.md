@@ -36,19 +36,25 @@ Verify with `go test -race -count=1 ./internal/{printago,realtime,web,smartqueue
 
 ## Batch 3 — Replace weighting with deterministic selection
 
-Batch in progress. Baseline cb938c0b45553703e65cb62cb8800e925aef2f7a
+Batch done. F2 TestBuildPlanExhaustivePlacement and F3 TestQueueRetiresHalfLife passed. Security approved 6b00e6f1cd53afd530e869bf96d148781f47df4c. Baseline cb938c0b45553703e65cb62cb8800e925aef2f7a
 
-- [ ] **3.1 Define compatibility.** In `internal/smartqueue/{edges,plan,scheduler}.go` normalize required plate tags from direct keys and compound user tags. Ignore only plate requirements and Buddy's own reservations when selecting candidates. Preserve all original operator requirements on writes. Treat missing checks, missing group members or incomplete retries as unknown. Test mixed nozzle/plate tags and missing evidence.
-  - In progress. Baseline cb938c0b45553703e65cb62cb8800e925aef2f7a
-- [ ] **3.2 Select jobs.** Replace age weights in `matching.go` and `plan.go` with ordered augmenting paths. Process jobs in lane, creation time and ID order. Accept a job if an alternating path reaches a free printer while retaining all previous selections. Allow paths across lanes. Skip jobs without edges and stop once capacity is full. Reuse this order for numbering.
-- [ ] **3.3 Optimize printer placement.** Re-pair only selected jobs on allowed edges. Optimize the total number of plate matches, then earlier jobs, then stable IDs. Keep the optimization matrix bounded by printer capacity. Test F2 and compare small generated graphs to exhaustive enumeration, including shuffled input, equal ages, very old jobs and disabled low priority. Benchmark 100, 500, 1,000 and 5,000 jobs with 20 printers.
-- [ ] **3.4 Remove half-life end to end.** Delete weight code and obsolete tests. Remove state fields, parsing, scheduler APIs, signature inputs, web routes, form, JavaScript and associated tests. Round-trip a legacy state fixture through a real switch or priority update. Confirm all unrelated fields survive.
+- [x] **3.1 Define compatibility.** In `internal/smartqueue/{edges,plan,scheduler}.go` normalize required plate tags from direct keys and compound user tags. Ignore only plate requirements and Buddy's own reservations when selecting candidates. Preserve all original operator requirements on writes. Treat missing checks, missing group members or incomplete retries as unknown. Test mixed nozzle/plate tags and missing evidence.
+  - Done. Baseline cb938c0b45553703e65cb62cb8800e925aef2f7a. 99f0b5d27aa9df95b1985960668debe37a825155 Review 1 requested direct hard tag evidence before relaxing plate failures. Approved c99e3f88b836ce7aca76d3927cde987b260f9c1d
+- [x] **3.2 Select jobs.** Replace age weights in `matching.go` and `plan.go` with ordered augmenting paths. Process jobs in lane, creation time and ID order. Accept a job if an alternating path reaches a free printer while retaining all previous selections. Allow paths across lanes. Skip jobs without edges and stop once capacity is full. Reuse this order for numbering.
+  - Done. Baseline c99e3f88b836ce7aca76d3927cde987b260f9c1d. Approved c5eb6c78e3a9656bbb25764f12c1ae5f767966e1
+- [x] **3.3 Optimize printer placement.** Re-pair only selected jobs on allowed edges. Optimize the total number of plate matches, then earlier jobs, then stable IDs. Keep the optimization matrix bounded by printer capacity. Test F2 and compare small generated graphs to exhaustive enumeration, including shuffled input, equal ages, very old jobs and disabled low priority. Benchmark 100, 500, 1,000 and 5,000 jobs with 20 printers.
+  - Done. Baseline c5eb6c78e3a9656bbb25764f12c1ae5f767966e1. Approved 28321922bae72185027ebf121ad15c77cdfac375
+- [x] **3.4 Remove half-life end to end.** Delete weight code and obsolete tests. Remove state fields, parsing, scheduler APIs, signature inputs, web routes, form, JavaScript and associated tests. Round-trip a legacy state fixture through a real switch or priority update. Confirm all unrelated fields survive.
+  - Done. Baseline 28321922bae72185027ebf121ad15c77cdfac375. Approved 6b00e6f1cd53afd530e869bf96d148781f47df4c
 
 Verify with `go test -count=1 ./internal/{smartqueue,web}` and `go test -run '^$' -bench . -benchmem ./internal/smartqueue`.
 
 ## Batch 4 — Replace polling with event-driven planning
 
+Batch in progress. Baseline 6b00e6f1cd53afd530e869bf96d148781f47df4c
+
 - [ ] **4.1 Schedule changes.** Connect store changes to `Scheduler.Run`. Debounce relevant bursts by 500 ms with bounded delay under continuous traffic. Coalesce concurrent work, retain changes arriving during a pass and keep retry timers independent. Preserve immediate switch handling. Reuse the plan for readiness-only dispatch when compatibility remains valid.
+  - In progress. Baseline 6b00e6f1cd53afd530e869bf96d148781f47df4c
 - [ ] **4.2 Avoid remote work before matching.** Compute a local input revision before API calls. Track job membership, parent, requirements, priorities, printer and slot state, material dependencies and settings. Separate local-only preferences from remote compatibility changes. Skip empty matching calls, cache group results and troubleshoot only affected groups. Invalidate on reconnect, relevant changes and scheduled revalidation.
 - [ ] **4.3 Validate before execution.** In `signature.go` preserve job/group-to-printer associations and readiness per pair. Test swapped verdicts with identical aggregate checks. Reject obsolete responses. Keep reservation diffing, backoff, truncated-response handling and dispatch retries. Ignore reservation echoes for replanning but detect drift. Never dispatch after incomplete writes. Re-evaluate on plate and ready changes. Verify F3, F4 and F8.
 - [ ] **4.4 Remove the legacy ticker.** Update `internal/config`, main wiring, tests and `mise.toml`. Verify preview mode performs no automatic writes after cleanup and never wakes on the former poll interval.
