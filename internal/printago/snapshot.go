@@ -166,6 +166,7 @@ func (s *Store) repairCollection(parent context.Context, gen uint64, collection 
 func (s *Store) repaired(collection string, target uint64) {
 	if target != 0 && s.repair[collection] == target {
 		delete(s.repair, collection)
+		delete(s.repairTouched, collection)
 		s.publish(HealthChanged)
 	}
 }

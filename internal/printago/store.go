@@ -10,6 +10,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -97,6 +98,8 @@ type Store struct {
 	rowReads      map[*rowRead]bool
 	repair        map[string]uint64
 	repairing     map[string]bool
+	pendingRows   map[string]map[string]map[string]fieldChange
+	repairTouched map[string]map[string]bool
 	readyHold     map[string]bool
 	jobStatusHold map[string]string
 	inner         ClientInterface
@@ -153,6 +156,8 @@ func NewStore(inner ClientInterface) *Store {
 		wake:        make(chan struct{}, 1),
 		applyDone:   make(chan struct{}),
 		rowReads:    make(map[*rowRead]bool), repair: map[string]uint64{}, repairing: map[string]bool{},
+		pendingRows:   map[string]map[string]map[string]fieldChange{printersEntity: {}, printerSlotsEntity: {}},
+		repairTouched: map[string]map[string]bool{},
 		readyHold:     map[string]bool{},
 		jobStatusHold: map[string]string{},
 		inner:         inner,
@@ -555,6 +560,10 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	gen := s.generation
 	clear(s.repair)
 	clear(s.repairing)
+	clear(s.repairTouched)
+	for _, rows := range s.pendingRows {
+		clear(rows)
+	}
 	window := s.trackRows("")
 	read := s.trackJobs()
 	s.signal()
@@ -892,6 +901,14 @@ func (s *Store) trackRows(collection string) *rowRead {
 }
 
 func (s *Store) recordRows(collection, id string) {
+	delete(s.pendingRows[collection], id)
+	// A queued repair may start its GET after a newer event has arrived.
+	if s.pendingRows[collection] != nil && s.repair[collection] != 0 {
+		if s.repairTouched[collection] == nil {
+			s.repairTouched[collection] = map[string]bool{}
+		}
+		s.repairTouched[collection][id] = true
+	}
 	for w := range s.rowReads {
 		if w.collection != "" && w.collection != collection {
 			continue
@@ -909,11 +926,29 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 			w.superseded = true
 		}
 	}
+	if window.repair != 0 && len(s.repairTouched[collection]) > 0 {
+		if window.touched[collection] == nil {
+			window.touched[collection] = map[string]bool{}
+		}
+		maps.Copy(window.touched[collection], s.repairTouched[collection])
+	}
 	for id := range window.touched[collection] {
 		if row, ok := (*dest)[id]; ok {
 			next[id] = row
 		} else {
 			delete(next, id)
+		}
+	}
+	// The first baseline may come from a concurrent list or the repair itself.
+	for id, fields := range s.pendingRows[collection] {
+		if row, ok := next[id]; ok {
+			merged, err := mergeRow(row, id, fields)
+			if err != nil {
+				continue
+			}
+			next[id] = merged
+			s.recordRows(collection, id)
+			s.touch(collection)
 		}
 	}
 	if printers, ok := any(next).(map[string]Printer); ok {
@@ -1673,6 +1708,9 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 	if err != nil {
 		return false, err
 	}
+	if id == "" || (keys["id"] != nil || job.ID != "") && job.ID != id {
+		return false, fmt.Errorf("%s: invalid print job ID", id)
+	}
 	_, hasStatus := keys["status"]
 	prev, known := s.indexedJob(id)
 	// Both INSERT and UPDATE can be sparse even when they include a status.
@@ -1695,6 +1733,9 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 }
 
 func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, error) {
+	if err := validatePatchID(id, fields); err != nil {
+		return false, err
+	}
 	prev, ok := s.indexedJob(id)
 	if !ok {
 		partial, err := mergeRow(PrintJob{}, id, fields)
@@ -1888,8 +1929,21 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 		}
 		prev, ok := rows[id]
 		if !ok || msg.Action != "UPDATE" {
-			// No baseline to patch. Let any in-flight list populate it and
-			// reconcile against a list started after this event.
+			if pending := s.pendingRows[msg.EntityType]; pending != nil && msg.Action == "UPDATE" {
+				if err := validatePatchID(id, fields); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				if _, err := mergeRow(prev, id, fields); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				if pending[id] == nil {
+					pending[id] = map[string]fieldChange{}
+				}
+				maps.Copy(pending[id], fields)
+				delete(s.repairTouched[msg.EntityType], id)
+			}
 			s.scheduleRepair(msg.EntityType)
 			continue
 		}
@@ -1909,6 +1963,21 @@ func putRow[T any](rows map[string]T, id string, row T) bool {
 	}
 	rows[id] = row
 	return true
+}
+
+func validatePatchID(id string, fields map[string]fieldChange) error {
+	if id == "" {
+		return errors.New("empty entity ID")
+	}
+	for key, field := range fields {
+		if strings.EqualFold(key, "id") {
+			var value string
+			if json.Unmarshal(field.New, &value) != nil || value != id {
+				return fmt.Errorf("%s: invalid entity ID", id)
+			}
+		}
+	}
+	return nil
 }
 
 func mergeRow[T any](prev T, id string, fields map[string]fieldChange) (T, error) {

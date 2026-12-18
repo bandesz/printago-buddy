@@ -7370,3 +7370,90 @@ func TestStoreRowRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreJobIdentityRepair(t *testing.T) {
+	for _, payload := range []string{
+		entityEnvelope("INSERT", "print_jobs", `"j":{"id":"other","status":"printing","createdAt":"today","partName":"bad","queueOrder":1,"hidden":false}`, ""),
+		entityEnvelope("UPDATE", "print_jobs", `"j":{"id":"other","status":"printing"}`, ""),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"id":{"new":"other"},"status":{"new":"printing"}}}`),
+		entityEnvelope("UPDATE", "print_jobs", "", `{"j":{"id":{"new":null},"hidden":{"new":true}}}`),
+	} {
+		c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", Status: "pending"}}}
+		s := printago.NewStore(c)
+		s.Connected(t.Context())
+		entered, release := make(chan struct{}), make(chan struct{})
+		c.blockGetPrintJobs = blockFirstCall(entered, release)
+		err := s.Apply(printJobTopic, []byte(payload))
+		if err == nil || s.PrintJobs()["j"].Status != "pending" {
+			t.Errorf("accepted malformed event %s", payload)
+		} else {
+			waitSnapshot(t, entered)
+		}
+		close(release)
+	}
+}
+
+func TestStoreUnknownPatchRepair(t *testing.T) {
+	c := &snapshotClient{}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	c.printers = []printago.Printer{{ID: "p", Name: "old", IsOnline: true}}
+	c.slots = []printago.PrinterSlot{{ID: "s", PrinterID: "p", SlotIndex: 3}}
+	applyEntity(t, s, "printers", entityEnvelope("UPDATE", "printers", "", `{"p":{"name":{"new":"new"}}}`))
+	applyEntity(t, s, "printer_slots", entityEnvelope("UPDATE", "printer_slots", "", `{"s":{"slotIndex":{"new":2}}}`))
+	deadline := time.After(time.Second)
+	for !s.Snapshot().Ready {
+		select {
+		case <-deadline:
+			t.Fatal("repair did not finish")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if p := s.Printers()["p"]; p.Name != "new" || !p.IsOnline {
+		t.Errorf("printer %+v", p)
+	}
+	if slot := s.PrinterSlots()["s"]; slot.SlotIndex != 2 || slot.PrinterID != "p" {
+		t.Errorf("slot %+v", slot)
+	}
+}
+
+func TestStoreUnknownPatchSuperseded(t *testing.T) {
+	for _, action := range []string{"DELETE", "INSERT", "UPDATE", "reconnect"} {
+		t.Run(action, func(t *testing.T) {
+			c := &snapshotClient{}
+			s := printago.NewStore(c)
+			s.Connected(t.Context())
+			entered, release := make(chan struct{}), make(chan struct{})
+			c.printers = []printago.Printer{{ID: "p", Name: "baseline"}}
+			c.blockGetPrinters = blockFirstCall(entered, release)
+			applyEntity(t, s, "printers", entityEnvelope("UPDATE", "printers", "", `{"p":{"name":{"new":"patch"},"isOnline":{"new":true}}}`))
+			waitSnapshot(t, entered)
+			want := printago.Printer{ID: "p", Name: "replacement"}
+			switch action {
+			case "reconnect":
+				s.Connected(t.Context())
+				want.Name = "baseline"
+			case "UPDATE":
+				applyEntity(t, s, "printers", entityEnvelope(action, "printers", "", `{"p":{"name":{"new":"replacement"}}}`))
+				want.IsOnline = true
+			default:
+				applyEntity(t, s, "printers", entityEnvelope(action, "printers", `"p":{"id":"p","name":"replacement"}`, ""))
+				if action == "DELETE" {
+					want = printago.Printer{}
+				}
+			}
+			close(release)
+			deadline := time.After(time.Second)
+			for !s.Snapshot().Ready {
+				select {
+				case <-deadline:
+					t.Fatal("repair did not finish")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if got := s.Printers()["p"]; !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v want %+v", got, want)
+			}
+		})
+	}
+}
