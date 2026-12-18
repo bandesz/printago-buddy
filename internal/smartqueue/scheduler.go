@@ -839,6 +839,9 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 		if stop := s.stopped(ctx, gen); stop != nil {
 			return nil, false, stop
 		}
+		// Disabled passes continue into cleanup, which may start a longer
+		// tag hold and replace the restore error returned by this pass.
+		s.recordRetry(err)
 		return err, false, nil
 	}
 	if err := s.finishSettings(gen, false); err != nil {

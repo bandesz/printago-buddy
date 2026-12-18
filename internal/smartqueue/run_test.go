@@ -173,6 +173,43 @@ func TestEventTagBackoff(t *testing.T) {
 	})
 }
 
+func TestRestoreRetryWhenCleanupStartsTagHold(t *testing.T) {
+	runEvents(t, func(a *eventAPI) {
+		if err := smartqueue.SaveState(a.statePath, smartqueue.State{HasMergingSnapshot: true}); err != nil {
+			t.Fatal(err)
+		}
+		a.setSingleJob("one", true, "")
+		a.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+		a.tagErr = &printago.APIError{Status: 429}
+		a.updateErr = errors.New("restore unavailable")
+	}, func(t *testing.T, a *eventAPI) {
+		// Cleanup enters its minute-long hold at 31s. The failed restore
+		// at 30s already has a retry due at 45s.
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		a.mu.Lock()
+		a.updateErr, a.tagErr = nil, nil
+		a.mu.Unlock()
+		expectAttempts := func(restores, writes int) {
+			t.Helper()
+			synctest.Wait()
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if len(a.updates) != restores || len(a.tagPatches) != writes {
+				t.Fatalf("want %d restores and %d cleanup attempts, got %v", restores, writes, a.calls)
+			}
+		}
+		time.Sleep(14*time.Second - time.Millisecond)
+		expectAttempts(7, 6)
+		time.Sleep(time.Millisecond)
+		expectAttempts(8, 6)
+		time.Sleep(46*time.Second - time.Millisecond)
+		expectAttempts(8, 6)
+		time.Sleep(time.Millisecond)
+		expectAttempts(8, 7)
+	})
+}
+
 func TestPreviewMatchingRetryWhenCleanupStartsTagHold(t *testing.T) {
 	runEvents(t, func(a *eventAPI) {
 		a.setSingleJob("one", true, "")
