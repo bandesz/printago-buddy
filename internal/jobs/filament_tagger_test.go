@@ -467,3 +467,17 @@ func TestFilamentStopsOnOperatorEdit(t *testing.T) {
 		t.Fatalf("writes %v", calls)
 	}
 }
+
+func TestFilamentPreservesSparsePrinterRequirements(t *testing.T) {
+	m := "m"
+	api := &mockClient{printers: []printago.Printer{{ID: "p", Tags: []string{"operator"}}}, slots: []printago.PrinterSlot{{ID: "s", PrinterID: "p", MaterialID: &m}}, materials: []printago.Material{{ID: m, Name: "PLA"}}}
+	store := printago.NewStore(api)
+	store.Connected(t.Context())
+	if err := store.Apply("printers", []byte(`{"entityType":"printers","action":"UPDATE","entities":{"p":{"id":"p","name":"new"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	jobs.NewFilamentTaggerJob(store).Run()
+	if calls := api.updateTagsCalls; len(calls) != 1 || len(calls[0].tags) != 2 || calls[0].tags[1] != "operator" {
+		t.Fatalf("writes %v", calls)
+	}
+}

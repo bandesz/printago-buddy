@@ -131,6 +131,8 @@ type Store struct {
 	refreshes        map[string]refreshState
 	workers          sync.WaitGroup
 	draining         bool
+	applyingBatch    bool
+	recoveringJobs   int
 }
 
 var _ ClientInterface = (*Store)(nil)
@@ -718,6 +720,8 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	s.epoch++
 	s.paused = false
 	s.signalPartDemand()
+	s.applyingBatch = false
+	s.recoveringJobs = 0
 	s.draining = len(s.queue) > 0
 	s.queueReady = true // Per-collection failures gate readiness independently.
 	s.lostAt = time.Time{}
@@ -1430,6 +1434,7 @@ func (s *Store) waitBatch() ([]queuedMessage, uint64) {
 	if s.stopApply {
 		return nil, 0
 	}
+	s.applyingBatch = true
 	batch := s.queue
 	s.queue = nil
 	return batch, s.generation
@@ -1446,8 +1451,9 @@ func (s *Store) applyQueued(batch []queuedMessage, gen uint64) {
 		s.mu.Unlock()
 	}
 	s.mu.Lock()
-	if s.generation == gen && len(s.queue) == 0 {
-		if s.draining {
+	if s.generation == gen {
+		s.applyingBatch = false
+		if s.draining && len(s.queue) == 0 {
 			s.draining = false
 			s.publish(HealthChanged)
 		}
@@ -1993,6 +1999,19 @@ func (s *Store) recoverJob(id string, fields map[string]fieldChange) (bool, erro
 	ctx, cancel := context.WithTimeout(parent, pendingReadTimeout)
 	defer cancel()
 	read := s.trackJobs()
+	// A later row in this message or the ordered backlog may revoke a
+	// reservation. Cancel existing passes before releasing the lock.
+	s.recoveringJobs++
+	s.publish(HealthChanged)
+	defer func() {
+		if !s.staleRead(read.stamp) {
+			s.recoveringJobs--
+			if s.applyingBatch || len(s.queue) > 0 {
+				s.draining = true
+			}
+			s.publish(HealthChanged)
+		}
+	}()
 	s.mu.Unlock()
 	job, err := s.inner.GetPrintJob(context.WithValue(ctx, recoveryRequest, true), id)
 	s.mu.Lock()
@@ -2176,40 +2195,52 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 	}
 entities:
 	for id, raw := range msg.Entities {
+		var values map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &values); err != nil || len(values) == 0 {
+			errs = append(errs, fmt.Errorf("%s: invalid entity", id))
+			continue
+		}
+		// UPDATE entities can be just as sparse as changes. Use the same
+		// merge and repair path, retaining explicit nullable clears.
+		if msg.Action == "UPDATE" {
+			fields := make(map[string]fieldChange, len(values))
+			maps.Copy(fields, msg.Changes[id])
+			for name, value := range values {
+				fields[name] = fieldChange{New: value}
+			}
+			if msg.Changes == nil {
+				msg.Changes = make(map[string]map[string]fieldChange)
+			}
+			msg.Changes[id] = fields
+			continue
+		}
+		for name, value := range values {
+			if invalidPrinterNull(msg.EntityType, name, value) {
+				errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
+				continue entities
+			}
+		}
 		var row T
 		if err := json.Unmarshal(raw, &row); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 			continue
 		}
-		if msg.EntityType == printersEntity || msg.EntityType == printerSlotsEntity {
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &fields); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			for name, value := range fields {
-				if invalidPrinterNull(msg.EntityType, name, value) {
-					errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
-					continue entities
-				}
-			}
-		}
 		store(id, row, nil)
 	}
 changes:
 	for id, fields := range msg.Changes {
-		if _, full := msg.Entities[id]; full {
+		if msg.Action != "UPDATE" {
 			continue
 		}
 		for name, field := range fields {
-			if invalidPrinterNull(msg.EntityType, name, field.New) {
+			if name == "" || len(field.New) == 0 || invalidPrinterNull(msg.EntityType, name, field.New) {
 				errs = append(errs, fmt.Errorf("%s: invalid null %s", id, name))
 				continue changes
 			}
 		}
 		prev, ok := rows[id]
-		if !ok || msg.Action != "UPDATE" {
-			if pending := s.pendingRows[msg.EntityType]; pending != nil && msg.Action == "UPDATE" {
+		if !ok {
+			if pending := s.pendingRows[msg.EntityType]; pending != nil {
 				if err := validatePatchID(id, fields); err != nil {
 					errs = append(errs, err)
 					continue

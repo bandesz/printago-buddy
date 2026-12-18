@@ -127,7 +127,7 @@ func (s *Store) AutomationStatusText() string {
 	switch {
 	case s.outage != nil || (s.connection != nil && s.connection.Err() != nil):
 		return "Connection lost · Automation paused"
-	case s.paused || s.draining || s.connection == nil:
+	case s.paused || s.draining || s.recoveringJobs > 0 || s.connection == nil:
 		return "Synchronizing data"
 	case !s.readyLocked(QueueAutomation):
 		return "Incomplete data · Automation paused"
@@ -137,7 +137,7 @@ func (s *Store) AutomationStatusText() string {
 }
 
 func (s *Store) readyLocked(kind AutomationKind) bool {
-	if s.paused || s.draining || !s.queueReady || s.connection == nil || s.connection.Err() != nil {
+	if s.paused || s.draining || s.recoveringJobs > 0 || !s.queueReady || s.connection == nil || s.connection.Err() != nil {
 		return false
 	}
 	for collection := range s.repair {

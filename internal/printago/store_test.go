@@ -273,8 +273,8 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 		if got.Name != "A2" {
 			t.Errorf("name = %q, want A2", got.Name)
 		}
-		if got.ID != "p1" || got.Tags != nil {
-			t.Errorf("id %q tags %#v, want p1 and nil tags", got.ID, got.Tags)
+		if got.ID != "p1" || !reflect.DeepEqual(got.Tags, []string{"filament_pla"}) {
+			t.Errorf("id %q tags %#v, want p1 and retained filament tag", got.ID, got.Tags)
 		}
 		if store.Printers()["p2"].Name != "keep" {
 			t.Errorf("p2 = %+v, want the other printer kept", store.Printers()["p2"])
@@ -298,8 +298,14 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 		if got.PrinterID != "p2" {
 			t.Errorf("printerId = %q, want p2", got.PrinterID)
 		}
-		if got.ID != "s1" || got.MaterialID != nil || got.VariantID != nil || got.AmsIndex != 0 || got.SlotIndex != 0 {
-			t.Errorf("omitted fields = %+v, want zero values", got)
+		want.PrinterID = "p2"
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("slot = %+v, want %+v", got, want)
+		}
+		applyEntity(t, store, slotTopic, entityEnvelope("UPDATE", "printer_slots", `"s1":{"id":"s1","materialId":null}`, ""))
+		want.MaterialID = nil
+		if got := storedSlot(t, store, "s1"); !reflect.DeepEqual(got, want) {
+			t.Errorf("cleared slot = %+v, want %+v", got, want)
 		}
 	})
 
@@ -314,8 +320,8 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 
 		applyEntity(t, store, materialTopic, entityEnvelope("UPDATE", "materials", `"m1": {"id": "m1", "name": "PETG"}`, ""))
 		got = storedMaterial(t, store, "m1")
-		if got != (printago.Material{ID: "m1", Name: "PETG"}) {
-			t.Errorf("update = %+v, want name PETG and zero values for omitted fields", got)
+		if got != (printago.Material{ID: "m1", Name: "PETG", Brand: "Bambu", Type: "PLA"}) {
+			t.Errorf("update = %+v, want name PETG and prior values for omitted fields", got)
 		}
 	})
 
@@ -332,8 +338,9 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 
 		applyEntity(t, store, variantTopic, entityEnvelope("UPDATE", "material_variants", `"v1": {"id": "v1", "name": "Cyan"}`, ""))
 		got = storedVariant(t, store, "v1")
-		if got != (printago.MaterialVariant{ID: "v1", Name: "Cyan"}) {
-			t.Errorf("update = %+v, want name Cyan and zero values for omitted fields", got)
+		want.Name = "Cyan"
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("update = %+v, want name Cyan and prior values for omitted fields", got)
 		}
 	})
 
@@ -352,8 +359,9 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 
 		applyEntity(t, store, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", `"a1": {"id": "a1", "partId": "part-1", "priority": 4}`, ""))
 		got = storedAssignment(t, store, "a1")
-		if got != (printago.PartMaterialAssignment{ID: "a1", PartID: "part-1", Priority: 4}) {
-			t.Errorf("update = %+v, want partId part-1 priority 4 and zero values for omitted fields", got)
+		want.Priority = 4
+		if got != want {
+			t.Errorf("update = %+v, want partId part-1 priority 4 and prior values for omitted fields", got)
 		}
 	})
 }
@@ -386,8 +394,12 @@ func TestStoreApplyPrinterReadyFields(t *testing.T) {
 	if replaced.ID != "p1" || replaced.Name != "A1" || len(replaced.Tags) != 1 || replaced.Tags[0] != "filament_pla" {
 		t.Errorf("replaced identity = %+v, want the id, name, and tag from the payload", replaced)
 	}
-	if replaced.IsOnline || replaced.ConfirmedReady || replaced.PrintingJobID != nil {
-		t.Errorf("replaced ready fields = online %v confirmed %v job %v, want false, false, nil", replaced.IsOnline, replaced.ConfirmedReady, replaced.PrintingJobID)
+	if !reflect.DeepEqual(replaced, ready) {
+		t.Errorf("lost occupancy: %+v", replaced)
+	}
+	applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1":{"id":"p1","printingJobId":null,"confirmedReady":false}`, `{"p1":{"tags":{"new":[]}}}`))
+	if p := printerByID(t, store, "p1"); p.PrintingJobID != nil || p.ConfirmedReady || len(p.Tags) != 0 || !p.IsOnline {
+		t.Errorf("clear: %+v", p)
 	}
 }
 
@@ -7331,6 +7343,7 @@ func TestStoreOptionalAssignmentRepair(t *testing.T) {
 
 func TestStoreRowRecovery(t *testing.T) {
 	for name, payload := range map[string]string{
+		"unknown entity": entityEnvelope("UPDATE", "printers", `"row":{"id":"row","name":"fresh"}`, ""),
 		"unknown patch":  entityEnvelope("UPDATE", "printers", "", `{"row":{"name":{"new":"fresh"}}}`),
 		"null patch":     entityEnvelope("UPDATE", "printers", "", `{"row":null}`),
 		"empty object":   entityEnvelope("UPDATE", "printers", `"row":{}`, ""),

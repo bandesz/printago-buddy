@@ -493,3 +493,53 @@ func TestRunSharesManualSettingsPatch(t *testing.T) {
 		})
 	}
 }
+
+type blockedJobAPI struct {
+	*enableAPI
+	release chan struct{}
+}
+
+func (a *blockedJobAPI) GetPrintJob(ctx context.Context, id string) (printago.PrintJob, error) {
+	select {
+	case <-ctx.Done():
+		return printago.PrintJob{}, ctx.Err()
+	case <-a.release:
+	}
+	return printago.PrintJob{ID: id, Status: "completed"}, nil
+}
+
+func TestRecoveryFencesPollThroughDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnableEnv(t)
+		api := &blockedJobAPI{e.api, make(chan struct{})}
+		store := printago.NewStore(api)
+		go store.Run(t.Context())
+		s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+		if err := s.Enable(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		store.Connected(t.Context())
+		pass, cancel, ok := printago.BeginAutomation(t.Context(), store, printago.QueueAutomation)
+		if !ok {
+			t.Fatal("not ready")
+		}
+		defer cancel()
+		store.Enqueue("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{"missing":{"partName":"clip"}},"changes":{"old":{"status":{"new":"printing"}}}}`))
+		synctest.Wait()
+		store.Enqueue("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","changes":{"old":{"status":{"new":"pending"}}}}`))
+		if err := s.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if printago.AutomationError(pass) == nil || store.Snapshot().Ready || api.runCalls != 0 || len(api.tagPatches) > 0 {
+			t.Errorf("unfenced poll %v", api.calls)
+		}
+		close(api.release)
+		synctest.Wait()
+		if err := s.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !store.Snapshot().Ready || api.runCalls != 1 {
+			t.Fatalf("did not resume %v", api.calls)
+		}
+	})
+}
