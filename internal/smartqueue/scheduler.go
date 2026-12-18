@@ -217,10 +217,7 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	s.endSettings()
 	s.notifyPlans()
 
-	if err = s.pauseMatching(ctx, gen); err != nil {
-		return err
-	}
-	return s.finishSettings(gen, true)
+	return s.pauseMatching(ctx, gen)
 }
 
 // Disable turns smart queue off.
@@ -257,10 +254,7 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 	s.endState()
 	s.notifyPlans()
 
-	if err = s.restoreMatching(ctx, gen, merging); err != nil {
-		return err
-	}
-	return s.finishSettings(gen, false)
+	return s.restoreMatching(ctx, gen, merging)
 }
 
 // Prioritize marks jobID so it outweighs other jobs in its lane.
@@ -881,7 +875,12 @@ func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update print
 		return err
 	}
 	defer s.endSettings()
-	if s.ended(gen) {
+	// A manual switch and Run can both queue this generation. Recheck
+	// after taking the turn and keep it through the local state commit.
+	s.mu.Lock()
+	pending := s.passGen == gen && s.settingsPending
+	s.mu.Unlock()
+	if !pending {
 		return nil
 	}
 	if s.failedPatchGen != nil && *s.failedPatchGen == gen {
@@ -896,8 +895,9 @@ func (s *Scheduler) updateSettings(ctx context.Context, gen uint64, update print
 	s.failedPatchGen = nil
 	if err != nil {
 		s.failedPatchGen = &gen
+		return err
 	}
-	return err
+	return s.finishSettings(gen, !*update.AutomaticQueueMatching)
 }
 
 func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) (error, bool, error) {
@@ -916,9 +916,6 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 				return nil, false, stop
 			}
 			return nil, false, s.failPublish(gen, err)
-		}
-		if err := s.finishSettings(gen, true); err != nil {
-			return nil, false, err
 		}
 		if s.ended(gen) {
 			return nil, false, errPassEnded
@@ -941,9 +938,6 @@ func (s *Scheduler) applySettings(ctx context.Context, gen uint64, state State) 
 		// tag hold and replace the restore error returned by this pass.
 		s.recordRetry(err)
 		return err, false, nil
-	}
-	if err := s.finishSettings(gen, false); err != nil {
-		return nil, false, err
 	}
 	if s.ended(gen) {
 		return nil, false, errPassEnded

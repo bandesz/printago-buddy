@@ -460,3 +460,36 @@ func TestQuietQueueRetriesFailedPriority(t *testing.T) {
 		})
 	}
 }
+
+func TestRunSharesManualSettingsPatch(t *testing.T) {
+	for _, action := range []string{"enable", "disable"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newEnableEnv(t)
+				change := env.sched.Enable
+				if action == "disable" {
+					if err := env.sched.Enable(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					change = env.sched.Disable
+				}
+				go env.sched.Run(t.Context())
+				synctest.Wait()
+				before := len(env.api.updates)
+				release, entered := blockFirstSettingsCall(env.api)
+				done := make(chan error, 1)
+				go func() { done <- change(t.Context()) }()
+				<-entered
+				synctest.Wait()
+				close(release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := len(env.api.updates) - before; got != 1 {
+					t.Fatalf("got %d settings patches, want 1", got)
+				}
+			})
+		})
+	}
+}
