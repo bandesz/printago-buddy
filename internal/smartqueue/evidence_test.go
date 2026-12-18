@@ -130,6 +130,28 @@ func TestScheduledEvidenceAndReady(t *testing.T) {
 	})
 }
 
+func TestMatchingSurvivesConcurrentDisplayChange(t *testing.T) {
+	a, s := evidenceQueue(t)
+	a.afterMatch = func() {
+		a.snap.Revision++
+		a.snap.Pending = slices.Clone(a.snap.Pending)
+		a.snap.Pending[0].Label = "renamed"
+	}
+	if err := s.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Snapshot(); p != nil && len(p.Rows) > 0 {
+		t.Fatalf("published superseded plan %+v", p)
+	}
+	a.afterMatch = nil
+	if err := s.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.groupIDs) != 1 || len(a.troubleIDs) != 2 || len(s.Snapshot().Rows) != 2 {
+		t.Fatalf("matching %v troubleshooting %v plan %+v", a.groupIDs, a.troubleIDs, s.Snapshot())
+	}
+}
+
 func TestDiscardMatchingDuringChange(t *testing.T) {
 	a, s := evidenceQueue(t)
 	a.afterMatch = func() { a.snap.Revision++; a.snap.Pending = nil }

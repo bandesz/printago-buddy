@@ -38,13 +38,20 @@ func (s *Scheduler) pollSnapshot(ctx context.Context, gen uint64, state State, s
 		return err
 	}
 	current := source.Snapshot()
-	if !current.Ready || current.Generation != snap.Generation || current.Revision != snap.Revision {
+	if !current.Ready || current.Generation != snap.Generation {
+		return errPassEnded
+	}
+	// Keep successful results keyed to the original inputs. The next pass
+	// checks fleet and member dependencies before reusing any group.
+	if matchErr == nil {
+		s.evidence.groups = append(s.evidence.groups, fresh...)
+	}
+	if current.Revision != snap.Revision {
 		return errPassEnded
 	}
 	if matchErr != nil {
 		return s.groupsFailed(ctx, gen, state, snap.Pending, matchErr)
 	}
-	s.evidence.groups = append(s.evidence.groups, fresh...)
 	return s.route(ctx, gen, state, snap.Pending, printers, slices.Collect(maps.Values(snap.Slots)), s.evidence.groups, settingsResult{
 		ready: true, err: settingsErr, resumed: resumed, low: &snap.LowPriority,
 	})
