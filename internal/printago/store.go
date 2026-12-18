@@ -307,19 +307,11 @@ func (s *Store) CancelPrintJob(ctx context.Context, jobID string) error {
 }
 
 func (s *Store) PausePrintJob(ctx context.Context, jobID string) error {
-	if err := s.inner.PausePrintJob(ctx, jobID); err != nil {
-		return err
-	}
-	s.holdActiveStatus(jobID, "paused")
-	return nil
+	return s.patchActiveStatus(ctx, jobID, "printing", "paused", s.inner.PausePrintJob)
 }
 
 func (s *Store) ResumePrintJob(ctx context.Context, jobID string) error {
-	if err := s.inner.ResumePrintJob(ctx, jobID); err != nil {
-		return err
-	}
-	s.holdActiveStatus(jobID, "printing")
-	return nil
+	return s.patchActiveStatus(ctx, jobID, "paused", "printing", s.inner.ResumePrintJob)
 }
 
 func (s *Store) SendPrinterCommand(ctx context.Context, printerID, command string) error {
@@ -330,19 +322,26 @@ func (s *Store) SetChamberLight(ctx context.Context, printerID string, on bool) 
 	return s.inner.SetChamberLight(ctx, printerID, on)
 }
 
-// holdActiveStatus records status for an id already in the active map.
-// The caller does not hold s.mu. An id that is not active does not create a row.
-func (s *Store) holdActiveStatus(jobID, status string) {
+// An echo and a reversal can both arrive before the PATCH returns.
+// Only predict the new status if the original row stayed untouched.
+func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, patch func(context.Context, string) error) error {
+	s.mu.Lock()
+	read := s.trackJobs()
+	s.mu.Unlock()
+
+	err := patch(ctx, jobID)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	job, ok := s.activeJobs[jobID]
-	if !ok || job.Status == status {
-		return
+	delete(s.jobReads, read)
+	job := s.activeJobs[jobID]
+	if err != nil || s.staleRead(read.stamp) || read.touched[jobID] || job.Status != from {
+		return err
 	}
-	job.Status = status
-	delete(s.jobStatusHold, jobID)
+	job.Status = to
 	s.transitionJob(jobID, job)
-	s.jobStatusHold[jobID] = status
+	s.jobStatusHold[jobID] = to
+	return nil
 }
 
 func (s *Store) PrioritizePrintJob(ctx context.Context, jobID string) error {

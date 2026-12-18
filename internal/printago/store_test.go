@@ -3422,64 +3422,89 @@ func TestStorePausePrintJobHold(t *testing.T) {
 
 	t.Run("does not hold the store lock across the patch", func(t *testing.T) {
 		for _, action := range []string{"pause", "resume"} {
-			t.Run(action, func(t *testing.T) {
-				entered := make(chan struct{})
-				release := make(chan struct{})
-				status := "printing"
-				client := &snapshotClient{pauseSet: true, resumeSet: true}
-				block := func() {
-					close(entered)
-					<-release
-				}
-				if action == "pause" {
-					client.blockPausePrintJob = block
-				} else {
-					status = "paused"
-					client.blockResumePrintJob = block
-				}
-				store := printago.NewStore(client)
-				insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", status, 1))
-
-				errc := make(chan error, 1)
-				go func() {
+			for _, scenario := range []string{"echo", "echo then reversal", "failure", "disconnect", "already failed", "sending"} {
+				t.Run(action+"/"+scenario, func(t *testing.T) {
+					entered := make(chan struct{})
+					release := make(chan struct{})
+					status := "printing"
+					client := &snapshotClient{pauseSet: true, resumeSet: true}
+					block := func() {
+						close(entered)
+						<-release
+					}
 					if action == "pause" {
-						errc <- store.PausePrintJob(context.Background(), "job-a")
-						return
+						client.blockPausePrintJob = block
+					} else {
+						status = "paused"
+						client.blockResumePrintJob = block
 					}
-					errc <- store.ResumePrintJob(context.Background(), "job-a")
-				}()
-				waitSnapshot(t, entered)
+					switch scenario {
+					case "already failed":
+						status = "failed"
+					case "sending":
+						status = "sending-to-printer"
+					}
+					store := printago.NewStore(client)
+					insertPrintJob(t, store, "job-a", jobObject("job-a", "plate", status, 1))
 
-				read := make(chan error, 1)
-				go func() {
-					_, err := store.GetActivePrintJobs(context.Background())
-					read <- err
-				}()
-				select {
-				case err := <-read:
-					if err != nil {
-						t.Fatalf("GetActivePrintJobs: %v", err)
+					errc := make(chan error, 1)
+					go func() {
+						if action == "pause" {
+							errc <- store.PausePrintJob(context.Background(), "job-a")
+							return
+						}
+						errc <- store.ResumePrintJob(context.Background(), "job-a")
+					}()
+					waitSnapshot(t, entered)
+
+					read := make(chan error, 1)
+					go func() {
+						_, err := store.GetActivePrintJobs(context.Background())
+						read <- err
+					}()
+					select {
+					case err := <-read:
+						if err != nil {
+							t.Fatalf("GetActivePrintJobs: %v", err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("GetActivePrintJobs blocked while the patch was in flight")
 					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("GetActivePrintJobs blocked while the patch was in flight")
-				}
-				assertHeldStatus(t, store, "job-a", status, "plate")
-				want := "paused"
-				if action == "resume" {
-					want = "printing"
-				}
-				echo := func(value string) {
-					applyPrintJobs(t, store, fmt.Sprintf(`{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":%q}}}}`, value))
-				}
-				echo(want)
-				close(release)
-				if err := <-errc; err != nil {
-					t.Fatalf("%s: %v", action, err)
-				}
-				assertHeldStatus(t, store, "job-a", want, "plate")
-				echo(status)
-				assertHeldStatus(t, store, "job-a", status, "plate")
-			})
+					assertHeldStatus(t, store, "job-a", status, "plate")
+					want := "paused"
+					if action == "resume" {
+						want = "printing"
+					}
+					echo := func(value string) {
+						applyPrintJobs(t, store, fmt.Sprintf(`{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":%q}}}}`, value))
+					}
+					switch scenario {
+					case "echo":
+						echo(want)
+					case "echo then reversal":
+						echo(want)
+						echo(status)
+						want = status
+					case "failure":
+						echo("failed")
+						want = "failed"
+					case "disconnect":
+						store.ConnectionLost()
+						want = status
+					default:
+						want = status
+					}
+					close(release)
+					if err := <-errc; err != nil {
+						t.Fatalf("%s: %v", action, err)
+					}
+					assertHeldStatus(t, store, "job-a", want, "plate")
+					if scenario == "echo" {
+						echo(status)
+						assertHeldStatus(t, store, "job-a", status, "plate")
+					}
+				})
+			}
 		}
 	})
 }
