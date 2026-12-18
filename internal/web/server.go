@@ -53,12 +53,6 @@ type Server struct {
 	// SetChamberLight does not run while chamberMu is held.
 	chamberMu   sync.Mutex
 	chamberHold map[string]chamberLightHold
-	// lowMu guards the processLowPriorityJobs cache. The printers page reads
-	// the store setting at most once per lowPriorityTTL.
-	lowMu    sync.Mutex
-	lowAt    time.Time
-	lowOn    bool
-	lowKnown bool
 	// plugs is the Home Assistant session. Nil means the printer page has no plug buttons.
 	plugs homeassistant.Plugs
 }

@@ -1120,6 +1120,7 @@ func TestStoreSnapshotReplacesCollections(t *testing.T) {
 
 	assertSnapshotReadsOnly(t, client.snapshotCalls())
 	assertSnapshotCallOrder(t, client.snapshotCalls(), []snapshotCall{
+		{method: "GetStoreSettings"},
 		{method: "GetPrinters"},
 		{method: "GetPrinterSlots"},
 		{method: "GetMaterials"},
@@ -6265,7 +6266,7 @@ func waitSnapshot(t *testing.T, ch <-chan struct{}) {
 
 func assertSnapshotCallOrder(t *testing.T, calls []snapshotCall, want []snapshotCall) {
 	t.Helper()
-	prefix := []string{"GetPrinters", "GetPrinterSlots", "GetMaterials", "GetMaterialVariants", "GetPrintJobs"}
+	prefix := []string{"GetStoreSettings", "GetPrinters", "GetPrinterSlots", "GetMaterials", "GetMaterialVariants", "GetPrintJobs"}
 	if len(calls) < len(prefix) {
 		t.Fatalf("calls = %+v, want %s first", calls, prefix)
 	}
@@ -6297,6 +6298,7 @@ func assertSnapshotCallOrder(t *testing.T, calls []snapshotCall, want []snapshot
 func assertSnapshotReadsOnly(t *testing.T, calls []snapshotCall) {
 	t.Helper()
 	allowed := map[string]bool{
+		"GetStoreSettings":           true,
 		"GetPrinters":                true,
 		"GetPrinterSlots":            true,
 		"GetMaterials":               true,
@@ -6308,7 +6310,7 @@ func assertSnapshotReadsOnly(t *testing.T, calls []snapshotCall) {
 	}
 	for _, call := range calls {
 		if !allowed[call.method] {
-			t.Errorf("Connected called %s; snapshot reads stay on the six collection methods", call.method)
+			t.Errorf("Connected called %s; expected only snapshot reads", call.method)
 		}
 	}
 }

@@ -5125,3 +5125,53 @@ func TestStoreStopsAutomaticSettings(t *testing.T) {
 		t.Fatalf("paused settings calls=%d err=%v", calls, err)
 	}
 }
+
+func TestLowPriorityUsesSharedSettings(t *testing.T) {
+	env := newEnableEnv(t)
+	low := pendingJob("low", time.Hour)
+	low.Priority = smartqueue.LowPriority
+	env.api.jobs = []printago.PrintJob{low}
+	env.api.groups = oneGroup("low", []string{"low"}, "p1", true, "")
+	env.api.settingsErr = errors.New("unavailable")
+	store := printago.NewStore(env.api)
+	ctx := t.Context()
+	store.Connected(ctx)
+	sched := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: env.path})
+	check := func(known, enabled bool) {
+		t.Helper()
+		env.api.resetCalls()
+		if err := sched.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		snap := store.Snapshot()
+		assigned := sched.Snapshot().Rows["low"].Status == smartqueue.StatusAssigned
+		if snap.LowKnown != known || snap.LowPriority != enabled || assigned != enabled || slices.Contains(env.api.calls, "get-settings") {
+			t.Fatalf("known=%t enabled=%t assigned=%t calls=%v", snap.LowKnown, snap.LowPriority, assigned, env.api.calls)
+		}
+	}
+	check(false, false)
+	env.api.settingsErr = nil
+	env.api.settings.ProcessLowPriorityJobs = true
+	if _, err := store.GetStoreSettings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	env.api.settingsErr = errors.New("transient")
+	if err := sched.Enable(ctx); err == nil {
+		t.Fatal("enable used stale merging setting")
+	}
+	check(true, true)
+	env.api.settingsErr = nil
+	env.api.settings.ProcessLowPriorityJobs = false
+	if _, err := store.GetStoreSettings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	env.api.settings.PlateMerging.AutomaticMerging = true
+	if err := sched.Enable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := smartqueue.LoadState(env.path); err != nil || !state.AutomaticMerging {
+		t.Fatalf("merging snapshot=%v err=%v", state, err)
+	}
+}

@@ -18,6 +18,7 @@ const (
 	VariantsChanged
 	AssignmentsChanged
 	HealthChanged
+	SettingsChanged
 )
 
 var collectionChange = map[string]Change{
@@ -27,15 +28,16 @@ var collectionChange = map[string]Change{
 
 // Snapshot is a point-in-time copy. All maps, pointers and slices belong to the caller.
 type Snapshot struct {
-	Generation, Revision uint64
-	Revisions            map[Change]uint64
-	Ready, FilamentReady bool
-	Pending, Active      []PrintJob
-	Printers             map[string]Printer
-	Slots                map[string]PrinterSlot
-	Materials            map[string]Material
-	Variants             map[string]MaterialVariant
-	Assignments          map[string]PartMaterialAssignment
+	Generation, Revision  uint64
+	Revisions             map[Change]uint64
+	Ready, FilamentReady  bool
+	LowKnown, LowPriority bool
+	Pending, Active       []PrintJob
+	Printers              map[string]Printer
+	Slots                 map[string]PrinterSlot
+	Materials             map[string]Material
+	Variants              map[string]MaterialVariant
+	Assignments           map[string]PartMaterialAssignment
 }
 
 func (s *Store) Snapshot() Snapshot {
@@ -43,7 +45,7 @@ func (s *Store) Snapshot() Snapshot {
 	defer s.mu.Unlock()
 	ready := s.readyLocked(QueueAutomation)
 	return Snapshot{Generation: s.generation, Revision: s.revision, Revisions: maps.Clone(s.revisions),
-		Ready: ready, FilamentReady: s.readyLocked(FilamentAutomation),
+		LowKnown: s.lowKnown, LowPriority: s.lowPriority, Ready: ready, FilamentReady: s.readyLocked(FilamentAutomation),
 		Pending: sortedPrintJobCopies(s.jobs), Active: sortedPrintJobCopies(s.activeJobs),
 		Printers: cloneRows(s.printers, copyPrinter), Slots: cloneRows(s.slots, copySlot),
 		Materials: maps.Clone(s.materials), Variants: cloneRows(s.variants, copyVariant), Assignments: maps.Clone(s.assignments)}

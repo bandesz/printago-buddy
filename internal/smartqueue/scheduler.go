@@ -507,7 +507,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state), s.processLowPriority(ctx))
+	input := signatureInput(jobs, printers, slots, groups, state.PrioritizedJobIDs, s.halfLife(state), printago.ProcessLowPriority(s.client))
 	assignSig := AssignmentSignature(input)
 	dispatchSig := DispatchSignature(input)
 
@@ -528,7 +528,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 		if !assignmentChanged && !applyPending {
 			routeErr = s.reconcileIdle(ctx, gen, state, jobs, groups, assignSig, dispatchSig, false, false)
 		} else {
-			routeErr = s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, settingsErr)
+			routeErr = s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, input.ProcessLowPriority, settingsErr)
 		}
 		if routeErr != nil {
 			return routeErr
@@ -540,7 +540,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	}
 	waiting := applyPending && hasPending
 	if assignmentChanged || (applyPending && !hasPending) || (resumed && !waiting) {
-		return s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, nil)
+		return s.publishRecomputed(ctx, gen, state, jobs, printers, groups, assignSig, dispatchSig, input.ProcessLowPriority, nil)
 	}
 	if waiting {
 		return s.retryApply(ctx, gen, state, jobs, groups, assignSig, dispatchSig, pending)
@@ -548,7 +548,7 @@ func (s *Scheduler) route(ctx context.Context, gen uint64, state State, jobs []p
 	return s.reconcileIdle(ctx, gen, state, jobs, groups, assignSig, dispatchSig, dispatchChanged, dispatchPending)
 }
 
-func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, groups []PlanGroup, assignSig, dispatchSig string, settingsErr error) error {
+func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, printers []printago.Printer, groups []PlanGroup, assignSig, dispatchSig string, processLowPriority bool, settingsErr error) error {
 	plan := BuildPlan(PlanInput{
 		Jobs:            planJobs(jobs),
 		PrinterNames:    printerNames(printers),
@@ -557,7 +557,7 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 		HalfLife:        s.halfLife(state),
 		Now:             time.Now(),
 		Prioritized:     idSet(state.PrioritizedJobIDs),
-		SkipLowPriority: !s.processLowPriority(ctx),
+		SkipLowPriority: !processLowPriority,
 	})
 	plan.Enabled = state.Enabled
 	if !state.Enabled {
@@ -1467,16 +1467,6 @@ func (s *Scheduler) storeSigs(assignment, dispatch string) {
 	s.hasSig = true
 	s.assignmentSig = assignment
 	s.dispatchSig = dispatch
-}
-
-func (s *Scheduler) processLowPriority(ctx context.Context) bool {
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	settings, err := s.client.GetStoreSettings(callCtx)
-	if err != nil {
-		return true
-	}
-	return settings.ProcessLowPriorityJobs
 }
 
 func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots []printago.PrinterSlot, groups []PlanGroup, prioritized []string, halfLife time.Duration, processLowPriority bool) SignatureInput {

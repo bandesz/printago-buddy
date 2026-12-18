@@ -96,12 +96,12 @@ func TestQueueTrafficBaseline(t *testing.T) {
 	}
 	store.Connected(ctx)
 	poll()
-	check("cold", counts{11, 1, 0, 2, 1, 1})
+	check("cold", counts{10, 1, 0, 2, 1, 1})
 	store.RefreshPrintJobs(ctx)
 	for range 4 {
 		poll()
 	}
-	check("idle", counts{5, 4, 0, 5, 4, 1})
+	check("idle", counts{1, 4, 0, 5, 4, 1})
 	for i := range 100 {
 		payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j%d":{
 			"id":"j%d","status":"pending","partId":"part","partName":"clip",
@@ -114,9 +114,15 @@ func TestQueueTrafficBaseline(t *testing.T) {
 		t.Fatalf("burst: %d jobs, %v", len(jobs), err)
 	}
 	poll()
-	check("burst", counts{2, 1, 0, 2, 1, 1})
+	check("burst", counts{0, 1, 0, 2, 1, 1})
 	store.ConnectionLost()
 	store.Connected(ctx)
 	poll()
-	check("reconnect", counts{11, 1, 0, 2, 1, 1})
+	check("reconnect", counts{10, 1, 0, 2, 1, 1})
+	for range 2 {
+		server.BuildPrintersView(ctx)
+	}
+	if reads.Load() != 0 {
+		t.Errorf("printers views added %d reads", reads.Load())
+	}
 }

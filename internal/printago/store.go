@@ -63,6 +63,9 @@ type readStamp struct {
 
 // Store holds rows applied from entity messages.
 type Store struct {
+	settingsRead          *settingsRead
+	lowKnown, lowPriority bool
+
 	readSequence   uint64
 	repairSequence uint64
 	revision       uint64
@@ -386,14 +389,6 @@ func (s *Store) SetPrintJobUserTags(ctx context.Context, printJobIDs, add, remov
 	return s.inner.SetPrintJobUserTags(ctx, printJobIDs, add, remove)
 }
 
-func (s *Store) GetStoreSettings(ctx context.Context) (StoreSettings, error) {
-	return s.inner.GetStoreSettings(ctx)
-}
-
-func (s *Store) UpdateStoreSettings(ctx context.Context, update StoreSettingsUpdate) error {
-	return s.inner.UpdateStoreSettings(ctx, update)
-}
-
 func (s *Store) GroupMatching(ctx context.Context, printJobIDs []string) (GroupMatchingResult, error) {
 	return s.inner.GroupMatching(ctx, printJobIDs)
 }
@@ -577,7 +572,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	window.assignmentsDone = make(chan struct{})
 	read := s.trackJobs()
 	s.signal()
-	s.mu.Unlock()
+	_, _ = s.readSettingsLocked(ctx)
 
 	printers, printersErr := s.inner.GetPrinters(ctx)
 	slots, slotsErr := s.inner.GetPrinterSlots(ctx)

@@ -486,11 +486,7 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	if plan != nil {
 		banner = plan.Err
 	}
-	matchCtx := ctx
-	if detached {
-		matchCtx = context.WithoutCancel(ctx)
-	}
-	nextByPrinter := NextJobs(printers, pending, active, plan, s.processLowPriority(matchCtx))
+	nextByPrinter := NextJobs(printers, pending, active, plan, printago.ProcessLowPriority(s.client))
 
 	assignments := s.partLookup(ctx)
 	cards := make([]printerCard, 0, len(printers))
@@ -513,38 +509,6 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	}
 	s.storeArticles(cards)
 	return commitPrinters(view)
-}
-
-// lowPriorityTTL is how long a printers view reuses processLowPriorityJobs.
-const lowPriorityTTL = 15 * time.Second
-
-// processLowPriority reports whether the store is running the low-priority queue.
-// A failed read keeps the last value. The first failed read leaves the queue on.
-func (s *Server) processLowPriority(ctx context.Context) bool {
-	s.lowMu.Lock()
-	if s.lowKnown && time.Since(s.lowAt) < lowPriorityTTL {
-		on := s.lowOn
-		s.lowMu.Unlock()
-		return on
-	}
-	s.lowMu.Unlock()
-
-	settings, err := s.client.GetStoreSettings(ctx)
-	if err != nil {
-		slog.Warn("web: failed to fetch store settings", "error", err)
-		s.lowMu.Lock()
-		defer s.lowMu.Unlock()
-		if s.lowKnown {
-			return s.lowOn
-		}
-		return true
-	}
-	s.lowMu.Lock()
-	defer s.lowMu.Unlock()
-	s.lowKnown = true
-	s.lowAt = time.Now()
-	s.lowOn = settings.ProcessLowPriorityJobs
-	return s.lowOn
 }
 
 func (s *Server) printersBanner(banner string) printersView {

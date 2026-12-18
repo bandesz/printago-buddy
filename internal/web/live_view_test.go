@@ -906,6 +906,12 @@ func (c *viewClient) SetPrintJobUserTags(context.Context, []string, []string, []
 	return nil
 }
 
+func (c *viewClient) LowPriorityEnabled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.settings.ProcessLowPriorityJobs
+}
+
 func (c *viewClient) GetStoreSettings(context.Context) (printago.StoreSettings, error) {
 	c.record("get-settings")
 	c.mu.Lock()
