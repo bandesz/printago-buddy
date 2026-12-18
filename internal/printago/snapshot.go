@@ -183,7 +183,9 @@ func (s *Store) repaired(collection string, target uint64) {
 	if target != 0 && s.repair[collection] == target {
 		// Rows returned by this repair already consumed their patches. Omitted
 		// IDs must not replay old fields onto a later, unrelated baseline.
-		clear(s.pendingRows[collection])
+		if collection != partAssignmentsEntity {
+			clear(s.pendingRows[collection])
+		}
 		delete(s.repair, collection)
 		delete(s.repairEvents, collection)
 		s.publish(HealthChanged)

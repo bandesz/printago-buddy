@@ -932,6 +932,20 @@ func (s *Store) recordRows(collection, id string, fields map[string]fieldChange)
 	}
 }
 
+func (s *Store) mergePending[T any](collection, id string, row T) T {
+	fields := s.pendingRows[collection][id]
+	if fields == nil {
+		return row
+	}
+	merged, err := mergeRow(row, id, fields)
+	if err != nil {
+		return row
+	}
+	s.recordRows(collection, id, fields)
+	s.touch(collection)
+	return merged
+}
+
 func (s *Store) saveRows[T any](window *rowRead, collection string, next map[string]T, dest *map[string]T) {
 	for w := range s.rowReads {
 		if w.collection == collection && w.stamp == window.stamp && w.sequence < window.sequence {
@@ -961,15 +975,9 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 		}
 	}
 	// The first baseline may come from a concurrent list or the repair itself.
-	for id, fields := range s.pendingRows[collection] {
+	for id := range s.pendingRows[collection] {
 		if row, ok := next[id]; ok {
-			merged, err := mergeRow(row, id, fields)
-			if err != nil {
-				continue
-			}
-			next[id] = merged
-			s.recordRows(collection, id, fields)
-			s.touch(collection)
+			next[id] = s.mergePending(collection, id, row)
 		}
 	}
 	if printers, ok := any(next).(map[string]Printer); ok {
@@ -2017,6 +2025,15 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 				return
 			}
 			s.unindexAssignment(id)
+			if !s.paused && !s.keepAssignment(v.PartID) {
+				// Fence a move out of scope against any overlapping list.
+				s.recordRows(msg.EntityType, id, nil)
+				if _, exists := rows[id]; exists {
+					delete(rows, id)
+					changed = true
+				}
+				return
+			}
 			s.indexAssignment(v)
 		}
 		s.recordRows(msg.EntityType, id, fields)
@@ -2067,6 +2084,15 @@ changes:
 					continue
 				}
 				if pending[id] == nil {
+					// Assignment lists cover only referenced parts. Bound orphan
+					// patches awaiting a job that may never arrive.
+					const maxPendingAssignments = 1024
+					if msg.EntityType == partAssignmentsEntity && len(pending) >= maxPendingAssignments {
+						for stale := range pending {
+							delete(pending, stale)
+							break
+						}
+					}
 					pending[id] = map[string]fieldChange{}
 				}
 				maps.Copy(pending[id], fields)

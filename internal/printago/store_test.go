@@ -7788,3 +7788,57 @@ func TestAssignmentLateDemandAfterRemoval(t *testing.T) {
 		t.Error("stale consumer repopulated retired part")
 	}
 }
+
+func TestAssignmentUnusedEvents(t *testing.T) {
+	p := "p"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", PartID: &p}}, assignments: map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p}}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	applyEntity(t, s, assignmentTopic, entityEnvelope("INSERT", "part_material_assignments", `"b":{"id":"b","partId":"unused"}`, ""))
+	applyEntity(t, s, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", "", `{"a":{"partId":{"new":"unused"}}}`))
+	if rows := s.PartMaterialAssignments(); len(rows) != 0 {
+		t.Fatalf("unused assignments retained: %v", rows)
+	}
+	if rows, err := s.GetPartMaterialAssignments(t.Context(), p); err != nil || len(rows) != 0 {
+		t.Fatalf("old index %v %v", rows, err)
+	}
+}
+
+func TestAssignmentPatchBeforeJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := "p"
+		c := &snapshotClient{assignments: map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p, MaterialID: "base", VariantID: "old"}}}}
+		s := printago.NewStore(c)
+		s.Connected(t.Context())
+		go s.Run(t.Context())
+		applyEntity(t, s, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", "", `{"a":{"variantId":{"new":"fresh"}}}`))
+		synctest.Wait()
+		c.jobs = []printago.PrintJob{{ID: "j", PartID: &p}}
+		s.RefreshPrintJobs(t.Context())
+		rows, err := s.GetPartMaterialAssignments(t.Context(), p)
+		if err != nil || len(rows) != 1 || rows[0].VariantID != "fresh" || rows[0].MaterialID != "base" {
+			t.Fatalf("demand %v %v", rows, err)
+		}
+		s.RefreshPartAssignments(t.Context())
+		if got := s.PartMaterialAssignments()["a"].VariantID; got != "old" {
+			t.Errorf("patch replayed: %v", got)
+		}
+	})
+}
+
+func TestAssignmentPatchExpiresOnScopedOmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := "p"
+		c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", PartID: &p}}}
+		s := printago.NewStore(c)
+		go s.Run(t.Context())
+		s.Connected(t.Context())
+		applyEntity(t, s, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", "", `{"a":{"partId":{"new":"p"},"variantId":{"new":"obsolete"}}}`))
+		synctest.Wait()
+		c.assignments = map[string][]printago.PartMaterialAssignment{p: {{ID: "a", PartID: p, VariantID: "current"}}}
+		s.RefreshPartAssignments(t.Context())
+		if got := s.PartMaterialAssignments()["a"].VariantID; got != "current" {
+			t.Errorf("expired patch replayed: %v", got)
+		}
+	})
+}

@@ -2,6 +2,7 @@ package printago
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -75,6 +76,21 @@ func (s *Store) updatePartReferences(old, next *string) {
 	}
 }
 
+func (s *Store) keepAssignment(part string) bool {
+	return s.partReferences[part] > 0 || s.restAt[printJobsEntity].IsZero()
+}
+
+// A successful part list is authoritative only for that part. A patch
+// without a part ID can still belong to a job we haven't seen yet.
+func (s *Store) expireAssignmentPatches(loaded map[string]bool) {
+	for id, fields := range s.pendingRows[partAssignmentsEntity] {
+		var part string
+		if field, ok := fields["partId"]; ok && json.Unmarshal(field.New, &part) == nil && loaded[part] {
+			delete(s.pendingRows[partAssignmentsEntity], id)
+		}
+	}
+}
+
 type assignmentRead struct {
 	rows []PartMaterialAssignment
 	done chan struct{}
@@ -132,7 +148,7 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 	switch {
 	case window.retiredParts[part] || s.staleRead(window.stamp) || window.superseded || window.repair != s.repair[partAssignmentsEntity]:
 		err = context.Canceled
-	case s.partReferences[part] == 0 && !s.restAt[printJobsEntity].IsZero():
+	case !s.keepAssignment(part):
 		// The requesting view may have outlived its job.
 		cached = false
 		if err == nil && rows == nil {
@@ -151,10 +167,16 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 		for _, row := range rows {
 			if !touched[row.ID] {
 				s.unindexAssignment(row.ID)
+				row = s.mergePending(partAssignmentsEntity, row.ID, row)
+				if !s.keepAssignment(row.PartID) {
+					delete(s.assignments, row.ID)
+					continue
+				}
 				s.assignments[row.ID] = row
 				s.indexAssignment(row)
 			}
 		}
+		s.expireAssignmentPatches(map[string]bool{part: true})
 		s.assignmentLoaded[part] = true
 		s.publish(AssignmentsChanged)
 	}
@@ -259,8 +281,13 @@ func (s *Store) saveAssignments(window *rowRead, b assignmentBatch, now time.Tim
 	}
 	before := s.revision
 	s.saveRows(window, partAssignmentsEntity, b.rows, &s.assignments)
+	s.expireAssignmentPatches(b.loaded)
 	clear(s.assignmentIDs)
-	for _, row := range s.assignments {
+	for id, row := range s.assignments {
+		if !s.keepAssignment(row.PartID) {
+			delete(s.assignments, id)
+			continue
+		}
 		s.indexAssignment(row)
 	}
 	if before == s.revision {
