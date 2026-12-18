@@ -2,7 +2,7 @@
 
 | Design | Status | Progress |
 |---|---|---|
-| [event-driven-queue](event-driven-queue/) | in progress | Through 4.4 approved, next 5.1 · [Implementation tasks](event-driven-queue/tasks.md) |
+| [event-driven-queue](event-driven-queue/) | in progress | Through 5.4 approved, next 6.1 · [Implementation tasks](event-driven-queue/tasks.md) |
 | [smart-queue](smart-queue/) | complete | all 4 batches; turn-on and turn-off tags superseded by smart-queue-reconcile |
 | [smart-queue-reconcile](smart-queue-reconcile/) | complete | all 4 batches; review fix `7d5d429` |
 | [live-updates](live-updates/) | complete | all 3 batches |

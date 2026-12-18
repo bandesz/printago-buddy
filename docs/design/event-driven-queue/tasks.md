@@ -66,19 +66,25 @@ Verify with `go test -race -count=1 ./cmd/... ./internal/{config,printago,smartq
 
 ## Batch 5 — Make both pages agree
 
-Batch in progress. Baseline 28a79e6b200f86e91322b22e11e3daaac8e903a3
+Batch done. Chrome fixtures at 390 and 1440 px plus HTTP, sockets and goja passed. F1 TestPrintersPageRunningJob, F3 F5 TestGroupedSetupPresentation, F4 TestSharedAutomationHealth, F6 TestTelemetryUpdatesOnlyAffectedArticle, F7 TestAssignmentArrivalForNewJobs. Security approved bc7608c309664dd3c66a5511277b0c31b7155c73. Baseline 28a79e6b200f86e91322b22e11e3daaac8e903a3
 
-- [ ] **5.1 Share presentation data.** In `internal/web/{live_hub,live_view,printers_handler,printers_next,handlers}.go` render a consistent store snapshot and matching plan revision. Resolve current printer names by ID. Suppress obsolete pairs during replanning. Use the same job presentation and setup number on both pages. Remove the web settings cache and per-job assignment fan-out.
-  - In progress. Baseline 28a79e6b200f86e91322b22e11e3daaac8e903a3
-- [ ] **5.2 Update templates.** Implement F3 and F5 in `templates/{base,queue,printers}.html` and `live.js`. Keep plate and priority distinctions when grouping copies. Display remaining counts by status. Preserve per-job action targets. Skip filament ranking while enabled. Test switch transitions, renamed printers and grouped jobs.
-- [ ] **5.3 Share health and availability.** Implement F4 and F6 in `printers_status.go` and the hub. Invalidate stale telemetry on reconnect. Distinguish missing activity from confirmed idle. Test missing countdowns, paused/offline printers and recovery.
-- [ ] **5.4 Limit rendering work.** Route typed changes to affected views. Progress updates affect the relevant card and shared badge. Heater, light and plug changes affect only the card. Preserve reconnect snapshots, ordering and slow-client isolation. Assert zero queue rebuilds and zero Printago requests for telemetry alone.
+- [x] **5.1 Share presentation data.** In `internal/web/{live_hub,live_view,printers_handler,printers_next,handlers}.go` render a consistent store snapshot and matching plan revision. Resolve current printer names by ID. Suppress obsolete pairs during replanning. Use the same job presentation and setup number on both pages. Remove the web settings cache and per-job assignment fan-out.
+  - Done. Baseline 28a79e6b200f86e91322b22e11e3daaac8e903a3. 2fe54122eb1368959dde85a1a2bd3ab645736831 Review approved but F7 audit requires automatic demand on previously unseen parts. Approved 4b3e797316065712ccba00da076b956f70a9da1d
+- [x] **5.2 Update templates.** Implement F3 and F5 in `templates/{base,queue,printers}.html` and `live.js`. Keep plate and priority distinctions when grouping copies. Display remaining counts by status. Preserve per-job action targets. Skip filament ranking while enabled. Test switch transitions, renamed printers and grouped jobs.
+  - Done. Baseline 4b3e797316065712ccba00da076b956f70a9da1d. Approved d49af925aedc7193a507f0e0fe50270e34ae2feb
+- [x] **5.3 Share health and availability.** Implement F4 and F6 in `printers_status.go` and the hub. Invalidate stale telemetry on reconnect. Distinguish missing activity from confirmed idle. Test missing countdowns, paused/offline printers and recovery.
+  - Done. Baseline d49af925aedc7193a507f0e0fe50270e34ae2feb. c80d89727cd0b2d24a154000c55f6013b6fe74ca Review 1 requested bounded telemetry expiry and consistent opening status. 0258e5169318f94695502a747278a513a55fd6ab Review 2 requested lock-free health and bounded stat sequencing. Approved ae9b1f641a91e602dcae060088e5c818ff38870d
+- [x] **5.4 Limit rendering work.** Route typed changes to affected views. Progress updates affect the relevant card and shared badge. Heater, light and plug changes affect only the card. Preserve reconnect snapshots, ordering and slow-client isolation. Assert zero queue rebuilds and zero Printago requests for telemetry alone.
+  - Done. Baseline ae9b1f641a91e602dcae060088e5c818ff38870d. Approved bc7608c309664dd3c66a5511277b0c31b7155c73
 
 Verify with `go test -race -count=1 ./internal/web`. Exercise initial HTTP, WebSocket diffs and browser-side updates with the existing httptest, WebSocket and goja harnesses. Check both desktop and narrow layouts with fixtures.
 
 ## Batch 6 — Integration and rollout
 
+Batch in progress. Baseline bc7608c309664dd3c66a5511277b0c31b7155c73
+
 - [ ] **6.1 Prove the request budget.** After warm-up simulate (0, 60 minutes] with one page per status, stable healthy data, no missing IDs, no tag failures, no manual actions and no retries. Expect 60 settings GETs, 12 pending GETs, 12 active-status GETs, two printer GETs and two slot GETs. That is 88 GETs excluding any independently due six-hour refresh. Expect 12 matching POSTs for a stable eligible queue or zero for an empty queue. Repeat in both modes. Page opens and extra viewers must add zero Printago calls. Test pagination, troubleshooting, failures and reconnect separately.
+  - In progress. Baseline bc7608c309664dd3c66a5511277b0c31b7155c73
 - [ ] **6.2 Replay real sequences with fixtures.** Exercise F1–F8 through the wired system. Include a 100-job burst, broker loss mid-write, failed subscription, partial snapshot, recovery, disable cleanup and restart with legacy state. Confirm no duplicate dispatch or stale publication. Compare request counts and matching benchmarks with the baseline.
 - [ ] **6.3 Document and release.** Update README, AGENTS.md, configuration examples and design catalogue. Document intervals, permissions, retired settings, outage behavior and migration. Mark prior design sections superseded. Verify the build, tests, race detector, vet and lint. Validate in preview with a test store before enabling automatic writes. Keep a state backup and verify actual Printago settings and reservations before any rollback.
 
