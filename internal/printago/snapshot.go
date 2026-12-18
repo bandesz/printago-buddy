@@ -193,8 +193,8 @@ func (s *Store) watchRevision() <-chan struct{} {
 }
 
 // ApplyReservation records confirmed tags before another scheduling pass
-// can retry them. An intervening event ends this pass and wins on touched
-// rows. Never hold the store lock over the remote write.
+// can retry them. Intervening changes end the pass, but only lifecycle or
+// tag changes prevent merging confirmed tags into the latest pending job.
 func (s *Store) ApplyReservation(revision uint64, tags map[string]map[string]string, write func() error) (uint64, <-chan struct{}, error) {
 	s.mu.Lock()
 	if revision != s.revision || !s.readyLocked(QueueAutomation) {
@@ -202,6 +202,7 @@ func (s *Store) ApplyReservation(revision uint64, tags map[string]map[string]str
 		return revision, nil, context.Canceled
 	}
 	read := s.trackJobs()
+	read.scope = jobReservation
 	s.mu.Unlock()
 	err := write()
 	s.mu.Lock()
@@ -213,7 +214,7 @@ func (s *Store) ApplyReservation(revision uint64, tags map[string]map[string]str
 	current := revision == s.revision
 	for id, desired := range tags {
 		job, ok := s.jobs[id]
-		if !ok || !current && read.touched[id] {
+		if !ok || read.touched[id] {
 			continue
 		}
 		job.RequiredPrinterTags = desired

@@ -164,3 +164,56 @@ func TestStoreUncertainReservation(t *testing.T) {
 		t.Fatalf("retried completed pin %v", e.api.calls)
 	}
 }
+
+func TestReservationDuringJobUpdate(t *testing.T) {
+	for _, phase := range []string{"pin", "park", "tag drift", "requeue"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			e.api.setSingleJob("old", true, "")
+			if phase == "park" {
+				e.api.setSingleJob("old", false, "material-match")
+			}
+			store := printago.NewStore(e.api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			e.api.duringTag = func() {
+				update := func(fields string) {
+					if err := store.Apply("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{"old":`+fields+`}}`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				switch phase {
+				case "tag drift":
+					update(`{"requiredPrinterTags":{"printer.id":"operator"}}`)
+				case "requeue":
+					update(`{"status":"printing"}`)
+					update(`{"status":"pending"}`)
+				default:
+					update(`{"label":"renamed"}`)
+				}
+			}
+			if err := s.Poll(t.Context()); err != nil || e.api.runCalls != 0 {
+				t.Fatalf("obsolete pass %v calls %v", err, e.api.calls)
+			}
+			job := store.Snapshot().Pending[0]
+			switch phase {
+			case "tag drift", "requeue":
+				if job.RequiredPrinterTags["printer.id"] == "p1" {
+					t.Fatal("stale pin replaced newer job state")
+				}
+				return
+			}
+			e.api.duringTag = nil
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if job.Label != "renamed" || len(e.api.tagPatches)+len(e.api.userTags) != 1 ||
+				phase == "park" && len(e.api.userTags) != 1 || phase == "pin" && (len(e.api.tagPatches) != 1 || e.api.runCalls != 1) {
+				t.Fatalf("job %+v calls %v", job, e.api.calls)
+			}
+		})
+	}
+}

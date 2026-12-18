@@ -367,7 +367,7 @@ func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, p
 func (s *Store) patchJob(ctx context.Context, jobID string, patch func(context.Context, string) error, apply func()) error {
 	s.mu.Lock()
 	read := s.trackJobs()
-	read.lifecycleOnly = true
+	read.scope = jobLifecycle
 	s.mu.Unlock()
 
 	err := patch(ctx, jobID)
@@ -997,15 +997,23 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 	*dest = next
 }
 
+type jobReadScope uint8
+
+const (
+	jobAllFields jobReadScope = iota
+	jobLifecycle
+	jobReservation
+)
+
 // Each in-flight job read tracks both indexes, including deletions of absent IDs.
 type jobRead struct {
-	sequence      uint64
-	list          string
-	superseded    bool
-	stamp         readStamp
-	touched       map[string]bool
-	lifecycleOnly bool
-	repairs       map[string]uint64
+	sequence   uint64
+	list       string
+	superseded bool
+	stamp      readStamp
+	touched    map[string]bool
+	scope      jobReadScope
+	repairs    map[string]uint64
 }
 
 func (s *Store) trackJobs() *jobRead {
@@ -1734,10 +1742,11 @@ func (s *Store) writeJob(source *jobRead, id string, job PrintJob) {
 			continue
 		}
 		// Earlier lists cannot fence a later list or a point recovery.
-		if source != nil && !read.lifecycleOnly && (read.list == "" || read.sequence > source.sequence) {
+		if source != nil && read.scope == jobAllFields && (read.list == "" || read.sequence > source.sequence) {
 			continue
 		}
-		if !read.lifecycleOnly || !known || job.Hidden || prev.Status != job.Status {
+		if read.scope == jobAllFields || !known || job.Hidden || prev.Status != job.Status ||
+			read.scope == jobReservation && !maps.Equal(prev.RequiredPrinterTags, job.RequiredPrinterTags) {
 			read.touched[id] = true
 		}
 	}
