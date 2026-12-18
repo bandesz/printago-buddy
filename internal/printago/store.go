@@ -336,7 +336,7 @@ func (s *Store) holdActiveStatus(jobID, status string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job, ok := s.activeJobs[jobID]
-	if !ok {
+	if !ok || job.Status == status {
 		return
 	}
 	job.Status = status
@@ -1451,7 +1451,7 @@ func (s *Store) upsertPrintJobs(msg entityMessage) (bool, error) {
 	var errs []error
 	changed := false
 	for id, raw := range msg.Entities {
-		wrote, err := s.replacePrintJob(id, raw)
+		wrote, err := s.replacePrintJob(id, raw, msg.Action == "UPDATE")
 		if s.staleRead(stamp) {
 			return false, context.Canceled
 		}
@@ -1516,26 +1516,28 @@ func (s *Store) eventJob(id string, job PrintJob) {
 	}
 }
 
-func (s *Store) replacePrintJob(id string, raw json.RawMessage) (bool, error) {
+func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bool, error) {
 	keys, job, err := decodePrintJob(id, raw)
 	if err != nil {
 		return false, err
 	}
-	if prev, ok := s.indexedJob(id); ok {
-		keepAbsentPrintJobFields(&job, keys, &prev)
-		if _, present := keys["status"]; !present {
-			job.Status = prev.Status
-		}
-	} else if _, present := keys["status"]; !present {
+	_, hasStatus := keys["status"]
+	prev, known := s.indexedJob(id)
+	// UPDATE entities can be sparse even when they include a status.
+	// For unknown jobs require identity, visibility and ordering information.
+	complete := job.ID == id && job.CreatedAt != "" && keys["hidden"] != nil &&
+		keys["partName"] != nil && keys["queueOrder"] != nil
+	if !hasStatus || (update && (known || !complete)) {
 		fields := make(map[string]fieldChange, len(keys))
 		for name, value := range keys {
 			fields[name] = fieldChange{New: value}
 		}
 		return s.mergePrintJob(id, fields)
 	}
-	if _, present := keys["status"]; present {
-		job = s.applyJobStatusHold(id, job)
+	if known {
+		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
+	job = s.applyJobStatusHold(id, job)
 	s.eventJob(id, job)
 	return true, nil
 }
@@ -1564,7 +1566,7 @@ func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, e
 	return true, nil
 }
 
-// A changes-only event cannot establish membership on its own. Fetch the
+// A partial event cannot establish membership on its own. Fetch the
 // current row without holding the store lock and discard superseded results.
 func (s *Store) recoverJob(id string, fields map[string]fieldChange) (bool, error) {
 	if s.inner == nil {

@@ -45,11 +45,11 @@ func TestStoreApplyPrintJobKeepsPartBuild(t *testing.T) {
 	if job.PartName != "hook" || job.QueueOrder != 2 {
 		t.Errorf("job = partName %q queueOrder %d, want hook and 2", job.PartName, job.QueueOrder)
 	}
-	if job.ID != "job1" || job.Label != "" || job.Status != "pending" {
-		t.Errorf("lost ID or status, or retained label: %+v", job)
+	if job.ID != "job1" || job.Label != "a" || job.Status != "pending" {
+		t.Errorf("lost ID, status or label: %+v", job)
 	}
-	if len(job.MaterialAssignments) != 0 {
-		t.Errorf("materialAssignments = %#v, want empty so the kept partBuild supplies filaments", job.MaterialAssignments)
+	if rows := job.MaterialAssignments["0"]; len(rows) != 1 || rows[0].VariantID != "job-level" {
+		t.Errorf("lost material assignments: %#v", job.MaterialAssignments)
 	}
 	assertKeptPartBuild(t, job)
 	assertKeptThumbnails(t, job)
@@ -171,7 +171,8 @@ func TestStoreApplyPrintJobStatusFields(t *testing.T) {
 		"action": "UPDATE",
 		"entityType": "print_jobs",
 		"entities": {
-			"job1": {"id": "job1", "partName": "hook", "status": "printing"}
+			"job1": {"id": "job1", "partName": "hook", "status": "printing",
+				"assignedPrinterId":null, "errorMessage":null, "printingStartedAt":null}
 		},
 		"changes": {}
 	}`)
@@ -2156,8 +2157,8 @@ func TestStoreConnectionLost(t *testing.T) {
 	if job.PartName != "after-loss" {
 		t.Fatalf("partName = %q, want the buffered field", job.PartName)
 	}
-	if job.Label != "" {
-		t.Errorf("label = %q, want the buffered message to replace the snapshot label", job.Label)
+	if job.Label != "second-label" {
+		t.Errorf("label = %q, want the snapshot label", job.Label)
 	}
 	assertSnapshotFieldsKept(t, job, "build-2", secondBuild, secondPart)
 }
@@ -3449,15 +3450,21 @@ func TestStorePausePrintJobHold(t *testing.T) {
 					t.Fatal("GetActivePrintJobs blocked while the patch was in flight")
 				}
 				assertHeldStatus(t, store, "job-a", status, "plate")
-				close(release)
-				if err := <-errc; err != nil {
-					t.Fatalf("%s: %v", action, err)
-				}
 				want := "paused"
 				if action == "resume" {
 					want = "printing"
 				}
+				echo := func(value string) {
+					applyPrintJobs(t, store, fmt.Sprintf(`{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":%q}}}}`, value))
+				}
+				echo(want)
+				close(release)
+				if err := <-errc; err != nil {
+					t.Fatalf("%s: %v", action, err)
+				}
 				assertHeldStatus(t, store, "job-a", want, "plate")
+				echo(status)
+				assertHeldStatus(t, store, "job-a", status, "plate")
 			})
 		}
 	})
@@ -3886,11 +3893,11 @@ func TestStoreRefreshPrintJobsKeepsFieldsTouchedDuringFetch(t *testing.T) {
 	if touched.PartName != "from-mqtt" || touched.QueueOrder != 4 {
 		t.Errorf("job-touch = partName %q queueOrder %d, want from-mqtt and 4", touched.PartName, touched.QueueOrder)
 	}
-	if touched.Label != "" || touched.Status != "pending" {
+	if touched.Label != "a" || touched.Status != "pending" {
 		t.Errorf("job-touch label %q status %q, want the MQTT values", touched.Label, touched.Status)
 	}
-	if len(touched.MaterialAssignments) != 0 {
-		t.Errorf("job-touch materialAssignments = %#v, want the MQTT value", touched.MaterialAssignments)
+	if rows := touched.MaterialAssignments["0"]; len(rows) != 1 || rows[0].VariantID != "job-level" {
+		t.Errorf("job-touch lost material assignments: %#v", touched.MaterialAssignments)
 	}
 	assertKeptPartBuild(t, touched)
 	assertKeptThumbnails(t, touched)
@@ -6889,6 +6896,40 @@ func TestStoreJobRecovery(t *testing.T) {
 	}
 	if len(store.PrintJobs()) != 1 || callCount(client.snapshotCalls(), "GetPrintJob") != 2 {
 		t.Errorf("pending=%v calls=%v", store.PrintJobs(), client.snapshotCalls())
+	}
+}
+
+func TestStoreJobCompleteUpdate(t *testing.T) {
+	client := &snapshotClient{}
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
+	applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","entities":{"new":{
+		"id":"new","partName":"clip","status":"pending","hidden":false,"queueOrder":2,"createdAt":"2026-12-09T15:00:00Z"}}}`)
+	if callCount(client.snapshotCalls(), "GetPrintJob") != 0 || storedPrintJob(t, store, "new").PartName != "clip" {
+		t.Errorf("pending=%v calls=%v", store.PrintJobs(), client.snapshotCalls())
+	}
+}
+
+func TestStoreJobStatusOnlyEntities(t *testing.T) {
+	down := errors.New("unavailable")
+	client := &snapshotClient{
+		jobsByID:    map[string]printago.PrintJob{"started": {ID: "started", Status: "pending", PartName: "plate"}},
+		printJobErr: map[string]error{"missing": down},
+	}
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
+	insertPrintJob(t, store, "known", seededPrintJobJSON("known"))
+	err := store.Apply(printJobTopic, []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{
+		"known":{"status":"printing"},"started":{"id":"started","status":"printing"},"missing":{"status":"pending"}}}`))
+	if !errors.Is(err, down) || len(store.PrintJobs()) != 0 {
+		t.Errorf("pending=%v err=%v", store.PrintJobs(), err)
+	}
+	active := activeByID(t, store)
+	if job := active["known"]; job.PartName != "clip" || job.QueueOrder != 9 || job.Status != "printing" {
+		t.Errorf("known = %+v", job)
+	}
+	if job := active["started"]; job.PartName != "plate" || job.Status != "printing" {
+		t.Errorf("started = %+v", job)
 	}
 }
 
