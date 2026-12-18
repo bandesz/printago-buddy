@@ -1365,13 +1365,10 @@ func (s *Store) applyPrintJobs(msg entityMessage) error {
 	switch msg.Action {
 	case "INSERT", "UPDATE":
 		changed, err := s.upsertPrintJobs(msg)
-		if err != nil {
-			return err
-		}
 		if changed {
 			s.touch(printJobsEntity)
 		}
-		return nil
+		return err
 	case "DELETE":
 		if s.deletePrintJobs(msg) {
 			s.touch(printJobsEntity)
@@ -1450,29 +1447,35 @@ func (s *Store) touch(collection string) {
 }
 
 func (s *Store) upsertPrintJobs(msg entityMessage) (bool, error) {
+	stamp := readStamp{s.generation, s.epoch}
+	var errs []error
 	changed := false
 	for id, raw := range msg.Entities {
-		if err := s.replacePrintJob(id, raw); err != nil {
-			return changed, err
+		wrote, err := s.replacePrintJob(id, raw)
+		if s.staleRead(stamp) {
+			return false, context.Canceled
 		}
-		changed = true
-	}
-	if msg.Action != "UPDATE" {
-		return changed, nil
-	}
-	for id, fields := range msg.Changes {
-		if _, ok := msg.Entities[id]; ok {
-			continue
-		}
-		wrote, err := s.mergePrintJob(id, fields)
 		if err != nil {
-			return changed, err
+			errs = append(errs, err)
 		}
-		if wrote {
-			changed = true
+		changed = changed || wrote
+	}
+	if msg.Action == "UPDATE" {
+		for id, fields := range msg.Changes {
+			if _, ok := msg.Entities[id]; ok {
+				continue
+			}
+			wrote, err := s.mergePrintJob(id, fields)
+			if s.staleRead(stamp) {
+				return false, context.Canceled
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+			changed = changed || wrote
 		}
 	}
-	return changed, nil
+	return changed, errors.Join(errs...)
 }
 
 func (s *Store) indexedJob(id string) (PrintJob, bool) {
@@ -1513,10 +1516,10 @@ func (s *Store) eventJob(id string, job PrintJob) {
 	}
 }
 
-func (s *Store) replacePrintJob(id string, raw json.RawMessage) error {
+func (s *Store) replacePrintJob(id string, raw json.RawMessage) (bool, error) {
 	keys, job, err := decodePrintJob(id, raw)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if prev, ok := s.indexedJob(id); ok {
 		keepAbsentPrintJobFields(&job, keys, &prev)
@@ -1524,19 +1527,31 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage) error {
 			job.Status = prev.Status
 		}
 	} else if _, present := keys["status"]; !present {
-		return s.recoverJob(id)
+		fields := make(map[string]fieldChange, len(keys))
+		for name, value := range keys {
+			fields[name] = fieldChange{New: value}
+		}
+		return s.mergePrintJob(id, fields)
 	}
 	if _, present := keys["status"]; present {
 		job = s.applyJobStatusHold(id, job)
 	}
 	s.eventJob(id, job)
-	return nil
+	return true, nil
 }
 
 func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, error) {
 	prev, ok := s.indexedJob(id)
 	if !ok {
-		return false, s.recoverJob(id)
+		partial, err := mergeRow(PrintJob{}, id, fields)
+		if err != nil {
+			return false, err
+		}
+		if partial.Hidden || (partial.Status != "" && partial.Status != "pending" && !activePrintJobStatus(partial.Status)) {
+			s.transitionJob(id, PrintJob{})
+			return false, nil
+		}
+		return s.recoverJob(id, fields)
 	}
 	job, err := mergeRow(prev, id, fields)
 	if err != nil {
@@ -1551,9 +1566,9 @@ func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, e
 
 // A changes-only event cannot establish membership on its own. Fetch the
 // current row without holding the store lock and discard superseded results.
-func (s *Store) recoverJob(id string) error {
+func (s *Store) recoverJob(id string, fields map[string]fieldChange) (bool, error) {
 	if s.inner == nil {
-		return nil
+		return false, nil
 	}
 	// Protect this unknown ID from older list responses even on a 404.
 	s.transitionJob(id, PrintJob{})
@@ -1569,19 +1584,24 @@ func (s *Store) recoverJob(id string) error {
 	s.mu.Lock()
 	delete(s.jobReads, read)
 	if s.staleRead(read.stamp) {
-		return context.Canceled
+		return false, context.Canceled
 	}
 	if read.touched[id] || isMissingPrintJob(err) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if job.ID == id && job.Status != "" {
+		// The read can lag MQTT. Only use it to fill omitted fields.
+		job, err = mergeRow(job, id, fields)
+		if err != nil {
+			return false, err
+		}
 		s.eventJob(id, job)
-		s.touch(printJobsEntity)
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func activePrintJobStatus(status string) bool {

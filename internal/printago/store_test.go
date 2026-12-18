@@ -6868,6 +6868,42 @@ func telemetryCallCount(client *snapshotClient) int {
 	return callCount(client.snapshotCalls(), "GetPrintJobTelemetry")
 }
 
+func TestStoreJobRecovery(t *testing.T) {
+	uri := "old"
+	client := &snapshotClient{jobsByID: map[string]printago.PrintJob{
+		"started": {ID: "started", Status: "pending", PartName: "clip"},
+		"edited":  {ID: "edited", Status: "pending", ThumbnailURI: &uri, Priority: 3},
+		"hidden":  {ID: "hidden", Status: "pending"},
+		"done":    {ID: "done", Status: "pending"},
+	}}
+	store := printago.NewStore(client)
+	store.Connected(t.Context())
+	applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs",
+		"entities":{"edited":{"thumbnailUri":null,"partName":"new"}},
+		"changes":{"started":{"status":{"new":"printing"}},"hidden":{"hidden":{"new":true}},"done":{"status":{"new":"completed"}}}}`)
+	if job := activeByID(t, store)["started"]; job.Status != "printing" || job.PartName != "clip" {
+		t.Errorf("started = %+v", job)
+	}
+	if job := storedPrintJob(t, store, "edited"); job.PartName != "new" || job.ThumbnailURI != nil || job.Priority != 3 {
+		t.Errorf("edited = %+v", job)
+	}
+	if len(store.PrintJobs()) != 1 || callCount(client.snapshotCalls(), "GetPrintJob") != 2 {
+		t.Errorf("pending=%v calls=%v", store.PrintJobs(), client.snapshotCalls())
+	}
+}
+
+func TestStoreJobRecoveryFailure(t *testing.T) {
+	down := errors.New("recovery unavailable")
+	store := printago.NewStore(&snapshotClient{printJobErr: map[string]error{"missing": down}})
+	store.Connected(t.Context())
+	insertPrintJob(t, store, "known", seededPrintJobJSON("known"))
+	err := store.Apply(printJobTopic, []byte(`{"action":"UPDATE","entityType":"print_jobs",
+		"entities":{"missing":{"partName":"clip"}},"changes":{"known":{"status":{"new":"printing"}}}}`))
+	if !errors.Is(err, down) || activeByID(t, store)["known"].Status != "printing" || len(store.PrintJobs()) != 0 {
+		t.Fatalf("pending=%v err=%v", store.PrintJobs(), err)
+	}
+}
+
 func TestStoreJobTransitions(t *testing.T) {
 	ctx := t.Context()
 	client := &snapshotClient{jobsByID: map[string]printago.PrintJob{"job1": {ID: "job1", Status: "pending", PartName: "recovered"}}}
