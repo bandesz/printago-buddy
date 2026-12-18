@@ -1270,11 +1270,11 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 		// A manual move saves its priority before the API call and may
 		// still roll it back. Don't plan from that provisional state.
 		if !s.passBusy && s.pendingMoves == 0 {
-			// A reconnect may have interrupted dispatch after signatures were saved.
+			// A new automation context can follow a slot-only repair.
+			// Keep uncertain writes until pollSnapshot reconciles jobs.
 			if done := printago.ConnectionDone(ctx); done != s.streamDone {
 				s.streamDone = done
 				s.revalidate = true
-				s.uncertainDispatch, s.uncertainReservation = false, false
 				s.hasSig = false
 				s.pendingPlan = nil
 			}

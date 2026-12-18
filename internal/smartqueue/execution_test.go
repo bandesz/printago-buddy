@@ -125,6 +125,49 @@ func TestStoreUncertainDispatch(t *testing.T) {
 	}
 }
 
+func TestStoreUncertainWriteAfterSlotRecovery(t *testing.T) {
+	for _, phase := range []string{"dispatch", "reservation"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			e.api.setSingleJob("old", true, "")
+			store := printago.NewStore(e.api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			if phase == "dispatch" {
+				e.api.runErr = errors.New("response lost")
+			} else {
+				e.api.tagErr = errors.New("response lost")
+			}
+			if err := s.Poll(t.Context()); err == nil {
+				t.Fatal("missing write error")
+			}
+			e.api.runErr, e.api.tagErr = nil, nil
+			if phase == "dispatch" {
+				e.api.jobs = nil
+			} else {
+				e.api.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+			}
+
+			e.api.slotsErr = errors.New("slots unavailable")
+			store.RefreshPrinterSlots(t.Context())
+			if store.Snapshot().Ready {
+				t.Fatal("queue still ready after slot failure")
+			}
+			e.api.slotsErr = nil
+			store.RefreshPrinterSlots(t.Context())
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if e.api.runCalls != 1 || len(e.api.tagPatches) != 1 {
+				t.Fatalf("unexpected writes after slot recovery %v", e.api.calls)
+			}
+		})
+	}
+}
+
 func TestOnlyNewlyReadyAssignmentDispatches(t *testing.T) {
 	e := newEnableEnv(t)
 	saveSchedulerState(t, e.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
