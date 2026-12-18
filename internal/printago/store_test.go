@@ -3422,7 +3422,7 @@ func TestStorePausePrintJobHold(t *testing.T) {
 
 	t.Run("does not hold the store lock across the patch", func(t *testing.T) {
 		for _, action := range []string{"pause", "resume"} {
-			for _, scenario := range []string{"echo", "echo then reversal", "failure", "disconnect", "already failed", "sending"} {
+			for _, scenario := range []string{"refresh", "rename", "echo", "echo then reversal", "failure", "disconnect", "already failed", "sending"} {
 				t.Run(action+"/"+scenario, func(t *testing.T) {
 					entered := make(chan struct{})
 					release := make(chan struct{})
@@ -3478,7 +3478,14 @@ func TestStorePausePrintJobHold(t *testing.T) {
 					echo := func(value string) {
 						applyPrintJobs(t, store, fmt.Sprintf(`{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"status":{"new":%q}}}}`, value))
 					}
+					name := "plate"
 					switch scenario {
+					case "refresh":
+						client.activeJobs = []printago.PrintJob{{ID: "job-a", Status: status, PartName: name}}
+						store.RefreshActivePrintJobs(t.Context())
+					case "rename":
+						applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"partName":{"new":"edited"}}}}`)
+						name = "edited"
 					case "echo":
 						echo(want)
 					case "echo then reversal":
@@ -3498,7 +3505,7 @@ func TestStorePausePrintJobHold(t *testing.T) {
 					if err := <-errc; err != nil {
 						t.Fatalf("%s: %v", action, err)
 					}
-					assertHeldStatus(t, store, "job-a", want, "plate")
+					assertHeldStatus(t, store, "job-a", want, name)
 					if scenario == "echo" {
 						echo(status)
 						assertHeldStatus(t, store, "job-a", status, "plate")
@@ -3549,8 +3556,8 @@ func pauseCalls(client *snapshotClient) []string {
 	return ids
 }
 
-func TestStoreCancelPrintJobPreservesNewerPendingJob(t *testing.T) {
-	for _, scenario := range []string{"cancel then requeue", "reconnect"} {
+func TestStoreCancelPrintJobDuringUpdates(t *testing.T) {
+	for _, scenario := range []string{"refresh", "rename", "cancel then requeue", "reconnect"} {
 		t.Run(scenario, func(t *testing.T) {
 			client := &snapshotClient{cancelSet: true, jobs: []printago.PrintJob{{ID: "job-a", Status: "pending"}}}
 			store := printago.NewStore(client)
@@ -3565,7 +3572,14 @@ func TestStoreCancelPrintJobPreservesNewerPendingJob(t *testing.T) {
 			<-started
 			func() {
 				defer close(release)
-				if scenario == "reconnect" {
+				switch scenario {
+				case "refresh":
+					store.RefreshPrintJobs(t.Context())
+					return
+				case "rename":
+					applyPrintJobs(t, store, `{"action":"UPDATE","entityType":"print_jobs","changes":{"job-a":{"partName":{"new":"edited"}}}}`)
+					return
+				case "reconnect":
 					store.ConnectionLost()
 					client.jobs[0].PartName = "new"
 					store.Connected(t.Context())
@@ -3576,6 +3590,12 @@ func TestStoreCancelPrintJobPreservesNewerPendingJob(t *testing.T) {
 			}()
 			if err := <-done; err != nil {
 				t.Fatal(err)
+			}
+			if scenario == "refresh" || scenario == "rename" {
+				if _, exists := store.PrintJobs()["job-a"]; exists {
+					t.Fatal("canceled job stayed pending")
+				}
+				return
 			}
 			if got := store.PrintJobs()["job-a"].PartName; got != "new" {
 				t.Fatalf("pending part name after late cancellation = %q, want new", got)

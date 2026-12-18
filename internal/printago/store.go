@@ -331,10 +331,11 @@ func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, p
 }
 
 // An echo and a reversal can both arrive before the PATCH returns.
-// Apply the prediction under the lock only if the original row stayed untouched.
+// Apply the prediction under the lock only if membership and status stayed unchanged.
 func (s *Store) patchJob(ctx context.Context, jobID string, patch func(context.Context, string) error, apply func()) error {
 	s.mu.Lock()
 	read := s.trackJobs()
+	read.lifecycleOnly = true
 	s.mu.Unlock()
 
 	err := patch(ctx, jobID)
@@ -887,8 +888,9 @@ func (s *Store) noteCollectionTouched(collection string) {
 
 // Each in-flight job read tracks both indexes, including deletions of absent IDs.
 type jobRead struct {
-	stamp   readStamp
-	touched map[string]bool
+	stamp         readStamp
+	touched       map[string]bool
+	lifecycleOnly bool
 }
 
 func (s *Store) trackJobs() *jobRead {
@@ -1492,8 +1494,13 @@ func (s *Store) indexedJob(id string) (PrintJob, bool) {
 
 // transitionJob is the sole membership writer. An empty job removes the ID.
 func (s *Store) transitionJob(id string, job PrintJob) {
+	// A PATCH can still apply to the latest fields after an ordinary edit.
+	// REST reads must yield to every write, even deletes of absent IDs.
+	prev, known := s.indexedJob(id)
 	for read := range s.jobReads {
-		read.touched[id] = true
+		if !read.lifecycleOnly || !known || job.Hidden || prev.Status != job.Status {
+			read.touched[id] = true
+		}
 	}
 	delete(s.jobs, id)
 	delete(s.activeJobs, id)
