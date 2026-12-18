@@ -1,9 +1,13 @@
 package smartqueue_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2302,6 +2306,74 @@ func TestNewJobChangesAssignment(t *testing.T) {
 			t.Fatalf("RunQueue calls = %d, want 1", env.api.runCalls)
 		}
 	})
+}
+
+type loggedDispatchAPI struct {
+	*enableAPI
+	client *printago.Client
+}
+
+func (a loggedDispatchAPI) RunQueue(ctx context.Context) error {
+	return a.client.RunQueue(ctx)
+}
+
+func (a loggedDispatchAPI) UpdatePrintJobTags(ctx context.Context, id string, tags map[string]string) error {
+	if err := a.client.UpdatePrintJobTags(ctx, id, tags); err != nil {
+		return err
+	}
+	return a.enableAPI.UpdatePrintJobTags(ctx, id, tags)
+}
+
+func TestDispatchRequestRetryLog(t *testing.T) {
+	for _, scenario := range []string{"ready change", "tag retry"} {
+		t.Run(scenario, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(old)
+
+			failTag := scenario == "tag retry"
+			failRun := true
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch && failTag {
+					failTag = false
+					w.WriteHeader(http.StatusServiceUnavailable)
+				} else if r.Method == http.MethodPost && failRun {
+					failRun = false
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+			env := newEnableEnv(t)
+			saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+			env.api.setSingleJob("job-1", true, "ready")
+			api := loggedDispatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
+			sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+			if err := sched.Poll(t.Context()); (err != nil) != (scenario == "tag retry") {
+				t.Fatalf("initial poll: %v", err)
+			}
+			env.api.groups = oneGroup("job-1", []string{"job-1"}, "p1", true, "")
+			if err := sched.Poll(t.Context()); err == nil {
+				t.Fatal("expected failed dispatch")
+			}
+			if err := sched.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var retries []bool
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "printago: request") {
+					retries = append(retries, strings.Contains(line, "retry=true"))
+				}
+			}
+			want := []bool{false, false, true}
+			if scenario == "tag retry" {
+				want = []bool{false, true, false, true}
+			}
+			if !slices.Equal(retries, want) {
+				t.Fatalf("retry flags %v, want %v\n%s", retries, want, logs.String())
+			}
+		})
+	}
 }
 
 func TestReadyChangeRunsQueueWithoutRecompute(t *testing.T) {

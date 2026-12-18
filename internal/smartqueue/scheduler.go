@@ -546,16 +546,15 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 	if !state.Enabled {
 		return s.publishCleared(ctx, gen, plan, jobs, assignSig, dispatchSig, settingsErr)
 	}
-	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig, false)
 }
 
 func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, plan Plan) error {
-	ctx = printago.WithRetry(ctx)
 	plan.Enabled = state.Enabled
 	if !plan.Enabled {
 		return errPassEnded
 	}
-	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig, true)
 }
 
 func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, assignSig, dispatchSig string, settingsErr error) error {
@@ -606,9 +605,13 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	return nil
 }
 
-func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string) error {
+func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, retryTags bool) error {
 	adds, removes, pins, skipped := TagDiff(true, plan, jobs)
-	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
+	tagCtx := ctx
+	if retryTags {
+		tagCtx = printago.WithRetry(ctx)
+	}
+	if err := s.applyTagDiff(tagCtx, gen, adds, removes, pins); err != nil {
 		if errors.Is(err, errTagBackoff) {
 			return nil
 		}
@@ -715,6 +718,9 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 		}
 	}
 	if state.Enabled && !wrote && (dispatchChanged || dispatchPending) {
+		if dispatchPending {
+			ctx = printago.WithRetry(ctx)
+		}
 		return s.retryDispatch(ctx, gen, groups, assignSig, dispatchSig)
 	}
 	s.mu.Lock()
@@ -733,7 +739,6 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 }
 
 func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []PlanGroup, assignSig, dispatchSig string) error {
-	ctx = printago.WithRetry(ctx)
 	s.mu.Lock()
 	if s.samePass(gen) {
 		s.storeSigs(assignSig, dispatchSig)
