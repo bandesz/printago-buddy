@@ -125,13 +125,21 @@ func (s *Store) scheduleRepair(collection string) {
 	s.repair[collection] = s.repairSequence
 	// Only events after this trigger can override its repair. In-flight
 	// reads keep their own touched rows until their responses arrive.
-	delete(s.repairTouched, collection)
+	s.repairEvents[collection] = map[string]map[string]fieldChange{}
 	if s.repairing[collection] {
 		return
 	}
 	s.publish(HealthChanged)
 	s.repairing[collection] = true
 	go s.repairCollection(s.connection, s.generation, collection)
+}
+
+type repairTargetKey struct{}
+
+// Another refresh may complete a repair before its worker even begins.
+func (s *Store) staleRepair(ctx context.Context, collection string, started uint64) bool {
+	target, worker := ctx.Value(repairTargetKey{}).(uint64)
+	return started != s.repair[collection] || worker && started != target
 }
 
 func (s *Store) repairCollection(parent context.Context, gen uint64, collection string) {
@@ -148,9 +156,14 @@ func (s *Store) repairCollection(parent context.Context, gen uint64, collection 
 			return
 		}
 		target := s.repair[collection]
+		if target == 0 {
+			delete(s.repairing, collection)
+			s.mu.Unlock()
+			return
+		}
 		s.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.WithValue(parent, recoveryRequest, true), pendingReadTimeout)
-		refresh(ctx)
+		refresh(context.WithValue(ctx, repairTargetKey{}, target))
 		cancel()
 		s.mu.Lock()
 		if s.generation != gen {
@@ -169,7 +182,7 @@ func (s *Store) repairCollection(parent context.Context, gen uint64, collection 
 func (s *Store) repaired(collection string, target uint64) {
 	if target != 0 && s.repair[collection] == target {
 		delete(s.repair, collection)
-		delete(s.repairTouched, collection)
+		delete(s.repairEvents, collection)
 		s.publish(HealthChanged)
 	}
 }

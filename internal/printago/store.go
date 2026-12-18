@@ -10,6 +10,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,7 +100,7 @@ type Store struct {
 	repair        map[string]uint64
 	repairing     map[string]bool
 	pendingRows   map[string]map[string]map[string]fieldChange
-	repairTouched map[string]map[string]bool
+	repairEvents  map[string]map[string]map[string]fieldChange
 	readyHold     map[string]bool
 	jobStatusHold map[string]string
 	inner         ClientInterface
@@ -160,7 +161,7 @@ func NewStore(inner ClientInterface) *Store {
 			printersEntity: {}, printerSlotsEntity: {}, materialsEntity: {},
 			materialVariantsEntity: {}, partAssignmentsEntity: {},
 		},
-		repairTouched: map[string]map[string]bool{},
+		repairEvents:  map[string]map[string]map[string]fieldChange{},
 		readyHold:     map[string]bool{},
 		jobStatusHold: map[string]string{},
 		inner:         inner,
@@ -237,7 +238,7 @@ func (s *Store) ConfirmPrinterReady(ctx context.Context, printerID string, ready
 	if !ok {
 		return nil
 	}
-	s.recordRows(printersEntity, printerID)
+	s.recordRows(printersEntity, printerID, map[string]fieldChange{"confirmedReady": {New: json.RawMessage(strconv.FormatBool(ready))}})
 	if row.ConfirmedReady != ready {
 		s.publish(PrintersChanged)
 	}
@@ -344,7 +345,8 @@ func (s *Store) patchActiveStatus(ctx context.Context, jobID, from, to string, p
 			return
 		}
 		job.Status = to
-		s.transitionJob(jobID, job)
+		s.recordJobRepair(jobID, map[string]fieldChange{"status": {New: json.RawMessage(strconv.Quote(to))}})
+		s.writeJob(nil, jobID, job)
 		s.jobStatusHold[jobID] = to
 	})
 }
@@ -563,7 +565,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	gen := s.generation
 	clear(s.repair)
 	clear(s.repairing)
-	clear(s.repairTouched)
+	clear(s.repairEvents)
 	for _, rows := range s.pendingRows {
 		clear(rows)
 	}
@@ -670,7 +672,7 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	jobs, err := s.readActivePrintJobs(ctx, printers)
 	s.mu.Lock()
 	delete(s.jobReads, read)
-	if s.staleRead(read.stamp) || read.superseded || ctx.Err() != nil {
+	if s.staleRead(read.stamp) || read.superseded || s.staleRepair(ctx, read.list, read.repairs[read.list]) || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -787,7 +789,7 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	jobs, err := s.inner.GetPrintJobs(ctx)
 	s.mu.Lock()
 	delete(s.jobReads, read)
-	if s.staleRead(read.stamp) || read.superseded || ctx.Err() != nil {
+	if s.staleRead(read.stamp) || read.superseded || s.staleRepair(ctx, read.list, read.repairs[read.list]) || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -866,7 +868,7 @@ func (s *Store) refreshIndexed[T any](
 	rows, err := read(ctx)
 	s.mu.Lock()
 	delete(s.rowReads, window)
-	if s.staleRead(window.stamp) || ctx.Err() != nil || window.superseded {
+	if s.staleRead(window.stamp) || ctx.Err() != nil || window.superseded || s.staleRepair(ctx, collection, window.repair) {
 		s.mu.Unlock()
 		return
 	}
@@ -903,15 +905,24 @@ func (s *Store) trackRows(collection string) *rowRead {
 	return w
 }
 
-func (s *Store) recordRows(collection, id string) {
-	delete(s.pendingRows[collection], id)
-	// A queued repair may start its GET after a newer event has arrived.
-	if s.pendingRows[collection] != nil && s.repair[collection] != 0 {
-		if s.repairTouched[collection] == nil {
-			s.repairTouched[collection] = map[string]bool{}
-		}
-		s.repairTouched[collection][id] = true
+// A nil patch represents a full replacement or deletion. Subsequent patches
+// to that ID already live on the replacement and must not revive REST fields.
+func (s *Store) recordRepair(collection, id string, fields map[string]fieldChange) {
+	events := s.repairEvents[collection]
+	if events == nil {
+		return
 	}
+	prior, seen := events[id]
+	if !seen || fields == nil {
+		events[id] = maps.Clone(fields)
+	} else if prior != nil {
+		maps.Copy(prior, fields)
+	}
+}
+
+func (s *Store) recordRows(collection, id string, fields map[string]fieldChange) {
+	delete(s.pendingRows[collection], id)
+	s.recordRepair(collection, id, fields)
 	for w := range s.rowReads {
 		if w.collection != "" && w.collection != collection {
 			continue
@@ -929,13 +940,22 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 			w.superseded = true
 		}
 	}
-	if window.repair != 0 && len(s.repairTouched[collection]) > 0 {
+	for id := range s.repairEvents[collection] {
 		if window.touched[collection] == nil {
 			window.touched[collection] = map[string]bool{}
 		}
-		maps.Copy(window.touched[collection], s.repairTouched[collection])
+		window.touched[collection][id] = true
 	}
 	for id := range window.touched[collection] {
+		if fields := s.repairEvents[collection][id]; fields != nil {
+			if base, ok := next[id]; ok {
+				if merged, err := mergeRow(base, id, fields); err == nil {
+					next[id] = merged
+					delete(window.touched[collection], id)
+					continue
+				}
+			}
+		}
 		if row, ok := (*dest)[id]; ok {
 			next[id] = row
 		} else {
@@ -950,7 +970,7 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 				continue
 			}
 			next[id] = merged
-			s.recordRows(collection, id)
+			s.recordRows(collection, id, fields)
 			s.touch(collection)
 		}
 	}
@@ -999,18 +1019,29 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 		index = s.activeJobs
 	}
 	next := indexByID(rows, func(job PrintJob) string { return job.ID })
+	events := s.repairEvents[collection]
 	for id := range index {
-		if _, ok := next[id]; !ok && !read.touched[id] {
+		_, changed := events[id]
+		if _, ok := next[id]; !ok && !read.touched[id] && !changed {
 			s.writeJob(read, id, PrintJob{})
 		}
 	}
 	for id, job := range next {
-		if read.touched[id] {
-			continue
-		}
 		// GetPrintJobs is already scoped to pending jobs.
 		if job.Status == "" && collection == printJobsEntity {
 			job.Status = "pending"
+		}
+		if fields, changed := events[id]; changed {
+			if fields == nil {
+				continue
+			}
+			merged, err := mergeRow(job, id, fields)
+			if err != nil {
+				continue
+			}
+			job = merged
+		} else if read.touched[id] {
+			continue
 		}
 		s.writeJob(read, id, s.applyJobStatusHold(id, job))
 	}
@@ -1533,11 +1564,11 @@ func (s *Store) applyRows(suffix string, msg entityMessage) error {
 	var err error
 	if msg.Action == "DELETE" {
 		for id := range msg.Entities {
-			s.recordRows(suffix, id)
+			s.recordRows(suffix, id, nil)
 		}
 		if len(msg.Entities) == 0 {
 			for id := range msg.Changes {
-				s.recordRows(suffix, id)
+				s.recordRows(suffix, id, nil)
 			}
 		}
 		changed = s.deleteRows(suffix, msg)
@@ -1653,6 +1684,7 @@ func (s *Store) indexedJob(id string) (PrintJob, bool) {
 
 // transitionJob applies a stream event or local action. An empty job removes the ID.
 func (s *Store) transitionJob(id string, job PrintJob) {
+	s.recordJobRepair(id, nil)
 	s.writeJob(nil, id, job)
 }
 
@@ -1673,6 +1705,10 @@ func (s *Store) writeJob(source *jobRead, id string, job PrintJob) {
 		}
 	}()
 	for read := range s.jobReads {
+		// Omission from one list says nothing about membership in the other.
+		if source != nil && job.ID == "" && read.list != "" && read.list != source.list {
+			continue
+		}
 		// Earlier lists cannot fence a later list or a point recovery.
 		if source != nil && !read.lifecycleOnly && (read.list == "" || read.sequence > source.sequence) {
 			continue
@@ -1698,9 +1734,15 @@ func (s *Store) writeJob(source *jobRead, id string, job PrintJob) {
 	}
 }
 
-func (s *Store) eventJob(id string, job PrintJob) {
+func (s *Store) recordJobRepair(id string, fields map[string]fieldChange) {
+	s.recordRepair(printJobsEntity, id, fields)
+	s.recordRepair(activePrintJobsEntity, id, fields)
+}
+
+func (s *Store) eventJob(id string, job PrintJob, fields map[string]fieldChange) {
 	_, active := s.activeJobs[id]
-	s.transitionJob(id, job)
+	s.recordJobRepair(id, fields)
+	s.writeJob(nil, id, job)
 	if _, nowActive := s.activeJobs[id]; active || nowActive {
 		s.touch(activePrintJobsEntity)
 	}
@@ -1731,7 +1773,7 @@ func (s *Store) replacePrintJob(id string, raw json.RawMessage, update bool) (bo
 		keepAbsentPrintJobFields(&job, keys, &prev)
 	}
 	job = s.applyJobStatusHold(id, job)
-	s.eventJob(id, job)
+	s.eventJob(id, job, nil)
 	return true, nil
 }
 
@@ -1758,7 +1800,7 @@ func (s *Store) mergePrintJob(id string, fields map[string]fieldChange) (bool, e
 	if _, present := fields["status"]; present {
 		job = s.applyJobStatusHold(id, job)
 	}
-	s.eventJob(id, job)
+	s.eventJob(id, job, fields)
 	return true, nil
 }
 
@@ -1796,7 +1838,7 @@ func (s *Store) recoverJob(id string, fields map[string]fieldChange) (bool, erro
 		if err != nil {
 			return false, err
 		}
-		s.eventJob(id, job)
+		s.eventJob(id, job, nil)
 		return true, nil
 	}
 	return false, nil
@@ -1816,7 +1858,7 @@ func (s *Store) deletePrintJobs(msg entityMessage) bool {
 	remove := func(id string) {
 		_, ok := s.indexedJob(id)
 		changed = changed || ok
-		s.eventJob(id, PrintJob{})
+		s.eventJob(id, PrintJob{}, nil)
 	}
 	if len(msg.Entities) == 0 {
 		for id := range msg.Changes {
@@ -1915,7 +1957,7 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 				return
 			}
 		}
-		s.recordRows(msg.EntityType, id)
+		s.recordRows(msg.EntityType, id, fields)
 		changed = putRow(rows, id, row) || changed
 	}
 	for id, raw := range msg.Entities {
