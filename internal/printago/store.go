@@ -672,6 +672,10 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 // that id. Any other error keeps the previous active map and clock.
 // It does not call GetPrintJobTelemetry.
 func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
+	_ = s.refreshActivePrintJobs(ctx)
+}
+
+func (s *Store) refreshActivePrintJobs(ctx context.Context) error {
 	s.mu.Lock()
 	read, printers := s.trackJobs(), s.printerList()
 	read.list = activePrintJobsEntity
@@ -681,12 +685,12 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	delete(s.jobReads, read)
 	if s.staleRead(read.stamp) || read.superseded || s.staleRepair(ctx, read.list, read.repairs[read.list]) || ctx.Err() != nil {
 		s.mu.Unlock()
-		return
+		return errIncompleteRefresh
 	}
 	if err != nil {
 		s.rememberRead(activePrintJobsEntity, err)
 		s.mu.Unlock()
-		return
+		return err
 	}
 	before := s.revision
 	s.replaceJobs(activePrintJobsEntity, jobs, read)
@@ -699,6 +703,10 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	if changed {
 		s.changed()
 	}
+	if len(read.touched) != 0 {
+		return errIncompleteRefresh
+	}
+	return nil
 }
 
 func (s *Store) storedPrinters() []Printer {
@@ -789,6 +797,10 @@ func isMissingPrintJob(err error) bool {
 // RefreshPrintJobs reads print jobs outside the lock and merges them.
 // Job ids applied while the read is in flight keep their MQTT fields.
 func (s *Store) RefreshPrintJobs(ctx context.Context) {
+	_ = s.refreshPrintJobs(ctx)
+}
+
+func (s *Store) refreshPrintJobs(ctx context.Context) error {
 	s.mu.Lock()
 	read := s.trackJobs()
 	read.list = printJobsEntity
@@ -798,12 +810,12 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	delete(s.jobReads, read)
 	if s.staleRead(read.stamp) || read.superseded || s.staleRepair(ctx, read.list, read.repairs[read.list]) || ctx.Err() != nil {
 		s.mu.Unlock()
-		return
+		return errIncompleteRefresh
 	}
 	if err != nil {
 		s.rememberRead(printJobsEntity, err)
 		s.mu.Unlock()
-		return
+		return err
 	}
 	before := s.revision
 	s.replaceJobs(printJobsEntity, jobs, read)
@@ -817,11 +829,19 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	if changed {
 		s.changed()
 	}
+	if len(read.touched) != 0 {
+		return errIncompleteRefresh
+	}
+	return nil
 }
 
 // RefreshPrinters reads printers outside the lock and replaces the stored printers.
 func (s *Store) RefreshPrinters(ctx context.Context) {
-	s.refreshIndexed(ctx, printersEntity,
+	_ = s.refreshPrinters(ctx)
+}
+
+func (s *Store) refreshPrinters(ctx context.Context) error {
+	return s.refreshIndexed(ctx, printersEntity,
 		func(ctx context.Context) ([]Printer, error) { return s.inner.GetPrinters(ctx) },
 		func(row Printer) string { return row.ID },
 		&s.printers,
@@ -830,7 +850,7 @@ func (s *Store) RefreshPrinters(ctx context.Context) {
 
 // RefreshPrinterSlots reads printer slots outside the lock and replaces the stored slots.
 func (s *Store) RefreshPrinterSlots(ctx context.Context) {
-	s.refreshIndexed(ctx, printerSlotsEntity,
+	_ = s.refreshIndexed(ctx, printerSlotsEntity,
 		func(ctx context.Context) ([]PrinterSlot, error) { return s.inner.GetPrinterSlots(ctx) },
 		func(row PrinterSlot) string { return row.ID },
 		&s.slots,
@@ -839,7 +859,7 @@ func (s *Store) RefreshPrinterSlots(ctx context.Context) {
 
 // RefreshMaterials reads materials outside the lock and replaces the stored materials.
 func (s *Store) RefreshMaterials(ctx context.Context) {
-	s.refreshIndexed(ctx, materialsEntity,
+	_ = s.refreshIndexed(ctx, materialsEntity,
 		func(ctx context.Context) ([]Material, error) { return s.inner.GetMaterials(ctx) },
 		func(row Material) string { return row.ID },
 		&s.materials,
@@ -848,7 +868,7 @@ func (s *Store) RefreshMaterials(ctx context.Context) {
 
 // RefreshMaterialVariants reads material variants outside the lock and replaces the stored variants.
 func (s *Store) RefreshMaterialVariants(ctx context.Context) {
-	s.refreshIndexed(ctx, materialVariantsEntity,
+	_ = s.refreshIndexed(ctx, materialVariantsEntity,
 		func(ctx context.Context) ([]MaterialVariant, error) { return s.inner.GetMaterialVariants(ctx) },
 		func(row MaterialVariant) string { return row.ID },
 		&s.variants,
@@ -861,7 +881,7 @@ func (s *Store) refreshIndexed[T any](
 	read func(context.Context) ([]T, error),
 	idOf func(T) string,
 	dest *map[string]T,
-) {
+) error {
 	s.mu.Lock()
 	window := s.trackRows(collection)
 	s.mu.Unlock()
@@ -870,12 +890,12 @@ func (s *Store) refreshIndexed[T any](
 	delete(s.rowReads, window)
 	if s.staleRead(window.stamp) || ctx.Err() != nil || window.superseded || s.staleRepair(ctx, collection, window.repair) {
 		s.mu.Unlock()
-		return
+		return errIncompleteRefresh
 	}
 	s.rememberRead(collection, err)
 	if err != nil {
 		s.mu.Unlock()
-		return
+		return err
 	}
 	before := s.revision
 	s.saveRows(window, collection, indexByID(rows, idOf), dest)
@@ -886,6 +906,10 @@ func (s *Store) refreshIndexed[T any](
 	if changed {
 		s.changed()
 	}
+	if len(window.touched[collection]) != 0 {
+		return errIncompleteRefresh
+	}
+	return nil
 }
 
 // A separate window per read preserves deletion fences even for absent rows.
@@ -2233,18 +2257,24 @@ func keepAbsentPrintJobFields(job *PrintJob, present map[string]json.RawMessage,
 	}
 }
 
+// A normal refresh can retain newer rows. Write recovery needs the entire
+// read because a label-only event can mask a tag or occupancy change.
+var errIncompleteRefresh = errors.New("queue recovery read interrupted by newer data")
+
 // ReconcileQueueWrites checks the pending tags before retrying a write
 // whose response was lost. An uncertain dispatch also needs occupancy.
 func (s *Store) ReconcileQueueWrites(ctx context.Context, dispatch bool) error {
 	ctx = context.WithValue(ctx, recoveryRequest, true)
-	reads := []func(context.Context){s.RefreshPrintJobs}
+	reads := []func(context.Context) error{s.refreshPrintJobs}
 	if dispatch {
-		reads = append(reads, s.RefreshPrinters, s.RefreshActivePrintJobs)
+		reads = append(reads, s.refreshPrinters, s.refreshActivePrintJobs)
 	}
 	for _, read := range reads {
 		readCtx, cancel := context.WithTimeout(ctx, pendingReadTimeout)
-		read(readCtx)
-		err := AutomationError(readCtx)
+		err := read(readCtx)
+		if ctxErr := AutomationError(readCtx); ctxErr != nil {
+			err = ctxErr
+		}
 		cancel()
 		if err != nil {
 			return err

@@ -1,6 +1,7 @@
 package smartqueue_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -256,6 +257,68 @@ func TestReservationDuringJobUpdate(t *testing.T) {
 			if job.Label != "renamed" || len(e.api.tagPatches)+len(e.api.userTags) != 1 ||
 				phase == "park" && len(e.api.userTags) != 1 || phase == "pin" && (len(e.api.tagPatches) != 1 || e.api.runCalls != 1) {
 				t.Fatalf("job %+v calls %v", job, e.api.calls)
+			}
+		})
+	}
+}
+
+type recoveryAPI struct {
+	*enableAPI
+	duringPending func()
+}
+
+func (a *recoveryAPI) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	jobs, err := a.enableAPI.GetPrintJobs(ctx)
+	if hook := a.duringPending; hook != nil {
+		a.duringPending = nil
+		hook()
+	}
+	return jobs, err
+}
+
+func TestStoreInterruptedRecovery(t *testing.T) {
+	for _, phase := range []string{"pin", "dispatch", "superseded"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			e.api.setSingleJob("old", true, "")
+			api := &recoveryAPI{enableAPI: e.api}
+			store := printago.NewStore(api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			if phase == "dispatch" {
+				api.runErr = errors.New("response lost")
+			} else {
+				api.tagErr = errors.New("response lost")
+			}
+			if err := s.Poll(t.Context()); err == nil {
+				t.Fatal("missing write error")
+			}
+			api.tagErr, api.runErr = nil, nil
+			if phase == "dispatch" {
+				api.jobs = nil
+			} else {
+				api.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+			}
+			api.duringPending = func() {
+				if phase == "superseded" {
+					store.RefreshPrintJobs(t.Context())
+					return
+				}
+				if err := store.Apply("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{"old":{"label":"renamed"}}}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Poll(t.Context()); err == nil || len(api.tagPatches) != 1 || api.runCalls > 1 {
+				t.Fatalf("accepted interrupted recovery, err %v calls %v", err, api.calls)
+			}
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if api.runCalls != 1 || len(api.tagPatches) != 1 {
+				t.Fatalf("repeated a completed write %v", api.calls)
 			}
 		})
 	}
