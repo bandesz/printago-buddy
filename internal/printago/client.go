@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -87,9 +88,26 @@ func NewClientWithBaseURL(apiKey, storeID, url string) *Client {
 	}
 }
 
+type requestFlag int
+
+const (
+	retryRequest requestFlag = iota
+	recoveryRequest
+)
+
+// WithRetry marks calls made to repeat incomplete work in request logs.
+func WithRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retryRequest, true)
+}
+
 // do executes an HTTP request with the required auth headers and decodes the
 // JSON response into dst. Pass nil for dst to discard the response body.
 func (c *Client) do(ctx context.Context, method, path string, body any, dst any) error {
+	endpoint, _, _ := strings.Cut(path, "?")
+	return c.doEndpoint(ctx, method, endpoint, path, body, dst)
+}
+
+func (c *Client) doEndpoint(ctx context.Context, method, endpoint, path string, body any, dst any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -111,26 +129,21 @@ func (c *Client) do(ctx context.Context, method, path string, body any, dst any)
 	}
 
 	start := time.Now()
+	status := 0
+	outcome := "transport_error"
+	defer func() {
+		slog.Info("printago: request", "method", method, "path", endpoint, "status", status, "outcome", outcome,
+			"duration", time.Since(start), "page", req.URL.Query().Has("offset"),
+			"retry", ctx.Value(retryRequest) == true, "recovery", ctx.Value(recoveryRequest) == true)
+	}()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		slog.Info("printago: request",
-			"method", method,
-			"path", path,
-			"status", 0,
-			"duration", time.Since(start),
-			"error", err.Error(),
-		)
 		return fmt.Errorf("execute request %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-	slog.Info("printago: request",
-		"method", method,
-		"path", path,
-		"status", resp.StatusCode,
-		"duration", time.Since(start),
-	)
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status = resp.StatusCode
+	if status < 200 || status >= 300 {
+		outcome = "http_error"
 		b, _ := io.ReadAll(resp.Body)
 		return &APIError{
 			Status: resp.StatusCode,
@@ -141,11 +154,13 @@ func (c *Client) do(ctx context.Context, method, path string, body any, dst any)
 	}
 
 	if dst != nil {
+		outcome = "decode_error"
 		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 			return fmt.Errorf("decode response from %s %s: %w", method, path, err)
 		}
 	}
 
+	outcome = "success"
 	return nil
 }
 
@@ -188,7 +203,7 @@ func (c *Client) GetMaterialVariants(ctx context.Context) ([]MaterialVariant, er
 // UpdatePrinterTags replaces the full tag list on a printer.
 func (c *Client) UpdatePrinterTags(ctx context.Context, printerID string, tags []string) error {
 	body := map[string]any{"tags": tags}
-	return c.do(ctx, http.MethodPatch, "/v1/printers/"+printerID, body, nil)
+	return c.doEndpoint(ctx, http.MethodPatch, "/v1/printers/{id}", "/v1/printers/"+printerID, body, nil)
 }
 
 // ConfirmPrinterReady marks one printer ready or not ready to receive jobs.
@@ -227,7 +242,7 @@ func (c *Client) GetPrintJobs(ctx context.Context) ([]PrintJob, error) {
 func (c *Client) GetPrintJob(ctx context.Context, id string) (PrintJob, error) {
 	var job PrintJob
 	path := "/v1/print-jobs/" + id + "?include=partBuild"
-	if err := c.do(ctx, http.MethodGet, path, nil, &job); err != nil {
+	if err := c.doEndpoint(ctx, http.MethodGet, "/v1/print-jobs/{id}", path, nil, &job); err != nil {
 		return PrintJob{}, err
 	}
 	return job, nil
@@ -258,7 +273,7 @@ func (c *Client) GetPrintJobsByStatus(ctx context.Context, status string) ([]Pri
 // GetPrintJobTelemetry returns the sample and event with the greatest t for one print job.
 func (c *Client) GetPrintJobTelemetry(ctx context.Context, id string) (PrintTelemetry, error) {
 	var payload telemetryPayload
-	if err := c.do(ctx, http.MethodGet, "/v1/print-jobs/"+id+"/telemetry", nil, &payload); err != nil {
+	if err := c.doEndpoint(ctx, http.MethodGet, "/v1/print-jobs/{id}/telemetry", "/v1/print-jobs/"+id+"/telemetry", nil, &payload); err != nil {
 		return PrintTelemetry{}, err
 	}
 	return latestTelemetry(payload), nil
@@ -380,7 +395,7 @@ func (c *Client) UpdatePrintJobTags(ctx context.Context, jobID string, tags map[
 	body := struct {
 		RequiredPrinterTags map[string]string `json:"requiredPrinterTags"`
 	}{RequiredPrinterTags: tags}
-	return c.do(ctx, http.MethodPatch, "/v1/print-jobs/"+jobID, body, nil)
+	return c.doEndpoint(ctx, http.MethodPatch, "/v1/print-jobs/{id}", "/v1/print-jobs/"+jobID, body, nil)
 }
 
 // SetPrintJobUserTags adds or removes user tags on up to 500 print jobs.
@@ -450,7 +465,7 @@ func (c *Client) RunQueue(ctx context.Context) error {
 func (c *Client) MatchingTroubleshoot(ctx context.Context, printJobID string) (MatchingTroubleshootResult, error) {
 	var result MatchingTroubleshootResult
 	path := "/v1/print-jobs/" + printJobID + "/matching-troubleshoot"
-	if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+	if err := c.doEndpoint(ctx, http.MethodGet, "/v1/print-jobs/{id}/matching-troubleshoot", path, nil, &result); err != nil {
 		return MatchingTroubleshootResult{}, err
 	}
 	return result, nil

@@ -1,0 +1,120 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
+)
+
+type trafficStore struct {
+	*printago.Store
+	hits, calls int
+}
+
+func (s *trafficStore) GetPrintJobs(ctx context.Context) ([]printago.PrintJob, error) {
+	s.calls++
+	jobs, err := s.Store.GetPrintJobs(ctx)
+	if err == nil {
+		s.hits++
+	}
+	return jobs, err
+}
+
+// Drive one minute of 15s polls, a settled burst and a reconnect explicitly.
+// Each phase includes one queue view. Only successful pending-cache reads count as hits.
+func TestQueueTrafficBaseline(t *testing.T) {
+	var reads, matches, writes atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/print-jobs/queue/group-matching":
+			matches.Add(1)
+			var body struct {
+				IDs []string `json:"printJobIds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := json.NewEncoder(w).Encode(printago.GroupMatchingResult{Groups: []printago.MatchGroup{{MemberPrintJobIDs: body.IDs, RepresentativePrintJobID: "seed"}}}); err != nil {
+				t.Error(err)
+			}
+		case r.Method != http.MethodGet:
+			writes.Add(1)
+		default:
+			reads.Add(1)
+			switch {
+			case r.URL.Query().Get("status") == "pending":
+				_, _ = fmt.Fprint(w, `[{"id":"seed","status":"pending","partId":"part"}]`)
+			case r.URL.Path == "/v1/settings/store":
+				_, _ = fmt.Fprint(w, `{}`)
+			default:
+				_, _ = fmt.Fprint(w, `[]`)
+			}
+		}
+	}))
+	defer api.Close()
+	ctx := t.Context()
+	store := printago.NewStore(printago.NewClientWithBaseURL("key", "store", api.URL))
+	// Each pass and view build starts with a pending read. Observe each consumer independently.
+	planner, viewer := &trafficStore{Store: store}, &trafficStore{Store: store}
+	scheduler := smartqueue.NewScheduler(planner, smartqueue.Config{StateFile: filepath.Join(t.TempDir(), "queue.json")})
+	server, err := NewServer(viewer, scheduler, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type counts struct {
+		reads, matches, writes int32
+		hits, passes, views    int
+	}
+
+	poll := func() {
+		if err := scheduler.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+	}
+	check := func(phase string, want counts) {
+		t.Helper()
+		view := server.BuildQueueView(ctx, nil)
+		if view.Banner != "" || len(view.Rows) == 0 {
+			t.Fatalf("%s: empty view or error %s", phase, view.Banner)
+		}
+
+		got := counts{reads.Swap(0), matches.Swap(0), writes.Swap(0), planner.hits + viewer.hits, planner.calls, viewer.calls}
+		if got != want {
+			t.Errorf("%s: got %+v want %+v", phase, got, want)
+		}
+		planner.hits, planner.calls, viewer.hits, viewer.calls = 0, 0, 0, 0
+	}
+	store.Connected(ctx)
+	poll()
+	check("cold", counts{11, 1, 0, 2, 1, 1})
+	store.RefreshPrintJobs(ctx)
+	for range 4 {
+		poll()
+	}
+	check("idle", counts{5, 4, 0, 5, 4, 1})
+	for i := range 100 {
+		payload := fmt.Sprintf(`{"action":"INSERT","entityType":"print_jobs","entities":{"j%d":{"id":"j%d","status":"pending","partId":"part"}}}`, i, i)
+		if err := store.Apply("stores/store/entities/print_jobs", []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if jobs, err := store.GetPrintJobs(ctx); err != nil || len(jobs) != 101 {
+		t.Fatalf("burst: %d jobs, %v", len(jobs), err)
+	}
+	poll()
+	check("burst", counts{2, 1, 0, 2, 1, 1})
+	store.ConnectionLost()
+	store.Connected(ctx)
+	poll()
+	check("reconnect", counts{11, 1, 0, 2, 1, 1})
+}

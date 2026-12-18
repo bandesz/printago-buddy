@@ -512,6 +512,7 @@ func copyMaterialAssignments(in MaterialAssignments) MaterialAssignments {
 // The pause at entry does not record or clear a broker drop. A commit
 // unpauses and clears that drop.
 func (s *Store) Connected(ctx context.Context) {
+	ctx = context.WithValue(ctx, recoveryRequest, true)
 	s.mu.Lock()
 	s.paused = true
 	s.generation++

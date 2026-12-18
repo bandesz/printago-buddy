@@ -550,6 +550,7 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 }
 
 func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, plan Plan) error {
+	ctx = printago.WithRetry(ctx)
 	plan.Enabled = state.Enabled
 	if !plan.Enabled {
 		return errPassEnded
@@ -732,6 +733,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 }
 
 func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []PlanGroup, assignSig, dispatchSig string) error {
+	ctx = printago.WithRetry(ctx)
 	s.mu.Lock()
 	if s.samePass(gen) {
 		s.storeSigs(assignSig, dispatchSig)
@@ -1269,7 +1271,7 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob) ([
 	}
 	if result.Truncated {
 		missing := missingMemberIDs(ids, result.Groups)
-		retry, retryErr := s.client.GroupMatching(ctx, missing)
+		retry, retryErr := s.client.GroupMatching(printago.WithRetry(ctx), missing)
 		if retryErr != nil {
 			return nil, retryErr
 		}

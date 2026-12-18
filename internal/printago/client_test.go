@@ -1720,12 +1720,12 @@ func TestClientRequestLog(t *testing.T) {
 		if _, err := client.GetPrinters(context.Background()); err != nil {
 			t.Fatalf("GetPrinters: %v", err)
 		}
-		method, path, status, errText := oneRequestLog(t, logs)
+		method, path, status, outcome := oneRequestLog(t, logs)
 		if method != http.MethodGet || path != "/v1/printers" || status != 200 {
 			t.Fatalf("log = %s %s status %d, want GET /v1/printers 200", method, path, status)
 		}
-		if errText != "" {
-			t.Fatalf("error = %q, want none", errText)
+		if outcome != "success" {
+			t.Fatalf("outcome = %q, want success", outcome)
 		}
 		assertLogOmitsSecrets(t, logs, apiKey)
 	})
@@ -1744,12 +1744,12 @@ func TestClientRequestLog(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), body) {
 			t.Fatalf("error = %v, want the response body", err)
 		}
-		method, path, status, errText := oneRequestLog(t, logs)
+		method, path, status, outcome := oneRequestLog(t, logs)
 		if method != http.MethodGet || path != "/v1/printers" || status != http.StatusUnauthorized {
 			t.Fatalf("log = %s %s status %d, want GET /v1/printers 401", method, path, status)
 		}
-		if errText != "" || strings.Contains(logText(logs), body) {
-			t.Fatalf("log included the response body: %s", logText(logs))
+		if outcome != "http_error" || strings.Contains(logText(logs), body) {
+			t.Fatalf("wrong outcome or exposed response body: %s", logText(logs))
 		}
 		assertLogOmitsSecrets(t, logs, apiKey)
 	})
@@ -1765,15 +1765,15 @@ func TestClientRequestLog(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected a transport error")
 		}
-		_, _, status, errText := oneRequestLog(t, logs)
-		if status != 0 || errText == "" {
-			t.Fatalf("status = %d, error = %q, want status 0 and an error", status, errText)
+		_, _, status, outcome := oneRequestLog(t, logs)
+		if status != 0 || outcome != "transport_error" {
+			t.Fatalf("status = %d, error = %q, want status 0 and an error", status, outcome)
 		}
 		assertLogOmitsSecrets(t, logs, apiKey)
 	})
 }
 
-func oneRequestLog(t *testing.T, logs *logCapture) (method, path string, status int64, errText string) {
+func oneRequestLog(t *testing.T, logs *logCapture) (method, path string, status int64, outcome string) {
 	t.Helper()
 	logs.mu.Lock()
 	defer logs.mu.Unlock()
@@ -1797,15 +1797,15 @@ func oneRequestLog(t *testing.T, logs *logCapture) (method, path string, status 
 		case "duration":
 			duration = attr.Value.Duration()
 			sawDuration = true
-		case "error":
-			errText = attr.Value.String()
+		case "outcome":
+			outcome = attr.Value.String()
 		}
 		return true
 	})
 	if !sawDuration || duration < 0 {
 		t.Fatalf("duration = %s, present %v, want a duration", duration, sawDuration)
 	}
-	return method, path, status, errText
+	return method, path, status, outcome
 }
 
 func logText(logs *logCapture) string {
@@ -1829,5 +1829,44 @@ func assertLogOmitsSecrets(t *testing.T, logs *logCapture, apiKey string) {
 	t.Helper()
 	if text := logText(logs); strings.Contains(text, apiKey) {
 		t.Fatalf("log contains the API key: %s", text)
+	}
+}
+
+func TestRequestMetricsPerAttempt(t *testing.T) {
+	logs := captureLogs(t)
+	srv, client := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Query().Has("offset"):
+			writeJSON(t, w, []printago.PrintJob{})
+		case r.URL.Path == "/v1/print-jobs":
+			writeJSON(t, w, make([]printago.PrintJob, 200))
+		case r.Method == "PATCH":
+			w.WriteHeader(503)
+		default:
+			_, _ = w.Write([]byte("invalid"))
+		}
+	}))
+	ctx := t.Context()
+	if _, err := client.GetPrintJobs(printago.WithRetry(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetPartMaterialAssignments(ctx, "private-part"); err == nil {
+		t.Fatal("expected decode failure")
+	}
+	if err := client.UpdatePrinterTags(ctx, "private-printer", []string{"private-tag"}); err == nil {
+		t.Fatal("expected API failure")
+	}
+	srv.Close()
+	if _, err := client.GetPrintJob(ctx, "private-job"); err == nil {
+		t.Fatal("expected transport failure")
+	}
+	got := logText(logs)
+	for _, want := range []string{"path=/v1/printers/{id}", "path=/v1/print-jobs/{id}", "path=/v1/part-material-assignments ", "outcome=http_error", "outcome=decode_error", "outcome=transport_error", "page=true", "retry=true"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in %s", want, got)
+		}
+	}
+	if strings.Count(got, "printago: request") != 5 || strings.Count(got, "outcome=success") != 2 || strings.Contains(got, "private") || strings.Contains(got, "?") {
+		t.Fatalf("unsafe or missing log: %s", got)
 	}
 }
