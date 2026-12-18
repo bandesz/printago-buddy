@@ -2,9 +2,12 @@ package web
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"html/template"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +28,7 @@ type liveSnapshotData struct {
 // Count is how many identical copies this row stands for. AssignedLines lists
 // each assigned copy. A single line is the cell text. Several lines are a list.
 type queueJobRowData struct {
+	Presentation  jobPresentation
 	Job           printago.PrintJob
 	Count         int
 	JobMaterials  []JobMaterial
@@ -49,9 +53,97 @@ type queuedJob struct {
 	data    queueJobRowData
 }
 
+type presentation struct {
+	printers        []printago.Printer
+	slots           []printago.PrinterSlot
+	pending, active []printago.PrintJob
+	materials       map[string]printago.Material
+	variants        map[string]printago.MaterialVariant
+	assignments     partLookup
+	plan            *smartqueue.Plan
+	next            map[string]printago.PrintJob
+	observed        uint64
+}
+
+type jobPresentation struct {
+	ID, Name, Thumbnail string
+	Priority, Order     int
+	Plates              []string
+	Materials           []JobMaterial
+}
+
+func (p *presentation) job(job printago.PrintJob, rows []printago.PartMaterialAssignment) jobPresentation {
+	_, order := assignedTarget(p.plan, job.ID)
+	return jobPresentation{ID: job.ID, Name: panelJobName(&job), Thumbnail: job.PreviewURI(), Priority: job.Priority, Order: order,
+		Plates: smartqueue.RequiredPlates(job.RequiredPrinterTags), Materials: JobFilaments(job, rows, p.variants, p.materials)}
+}
+
+// Capture one store revision for both pages. Plain REST clients retain the
+// ordered reads and error handling of the individual page builders.
+func (s *Server) presentation() *presentation {
+	source, ok := s.client.(interface{ Snapshot() printago.Snapshot })
+	if !ok {
+		return nil
+	}
+	observed := s.readyGen.Load()
+	snap := source.Snapshot()
+	printers := slices.Collect(maps.Values(snap.Printers))
+	sortPrinters(printers)
+	parts := make(map[string][]printago.PartMaterialAssignment)
+	for _, row := range slices.SortedFunc(maps.Values(snap.Assignments), func(a, b printago.PartMaterialAssignment) int { return cmp.Compare(a.ID, b.ID) }) {
+		parts[row.PartID] = append(parts[row.PartID], row)
+	}
+	lookup := func(job printago.PrintJob) []printago.PartMaterialAssignment {
+		if job.PartID == nil {
+			return nil
+		}
+		return parts[*job.PartID]
+	}
+	var plan *smartqueue.Plan
+	var next map[string]printago.PrintJob
+	if published := s.currentPlan(); published != nil {
+		plan = &smartqueue.Plan{Enabled: published.Enabled, Err: published.Err, Revision: published.Revision}
+		if published.Revision == snap.Revision {
+			plan.Rows = maps.Clone(published.Rows)
+			next = NextJobs(printers, snap.Pending, snap.Active, plan, snap.LowPriority)
+			for id, row := range plan.Rows {
+				if row.Status != smartqueue.StatusAssigned {
+					continue
+				}
+				if job, ok := next[row.PrinterID]; !ok || job.ID != id {
+					delete(plan.Rows, id)
+					continue
+				}
+				row.PrinterName = snap.Printers[row.PrinterID].Name
+				plan.Rows[id] = row
+			}
+		}
+	}
+	return &presentation{observed: observed, printers: printers, slots: slices.Collect(maps.Values(snap.Slots)), pending: snap.Pending, active: snap.Active,
+		materials: snap.Materials, variants: snap.Variants, assignments: lookup, plan: plan, next: next}
+}
+
+func (p *presentation) indexMaterials(materials []printago.Material, variants []printago.MaterialVariant) {
+	p.materials = make(map[string]printago.Material, len(materials))
+	for _, m := range materials {
+		p.materials[m.ID] = m
+	}
+	p.variants = make(map[string]printago.MaterialVariant, len(variants))
+	for _, v := range variants {
+		p.variants[v.ID] = v
+	}
+}
+
 // BuildQueueView reads the queue and returns the live fragment.
 // A load error keeps previous rows when previous is non-nil.
 func (s *Server) BuildQueueView(ctx context.Context, previous *QueueView) *QueueView {
+	return s.buildQueueView(ctx, previous, s.presentation())
+}
+
+func (s *Server) buildQueueView(ctx context.Context, previous *QueueView, p *presentation) *QueueView {
+	if p != nil {
+		return s.queueSuccess(p)
+	}
 	jobs, err := s.client.GetPrintJobs(ctx)
 	if err != nil {
 		slog.Error("web: failed to fetch print jobs", "error", err)
@@ -82,12 +174,9 @@ func (s *Server) BuildQueueView(ctx context.Context, previous *QueueView) *Queue
 		return s.queueLoadError(previous, "Failed to load material variants: "+err.Error())
 	}
 
-	assignments := s.partLookup(ctx)
-	plan := s.currentPlan()
-	view := s.queueSuccess(jobs, printers, slots, materials, variants, assignments, plan)
-	view.NextPrinter = NextPrinterAvailable(printers, nil, s.printerStatMap())
-	view.NextPrinterKnown = true
-	return view
+	p = &presentation{pending: jobs, printers: printers, slots: slots, assignments: s.partLookup(ctx), plan: s.currentPlan()}
+	p.indexMaterials(materials, variants)
+	return s.queueSuccess(p)
 }
 
 func (s *Server) queueLoadError(previous *QueueView, banner string) *QueueView {
@@ -107,47 +196,37 @@ func (s *Server) queueLoadError(previous *QueueView, banner string) *QueueView {
 	}, rows)
 }
 
-func (s *Server) queueSuccess(
-	jobs []printago.PrintJob,
-	printers []printago.Printer,
-	slots []printago.PrinterSlot,
-	materials []printago.Material,
-	variants []printago.MaterialVariant,
-	assignments partLookup,
-	plan *smartqueue.Plan,
-) *QueueView {
+func (s *Server) queueSuccess(p *presentation) *QueueView {
+	plan, jobs := p.plan, p.pending
 	smartOn := plan != nil && plan.Enabled
 	var banner string
 	if plan != nil {
 		banner = plan.Err
 	}
 
-	slotsByPrinter := groupSlotsByPrinter(slots)
-	materialsByID := make(map[string]printago.Material, len(materials))
-	for _, material := range materials {
-		materialsByID[material.ID] = material
-	}
-	variantsByID := make(map[string]printago.MaterialVariant, len(variants))
-	for _, variant := range variants {
-		variantsByID[variant.ID] = variant
-	}
-
+	slotsByPrinter := groupSlotsByPrinter(p.slots)
 	pending := make([]queuedJob, 0, len(jobs))
 	for _, job := range jobs {
 		section := "normal"
 		if job.Priority == 1000 {
 			section = "low"
 		}
-		jobAssignments := assignments(job)
-		name, order := assignedTarget(plan, job.ID)
+		jobAssignments := p.assignments(job)
+		presented := p.job(job, jobAssignments)
+		var ranked []PrinterCandidate
+		if !smartOn {
+			ranked = RankJobPrinters(job, jobAssignments, p.printers, slotsByPrinter, p.variants, p.materials)
+		}
+		name, _ := assignedTarget(plan, job.ID)
 		pending = append(pending, queuedJob{
 			section: section,
-			order:   order,
+			order:   presented.Order,
 			name:    name,
 			data: queueJobRowData{
 				Job:          job,
-				JobMaterials: JobFilaments(job, jobAssignments, variantsByID, materialsByID),
-				Printers:     RankJobPrinters(job, jobAssignments, printers, slotsByPrinter, variantsByID, materialsByID),
+				Presentation: presented,
+				JobMaterials: presented.Materials,
+				Printers:     ranked,
 				Assignment:   assignmentLabel(plan, job.ID),
 				SmartQueueOn: smartOn,
 			},
@@ -173,13 +252,16 @@ func (s *Server) queueSuccess(
 	rows = append(rows, normalRows...)
 	rows = append(rows, lowRows...)
 
-	return s.finishView(liveSnapshotData{
+	view := s.finishView(liveSnapshotData{
 		Banner:       banner,
 		SmartQueueOn: smartOn,
 		ShowTable:    len(rows) > 0,
 		NormalRows:   normal,
 		LowRows:      low,
 	}, rows)
+	view.NextPrinter = NextPrinterAvailable(p.printers, p.active, s.printerStatMap())
+	view.NextPrinterKnown = true
+	return view
 }
 
 func (s *Server) finishView(data liveSnapshotData, rows []QueueRow) *QueueView {

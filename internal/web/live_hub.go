@@ -123,7 +123,8 @@ func (h *Hub) Refresh(ctx context.Context) {
 	previous := h.view
 	h.mu.Unlock()
 
-	next := h.server.BuildQueueView(ctx, previous)
+	p := h.server.presentation()
+	next := h.server.buildQueueView(ctx, previous, p)
 	queueOK := ctx.Err() == nil
 
 	var nextPrinters *printersLiveView
@@ -131,7 +132,7 @@ func (h *Hub) Refresh(ctx context.Context) {
 	printersBadgeKnown := false
 	printersOK := false
 	if ctx.Err() == nil {
-		built := h.server.BuildPrintersView(ctx)
+		built := h.server.buildPrintersView(ctx, p)
 		if built.commit {
 			nextPrinters = parsePrintersLive(built.HTML)
 			printersOK = true

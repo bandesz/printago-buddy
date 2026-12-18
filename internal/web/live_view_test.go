@@ -994,3 +994,37 @@ func TestAssignmentArrivalRefreshesBothViews(t *testing.T) {
 	}
 	check(true)
 }
+
+func TestSharedPresentationRevision(t *testing.T) {
+	api := richViewClient()
+	api.jobs = api.jobs[1:2]
+	api.jobs[0].Status = "pending"
+	api.printers[1].IsOnline = true
+	store := &trafficStore{Store: printago.NewStore(api)}
+	store.Connected(t.Context())
+	plan := &smartqueue.Plan{Enabled: true, Revision: store.Store.Snapshot().Revision, Rows: map[string]smartqueue.Row{
+		"normal-b": {Status: smartqueue.StatusAssigned, PrinterID: "p-alpha", PrinterName: "Old name", Order: 7},
+	}}
+	srv := newSwitchServer(t, store, &stubScheduler{plan: plan})
+	hub := NewHub(srv)
+	for _, current := range []bool{true, false} {
+		if !current {
+			plan.Revision--
+		}
+		store.calls = 0
+		hub.Refresh(t.Context())
+		if store.calls != 1 {
+			t.Errorf("live refresh read %d snapshots", store.calls)
+		}
+		for page, html := range map[string]string{
+			"queue":         srv.BuildQueueView(t.Context(), nil).SnapshotHTML,
+			"live queue":    hub.view.SnapshotHTML,
+			"printers":      srv.BuildPrintersView(t.Context()).HTML,
+			"live printers": hub.printers.HTML,
+		} {
+			if strings.Contains(html, "Old name") || strings.Contains(html, `id="assignment-order-`) != current || current && (!strings.Contains(html, "Alpha") || !strings.Contains(html, ">7</span>")) {
+				t.Errorf("%s wrong assignment for current=%v", page, current)
+			}
+		}
+	}
+}

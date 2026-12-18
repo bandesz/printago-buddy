@@ -35,6 +35,8 @@ type printersLiveData struct {
 // printerCard is one floor block. running, ready, error, unmatched, and offline
 // render their blocks. Any other status renders the name only.
 type printerCard struct {
+	Presentation    jobPresentation
+	SmartQueueOn    bool
 	ID              string
 	Name            string
 	Status          string
@@ -429,6 +431,13 @@ func redirectPrinters(w http.ResponseWriter, r *http.Request, errorText string) 
 // before the latest successful confirm does not either. The ready-post refresh
 // keeps reading after its caller is canceled once that read saw the posted confirm.
 func (s *Server) BuildPrintersView(ctx context.Context) printersView {
+	return s.buildPrintersView(ctx, s.presentation())
+}
+
+func (s *Server) buildPrintersView(ctx context.Context, p *presentation) printersView {
+	if p != nil {
+		return s.printersSuccess(ctx, p)
+	}
 	observed := s.readyGen.Load()
 	printers, err := s.client.GetPrinters(ctx)
 	if err != nil {
@@ -471,35 +480,28 @@ func (s *Server) BuildPrintersView(ctx context.Context) printersView {
 	}
 
 	sortPrinters(printers)
+	p = &presentation{observed: observed, pending: pending, active: active, printers: printers, plan: s.currentPlan(), assignments: s.partLookup(ctx)}
+	p.next = NextJobs(printers, pending, active, p.plan, printago.ProcessLowPriority(s.client))
+	p.indexMaterials(materials, variants)
+	return s.printersSuccess(ctx, p)
+}
 
-	materialsByID := make(map[string]printago.Material, len(materials))
-	for _, material := range materials {
-		materialsByID[material.ID] = material
-	}
-	variantsByID := make(map[string]printago.MaterialVariant, len(variants))
-	for _, variant := range variants {
-		variantsByID[variant.ID] = variant
-	}
-
-	plan := s.currentPlan()
+func (s *Server) printersSuccess(ctx context.Context, p *presentation) printersView {
+	observed := p.observed
+	detached := s.readyPostCurrent(ctx, observed)
+	printers, active, plan := p.printers, p.active, p.plan
 	banner := ""
 	if plan != nil {
 		banner = plan.Err
 	}
-	nextByPrinter := NextJobs(printers, pending, active, plan, printago.ProcessLowPriority(s.client))
 
-	assignments := s.partLookup(ctx)
 	cards := make([]printerCard, 0, len(printers))
 	for _, printer := range printers {
 		var next *printago.PrintJob
-		order := 0
-		if job, ok := nextByPrinter[printer.ID]; ok {
+		if job, ok := p.next[printer.ID]; ok {
 			next = &job
-			if plan != nil {
-				order = plan.Rows[job.ID].Order
-			}
 		}
-		cards = append(cards, s.printerCard(assignments, printer, active, next, order, variantsByID, materialsByID))
+		cards = append(cards, s.printerCard(p, printer, next))
 	}
 	view := s.renderPrinterCards(banner, cards)
 	view.NextPrinter = NextPrinterAvailable(printers, active, s.printerStatMap())
@@ -647,18 +649,10 @@ func degradedPrinterCards(printers []printago.Printer) []printerCard {
 	return cards
 }
 
-func (s *Server) printerCard(
-	assignments partLookup,
-	printer printago.Printer,
-	active []printago.PrintJob,
-	next *printago.PrintJob,
-	order int,
-	variantsByID map[string]printago.MaterialVariant,
-	materialsByID map[string]printago.Material,
-) printerCard {
-	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady}
+func (s *Server) printerCard(p *presentation, printer printago.Printer, next *printago.PrintJob) printerCard {
+	card := printerCard{ID: printer.ID, Name: printer.Name, ReadyChecked: printer.ConfirmedReady, SmartQueueOn: p.plan != nil && p.plan.Enabled}
 	card.Temps = s.heaterLines(printer.ID)
-	current := CurrentJob(printer, active)
+	current := CurrentJob(printer, p.active)
 	card.Status = Classify(printer.IsOnline, current, next)
 	stat := s.printerStat(printer.ID)
 	activity := ""
@@ -681,24 +675,23 @@ func (s *Server) printerCard(
 		card.JobName = localJobName(stat.TaskName)
 		card.ShowPlaceholder = true
 		card.Progress, card.TimeLeft = runningProgress(stat)
-	case card.Status == "running":
-		card.JobID = current.ID
-		card.JobName = panelJobName(current)
-		card.ShowPlaceholder = true
-		card.Thumbnail = current.PreviewURI()
-		card.Materials = JobFilaments(*current, assignments(*current), variantsByID, materialsByID)
-		card.Progress, card.TimeLeft = runningProgress(s.printStat(printer.ID, current.ID))
-	case card.Status == "error":
-		card.JobID = current.ID
-		card.JobName = panelJobName(current)
-		card.Thumbnail = current.PreviewURI()
-		card.Materials = JobFilaments(*current, assignments(*current), variantsByID, materialsByID)
-		card.Overlay = ErrorOverlay(current)
-	case card.Status == "ready":
-		card.Order = order
-		card.JobName = panelJobName(next)
-		card.Thumbnail = next.PreviewURI()
-		card.Materials = JobFilaments(*next, assignments(*next), variantsByID, materialsByID)
+	case card.Status == "running", card.Status == "error", card.Status == "ready":
+		job := current
+		if card.Status == "ready" {
+			job = next
+		} else {
+			card.JobID = current.ID
+		}
+		data := p.job(*job, p.assignments(*job))
+		card.Presentation = data
+		card.JobName, card.Thumbnail, card.Materials, card.Order = data.Name, data.Thumbnail, data.Materials, data.Order
+		switch card.Status {
+		case "running":
+			card.ShowPlaceholder = true
+			card.Progress, card.TimeLeft = runningProgress(s.printStat(printer.ID, current.ID))
+		case "error":
+			card.Overlay = ErrorOverlay(current)
+		}
 	}
 	return card
 }
