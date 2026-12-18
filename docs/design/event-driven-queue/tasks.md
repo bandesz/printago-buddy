@@ -83,10 +83,12 @@ Verify with `go test -race -count=1 ./internal/web`. Exercise initial HTTP, WebS
 
 Batch in progress. Baseline bc7608c309664dd3c66a5511277b0c31b7155c73
 
-- [ ] **6.1 Prove the request budget.** After warm-up simulate (0, 60 minutes] with one page per status, stable healthy data, no missing IDs, no tag failures, no manual actions and no retries. Expect 60 settings GETs, 12 pending GETs, 12 active-status GETs, two printer GETs and two slot GETs. That is 88 GETs excluding any independently due six-hour refresh. Expect 12 matching POSTs for a stable eligible queue or zero for an empty queue. Repeat in both modes. Page opens and extra viewers must add zero Printago calls. Test pagination, troubleshooting, failures and reconnect separately.
-  - In progress. Baseline bc7608c309664dd3c66a5511277b0c31b7155c73
-- [ ] **6.2 Replay real sequences with fixtures.** Exercise F1–F8 through the wired system. Include a 100-job burst, broker loss mid-write, failed subscription, partial snapshot, recovery, disable cleanup and restart with legacy state. Confirm no duplicate dispatch or stale publication. Compare request counts and matching benchmarks with the baseline.
+- [x] **6.1 Prove the request budget.** After warm-up simulate (0, 60 minutes] with one page per status, stable healthy data, no missing IDs, no tag failures, no manual actions and no retries. Expect 60 settings GETs, 12 pending GETs, 12 active-status GETs, two printer GETs and two slot GETs. That is 88 GETs excluding any independently due six-hour refresh. Expect 12 matching POSTs for a stable eligible queue or zero for an empty queue. Repeat in both modes. Page opens and extra viewers must add zero Printago calls. Test pagination, troubleshooting, failures and reconnect separately.
+  - Done. Baseline bc7608c309664dd3c66a5511277b0c31b7155c73. Approved d4200dc9b9c319edc9ddaaaab85eff56f4ab59e2
+- [x] **6.2 Replay real sequences with fixtures.** Exercise F1–F8 through the wired system. Include a 100-job burst, broker loss mid-write, failed subscription, partial snapshot, recovery, disable cleanup and restart with legacy state. Confirm no duplicate dispatch or stale publication. Compare request counts and matching benchmarks with the baseline.
+  - Done. Baseline d4200dc9b9c319edc9ddaaaab85eff56f4ab59e2. Approved 95551a6d3b1931aea4f3640d2bf137666a15da29
 - [ ] **6.3 Document and release.** Update README, AGENTS.md, configuration examples and design catalogue. Document intervals, permissions, retired settings, outage behavior and migration. Mark prior design sections superseded. Verify the build, tests, race detector, vet and lint. Validate in preview with a test store before enabling automatic writes. Keep a state backup and verify actual Printago settings and reservations before any rollback.
+  - In progress. Baseline 95551a6d3b1931aea4f3640d2bf137666a15da29
 
 Final checks
 
@@ -113,3 +115,25 @@ Each numbered item defines acceptance. Apply its batch Verify commands to each t
 | 5.1–5.4 | web files named above plus live_diff.go, server.go, main and realtime stats, F1/F3–F7. Scheduler publishes numbered pairs, queue and printer HTTP and live builders consume the same revision or omit stale pairs |
 | 6.1–6.2 | cmd/printago-buddy and internal integration tests and testdata, F1–F8 |
 | 6.3 | README, AGENTS.md, mise.toml and docs/design, F1–F8. Live preview, backups, remote checks and deployment remain operator steps |
+
+## Fixture comparison
+
+Isolated copies of eafc993 and d4200dc ran the same BuildPlan workload with Go 1.27.4 on an Apple M5 Pro. All jobs were eligible with equal ages and priority, one group, no plate requirement and 20 printers including 10 with plate tags. The 300 ms benchmark target yielded a single iteration for the two largest baseline cases. These local measurements exclude network time.
+
+| Jobs | Baseline ms/plan | New ms/plan |
+|---|---:|---:|
+| 100 | 1.325 | 0.299 |
+| 500 | 107.550 | 0.849 |
+| 1,000 | 832.392 | 1.735 |
+| 5,000 | 109645.195 | 8.929 |
+
+The equivalent preview fixture with complete jobs, one view per phase, four explicit idle passes and a pending refresh had zero writes throughout.
+
+| Phase | Baseline GETs / matches | New GETs / matches |
+|---|---:|---:|
+| Cold | 11 / 1 | 10 / 1 |
+| Idle | 5 / 4 | 1 / 0 |
+| 100 inserts | 2 / 1 | 0 / 1 |
+| Reconnect | 11 / 1 | 10 / 1 |
+
+TestHourlyRequestBudget separately verifies the production timers. Each of four simulated hours had 88 GETs. Eligible queues had 12 matching calls and empty queues had zero in either mode. TestLiveViewerTraffic checks six simultaneous sockets.
