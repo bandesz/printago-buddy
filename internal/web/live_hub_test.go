@@ -306,6 +306,7 @@ func TestPrintersLiveUpsertAndRemove(t *testing.T) {
 			livePrinter("alpha", "Alpha", false),
 		}}
 		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetPrinterStats(idleStats("alpha"))
 		frames := dialLivePageRaw(t, fx, "printers")
 		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
 
@@ -512,8 +513,12 @@ func TestLiveNextPrinter(t *testing.T) {
 	})
 	printerFrames := dialLivePageRaw(t, fx, "printers")
 	queueFrames := dialLivePageRaw(t, fx, "queue")
-	awaitRawFrames(t, printerFrames)
-	awaitRawFrames(t, queueFrames)
+	for _, frames := range []<-chan string{printerFrames, queueFrames} {
+		opening := awaitRawFrames(t, frames)
+		if len(opening) == 0 || !strings.Contains(opening[0], `"nextPrinter":"next printer available in\n10 minutes"`) {
+			t.Fatal("missing opening availability")
+		}
+	}
 
 	minutes = 4
 	fx.hub.Refresh(context.Background())
@@ -627,6 +632,7 @@ func TestPrintersLiveDataStatus(t *testing.T) {
 	t.Run("article and text", func(t *testing.T) {
 		api := &viewClient{printers: []printago.Printer{livePrinter("alpha", "Alpha", false)}}
 		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetPrinterStats(idleStats("alpha"))
 		text := ""
 		fx.hub.server.SetDataStatus(func() string { return text })
 		_, frames := fx.dialPage(t, "printers")
@@ -1319,6 +1325,7 @@ func TestPrintersLiveLoadErrorThenRecovery(t *testing.T) {
 		)
 		api.jobsErr = errors.New("disk full")
 		fx := newLiveFixture(t, api, nil)
+		fx.hub.server.SetPrinterStats(idleStats("p-idle"))
 		_, frames := fx.dialPage(t, "printers")
 
 		msg := awaitLive(t, frames)
@@ -2586,4 +2593,45 @@ func pauseNextLiveWrite(t *testing.T, hub *Hub) (<-chan struct{}, func()) {
 		release()
 	})
 	return entered, release
+}
+
+func idleStats(id string) func() map[string]realtime.PrinterStat {
+	return func() map[string]realtime.PrinterStat { return map[string]realtime.PrinterStat{id: {State: "IDLE"}} }
+}
+
+func TestSharedAutomationHealth(t *testing.T) {
+	ctx := t.Context()
+	api := &viewClient{}
+	store := printago.NewStore(api)
+	srv := newSwitchServer(t, store, &stubScheduler{})
+	hub := NewHub(srv)
+	fx := &liveFixture{hub: hub, srv: newLiveHTTP(t, srv)}
+	go hub.Start(ctx)
+	checkHTTP := func(text string) {
+		assertDataStatus(t, renderQueue(t, srv), text)
+		assertPrintersStatus(t, renderPrinters(t, srv), text)
+	}
+	checkHTTP("Synchronizing data")
+	store.Connected(ctx)
+	q := dialLivePageRaw(t, fx, "queue")
+	p := dialLivePageRaw(t, fx, "printers")
+	for _, frames := range []<-chan string{p, q} {
+		assertOpeningStatus(t, awaitRawFrames(t, frames), `{"type":"data-status","text":""}`)
+	}
+	check := func(text string) {
+		checkHTTP(text)
+		for _, frames := range []<-chan string{p, q} {
+			if got := awaitRawFrames(t, frames); !rawFrameHas(got, `{"type":"data-status","text":"`+text+`"}`) {
+				t.Fatalf("missing %q in %v", text, got)
+			}
+		}
+	}
+	store.ConnectionLost()
+	check("Connection lost · Automation paused")
+	api.jobsErr = errors.New("unavailable")
+	store.ConnectedAfterDrain(ctx, func() { check("Synchronizing data") })
+	check("Incomplete data · Automation paused")
+	api.jobsErr = nil
+	store.ConnectedAfterDrain(ctx, func() { check("Synchronizing data") })
+	check("")
 }

@@ -86,7 +86,12 @@ func NewServer(client printago.ClientInterface, scheduler *smartqueue.Scheduler,
 	if scheduler != nil {
 		stored = scheduler
 	}
+	var status func() string
+	if source, ok := client.(interface{ AutomationStatusText() string }); ok {
+		status = source.AutomationStatusText
+	}
 	return &Server{
+		dataStatus:   status,
 		client:       client,
 		scheduler:    stored,
 		port:         port,

@@ -120,6 +120,22 @@ func (s *Store) publish(change Change) {
 	}
 }
 
+// AutomationStatusText follows the queue gate, independent of optional display reads.
+func (s *Store) AutomationStatusText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.outage != nil || (s.connection != nil && s.connection.Err() != nil):
+		return "Connection lost · Automation paused"
+	case s.paused || s.draining || s.connection == nil:
+		return "Synchronizing data"
+	case !s.readyLocked(QueueAutomation):
+		return "Incomplete data · Automation paused"
+	default:
+		return ""
+	}
+}
+
 func (s *Store) readyLocked(kind AutomationKind) bool {
 	if s.paused || s.draining || !s.queueReady || s.connection == nil || s.connection.Err() != nil {
 		return false

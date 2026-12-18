@@ -191,13 +191,23 @@ func TestNextPrinterAvailable(t *testing.T) {
 		want     string
 	}{
 		{
+			name:     "unknown activity",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
+			stats:    map[string]realtime.PrinterStat{"p1": {State: "UNKNOWN"}},
+		},
+		{
+			name:     "expired countdown",
+			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
+			stats:    map[string]realtime.PrinterStat{"p1": {State: "RUNNING", PrintMinutesLeft: floatPtr(5), ExpiresAt: "2020-01-01T00:00:00Z"}},
+		},
+		{
 			name: "no printers",
 			want: "",
 		},
 		{
-			name:     "turned on and idle",
+			name:     "online without telemetry",
 			printers: []printago.Printer{{ID: "p1", IsOnline: true}},
-			want:     "next printer available in\n0 minutes",
+			want:     "",
 		},
 		{
 			name: "turned off printer is ignored",
@@ -216,7 +226,8 @@ func TestNextPrinterAvailable(t *testing.T) {
 				{ID: "off", IsOnline: false, PrintingJobID: &jobID},
 				{ID: "idle", IsOnline: true},
 			},
-			want: "next printer available in\n0 minutes",
+			stats: map[string]realtime.PrinterStat{"idle": {State: "IDLE"}},
+			want:  "next printer available in\n0 minutes",
 		},
 		{
 			name:     "whole minutes",
@@ -278,7 +289,8 @@ func TestNextPrinterAvailable(t *testing.T) {
 			},
 			active: []printago.PrintJob{printing},
 			stats: map[string]realtime.PrinterStat{
-				"p1": {PrintJobID: jobID, PrintMinutesLeft: floatPtr(5), State: "RUNNING"},
+				"idle": {State: "idle"},
+				"p1":   {PrintJobID: jobID, PrintMinutesLeft: floatPtr(5), State: "RUNNING"},
 			},
 			want: "next printer available in\n0 minutes",
 		},
@@ -308,10 +320,10 @@ func TestNextPrinterAvailable(t *testing.T) {
 			want: "",
 		},
 		{
-			name:     "a failed job leaves the printer available",
+			name:     "a failed job cannot establish idle",
 			printers: []printago.Printer{{ID: "p1", IsOnline: true, PrintingJobID: &jobID}},
 			active:   []printago.PrintJob{failed},
-			want:     "next printer available in\n0 minutes",
+			want:     "",
 		},
 		{
 			name:     "a paused job does not hold an idle printer",
@@ -348,7 +360,8 @@ func TestNextPrinterAvailable(t *testing.T) {
 			},
 			active: []printago.PrintJob{printing},
 			stats: map[string]realtime.PrinterStat{
-				"p1": {PrintJobID: jobID, State: "RUNNING"},
+				"idle": {State: "idle"},
+				"p1":   {PrintJobID: jobID, State: "RUNNING"},
 			},
 			want: "next printer available in\n0 minutes",
 		},

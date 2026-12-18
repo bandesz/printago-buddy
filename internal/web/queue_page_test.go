@@ -32,6 +32,7 @@ func TestQueuePageNextPrinter(t *testing.T) {
 	t.Run("idle printer", func(t *testing.T) {
 		api := &recordingClient{printers: []printago.Printer{{ID: "p1", Name: "Alpha", IsOnline: true}}}
 		srv, _ := newQueuePage(t, api)
+		srv.SetPrinterStats(idleStats("p1"))
 		page := renderQueue(t, srv)
 		assertNextPrinter(t, page, "next printer available in\n0 minutes")
 		if strings.Contains(outerElementByID(t, page, "queue-live"), `id="next-printer"`) {

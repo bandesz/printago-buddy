@@ -9,15 +9,7 @@ import (
 	"github.com/bandesz/printago-buddy/internal/realtime"
 )
 
-// NextPrinterAvailable is the sidebar badge for the soonest turned-on printer.
-// A printer with IsOnline false is ignored. Availability uses the printer's own
-// status: RUNNING or PRINTING counts down from that printer's remaining minutes,
-// PAUSE or PAUSED is skipped, and every other status is free now (0 minutes).
-// The active jobs are ignored, including a failed job. Fractions round up.
-// Zero or negative remaining time while the printer is still printing is 1
-// minute. A printing printer with no usable remaining time is skipped. The
-// result is empty when no turned-on printer is free or has a known remaining
-// time. The phrase always says "minutes", with a line break after "in".
+// NextPrinterAvailable uses only confirmed idle or a live printer countdown.
 func NextPrinterAvailable(printers []printago.Printer, active []printago.PrintJob, stats map[string]realtime.PrinterStat) string {
 	best := 0
 	found := false
@@ -41,13 +33,14 @@ func NextPrinterAvailable(printers []printago.Printer, active []printago.PrintJo
 }
 
 func printerWait(stat realtime.PrinterStat) (int, bool) {
-	switch PrinterActivity(stat.State) {
-	case "paused":
+	if stat.Offline() || stat.Expired() {
 		return 0, false
+	}
+	switch PrinterActivity(stat.State) {
 	case "printing":
 		return countdownMinutes(stat)
 	default:
-		return 0, true
+		return 0, strings.EqualFold(strings.TrimSpace(stat.State), "idle")
 	}
 }
 

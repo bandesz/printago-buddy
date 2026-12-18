@@ -126,6 +126,7 @@ type PrinterStat struct {
 	PrinterID        string
 	State            string
 	IsOnline         bool
+	onlineKnown      bool
 	ReceivedAt       string
 	ExpiresAt        string
 	PrintJobID       string
@@ -146,6 +147,8 @@ type Session struct {
 
 	mu                 sync.Mutex
 	stats              map[string]PrinterStat
+	sequences          map[string]uint64
+	expiry             map[string]*time.Timer
 	store              Store
 	connectRetry       time.Duration
 	progressNotify     func()
@@ -194,11 +197,30 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	s.mu.Lock()
 	if s.stats == nil {
 		s.stats = make(map[string]PrinterStat)
+		s.sequences = make(map[string]uint64)
+		s.expiry = make(map[string]*time.Timer)
 	}
 	prev, had := s.stats[stat.PrinterID]
-	stat.Sequence = 1
-	if had {
-		stat.Sequence = prev.Sequence + 1
+	id := stat.PrinterID
+	s.sequences[id]++
+	stat.Sequence = s.sequences[id]
+	if timer := s.expiry[id]; timer != nil {
+		timer.Stop()
+		delete(s.expiry, id)
+	}
+	if deadline, err := time.Parse(time.RFC3339Nano, stat.ExpiresAt); err == nil {
+		sequence := stat.Sequence
+		s.expiry[id] = time.AfterFunc(time.Until(deadline), func() {
+			s.mu.Lock()
+			if s.stats[id].Sequence != sequence {
+				s.mu.Unlock()
+				return
+			}
+			delete(s.stats, id)
+			delete(s.expiry, id)
+			s.mu.Unlock()
+			s.schedulePrintProgressNotify()
+		})
 	}
 	s.stats[stat.PrinterID] = stat
 	s.mu.Unlock()
@@ -210,7 +232,27 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	return MessageNone
 }
 
+// Offline distinguishes explicit offline reports from omitted connectivity.
+func (stat PrinterStat) Offline() bool { return stat.onlineKnown && !stat.IsOnline }
+func (stat PrinterStat) Expired() bool {
+	deadline, err := time.Parse(time.RFC3339Nano, stat.ExpiresAt)
+	return err == nil && !time.Now().Before(deadline)
+}
+
+func (s *Session) clearStats() {
+	s.mu.Lock()
+	for _, timer := range s.expiry {
+		timer.Stop()
+	}
+	clear(s.expiry)
+	clear(s.stats)
+	s.mu.Unlock()
+}
+
 func printProgressChanged(had bool, prev, next PrinterStat) bool {
+	if prev.State != next.State || prev.Offline() != next.Offline() {
+		return true
+	}
 	if !had {
 		return next.PrintPercent != nil || next.PrintMinutesLeft != nil || next.PrintJobID != ""
 	}
@@ -322,6 +364,9 @@ func (s *Session) PrinterStats() map[string]PrinterStat {
 	defer s.mu.Unlock()
 	out := make(map[string]PrinterStat, len(s.stats))
 	for id, stat := range s.stats {
+		if stat.Expired() {
+			continue
+		}
 		stat.Raw = bytes.Clone(stat.Raw)
 		stat.PrintPercent = copyFloat(stat.PrintPercent)
 		stat.PrintMinutesLeft = copyFloat(stat.PrintMinutesLeft)
@@ -434,6 +479,7 @@ func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnecti
 	if store != nil {
 		defer store.ConnectionLost()
 	}
+	defer s.clearStats()
 	if !s.subscribe(ctx, client) || ctx.Err() != nil || !client.IsConnectionOpen() {
 		slog.Warn("mqtt: subscription incomplete")
 		cancel()
@@ -542,7 +588,7 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 	var body struct {
 		PrinterID  string `json:"printerId"`
 		State      string `json:"state"`
-		IsOnline   bool   `json:"isOnline"`
+		IsOnline   *bool  `json:"isOnline"`
 		ReceivedAt string `json:"receivedAt"`
 		ExpiresAt  string `json:"expiresAt"`
 		Data       struct {
@@ -563,7 +609,8 @@ func parsePrinterStat(payload []byte) (PrinterStat, bool) {
 	return PrinterStat{
 		PrinterID:        body.PrinterID,
 		State:            body.State,
-		IsOnline:         body.IsOnline,
+		IsOnline:         body.IsOnline != nil && *body.IsOnline,
+		onlineKnown:      body.IsOnline != nil,
 		ReceivedAt:       body.ReceivedAt,
 		ExpiresAt:        body.ExpiresAt,
 		PrintJobID:       body.Data.Print.PrintJobID,

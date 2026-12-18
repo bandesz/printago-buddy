@@ -25,12 +25,13 @@ type QueueRow struct {
 // next-printer frame. The wire object uses type, and html, id, section, before,
 // or text when that frame has them.
 type LiveMessage struct {
-	Type    string `json:"type"`
-	ID      string `json:"id,omitempty"`
-	Section string `json:"section,omitempty"`
-	Before  string `json:"before,omitempty"`
-	HTML    string `json:"html,omitempty"`
-	Text    string `json:"text"`
+	Type        string  `json:"type"`
+	ID          string  `json:"id,omitempty"`
+	Section     string  `json:"section,omitempty"`
+	Before      string  `json:"before,omitempty"`
+	HTML        string  `json:"html,omitempty"`
+	Text        string  `json:"text"`
+	NextPrinter *string `json:"nextPrinter,omitempty"`
 }
 
 // MarshalJSON writes the fields for this frame. An upsert always includes before,
@@ -59,9 +60,10 @@ func (m LiveMessage) MarshalJSON() ([]byte, error) {
 		}{m.Type, m.Text})
 	default:
 		return json.Marshal(struct {
-			Type string `json:"type"`
-			HTML string `json:"html"`
-		}{m.Type, m.HTML})
+			Type        string  `json:"type"`
+			HTML        string  `json:"html"`
+			NextPrinter *string `json:"nextPrinter,omitempty"`
+		}{m.Type, m.HTML, m.NextPrinter})
 	}
 }
 

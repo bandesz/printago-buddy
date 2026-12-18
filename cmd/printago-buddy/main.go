@@ -41,7 +41,6 @@ func main() {
 		slog.Error("failed to create web server", "error", err)
 		os.Exit(1)
 	}
-	webSrv.SetDataStatus(client.DataStatusText)
 	webSrv.SetPrinterStats(session.PrinterStats)
 	hub := web.NewHub(webSrv)
 	session.SetPrintProgressNotify(func() {

@@ -308,6 +308,8 @@ func TestLiveScriptNextPrinter(t *testing.T) {
 	vm := newLiveVM(t, "http:", "buddy.local", "<div id=\"next-printer\">next printer available in\n4 minutes</div>"+liveQueueHTML)
 	jsEqual(t, vm, "nextPrinterText()", "next printer available in\n4 minutes")
 
+	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type:'snapshot',html:'<div id="queue-live"></div>',nextPrinter:''})})`)
+	jsEqual(t, vm, "nextPrinterText()", "")
 	jsRun(t, vm, `sockets[0].onmessage({data: JSON.stringify({type: 'next-printer', text: 'next printer available in\n2 minutes'})})`)
 	jsEqual(t, vm, "nextPrinterText()", "next printer available in\n2 minutes")
 	jsEqual(t, vm, "dataStatusText()", "")

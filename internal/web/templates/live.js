@@ -423,7 +423,10 @@ function liveConnect() {
             return;
         }
         if (!msg || !msg.type) return;
-        if (msg.type === "snapshot") liveApplySnapshot(msg.html);
+        if (msg.type === "snapshot") {
+            liveApplySnapshot(msg.html);
+            if (typeof msg.nextPrinter === "string") liveApplyNextPrinter(msg.nextPrinter);
+        }
         else if (msg.type === "upsert") liveApplyUpsert(msg);
         else if (msg.type === "remove") liveApplyRemove(msg.id);
         else if (msg.type === "data-status") liveApplyDataStatus(msg.text);

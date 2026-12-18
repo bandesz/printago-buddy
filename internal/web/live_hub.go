@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/bandesz/printago-buddy/internal/printago"
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
@@ -215,12 +216,22 @@ func (h *Hub) PlanListener() func(*smartqueue.Plan) {
 	}
 }
 
-// Start reads the queue after plan publishes until ctx is canceled.
+// Health transitions can precede a new plan or any collection change.
 func (h *Hub) Start(ctx context.Context) {
+	var changes <-chan printago.Change
+	if store, ok := h.server.client.(*printago.Store); ok {
+		var unsubscribe func()
+		changes, unsubscribe = store.SubscribeChanges()
+		defer unsubscribe()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case change := <-changes:
+			if change&printago.HealthChanged != 0 {
+				h.Refresh(ctx)
+			}
 		case <-h.wake:
 			h.Refresh(ctx)
 		}
@@ -292,6 +303,11 @@ func (h *Hub) openClient(client *liveConn) ([]*liveConn, time.Duration, time.Dur
 		snap = LiveMessage{Type: "snapshot", HTML: html}
 	} else {
 		snap = snapshotMessage(h.view)
+	}
+	// A browser may have missed the last badge change while disconnected.
+	if h.nextPrinterKnown && h.server.printerStats != nil {
+		badge := h.nextPrinter
+		snap.NextPrinter = &badge
 	}
 	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
 		snap,

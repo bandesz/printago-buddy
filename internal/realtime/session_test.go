@@ -257,7 +257,7 @@ func TestPrinterStatNotifyInterval(t *testing.T) {
 		var calls atomic.Int32
 		s.SetPrintProgressNotify(func() { calls.Add(1) })
 		s.SetStatNotifyInterval(300 * time.Millisecond)
-		first := []byte(`{"printerId":"p1","state":"idle","receivedAt":"t1","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"chamber":"on"}}}`)
+		first := []byte(`{"printerId":"p1","state":"printing","receivedAt":"t1","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"chamber":"on"}}}`)
 		same := []byte(`{"printerId":"p1","state":"printing","receivedAt":"t2","data":{"temps":{"nozzleTemp":200,"bedTemp":50},"lights":{"light_chamber":"on"}}}`)
 		s.ClassifyMessage(topic, first)
 		waitForCalls(t, &calls, 1)
@@ -895,8 +895,17 @@ func TestSessionRun(t *testing.T) {
 		if store.lostCount() != 0 {
 			t.Fatalf("ConnectionLost count = %d before the drop", store.lostCount())
 		}
+		s.ClassifyMessage(printerStatsTopic, printing)
+		waitStat(t, s, "p1", "printing")
 		broker.closeServer()
 		waitLost(t, errCh, store, 1)
+		if len(s.PrinterStats()) != 0 {
+			t.Fatal("prior session stats survived disconnect")
+		}
+		s.ClassifyMessage(printerStatsTopic, printing)
+		if got := s.PrinterStats()["p1"].Sequence; got != 2 {
+			t.Fatalf("sequence after recovery = %d", got)
+		}
 	})
 
 	t.Run("cancel", func(t *testing.T) {
@@ -1575,4 +1584,25 @@ func sameTopics(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+func TestIdleAndExpiryNotify(t *testing.T) {
+	s := testSession()
+	var calls atomic.Int32
+	s.SetPrintProgressNotify(func() { calls.Add(1) })
+	topic := "stores/store-42/printer-stats/p1"
+	s.ClassifyMessage(topic, []byte(`{"printerId":"p1","state":"IDLE"}`))
+	waitForCalls(t, &calls, 1)
+	if calls.Load() != 1 {
+		t.Fatal("missing idle notification")
+	}
+	expiry := time.Now().Add(100 * time.Millisecond).Format(time.RFC3339Nano)
+	s.ClassifyMessage(topic, []byte(`{"printerId":"p1","state":"IDLE","expiresAt":"`+expiry+`"}`))
+	waitForCalls(t, &calls, 2)
+	if calls.Load() != 2 {
+		t.Fatal("missing expiration notification")
+	}
+	if _, ok := s.PrinterStats()["p1"]; ok {
+		t.Fatal("expired stat visible")
+	}
 }

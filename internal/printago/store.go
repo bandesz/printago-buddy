@@ -566,6 +566,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	}
 	s.pauseAutomation()
 	s.connection, s.cancelConnection = context.WithCancel(ctx)
+	s.publish(HealthChanged)
 	ctx = context.WithValue(s.connection, recoveryRequest, true)
 	// Keep recovery schedules until snapshot results replace them. A second
 	// disconnect can discard this snapshot before it commits.
