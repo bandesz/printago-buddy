@@ -3,6 +3,7 @@ package smartqueue_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -61,19 +62,24 @@ func TestPreviewIdleAfterCleanup(t *testing.T) {
 		a.jobs = []printago.PrintJob{holdJob("a", time.Hour)}
 		a.groups = oneGroup("a", []string{"a"}, "p1", true, "")
 	}, func(t *testing.T, a *eventAPI) {
-		if len(a.userTags) != 1 {
-			t.Fatalf("expected initial hold cleanup, got %v", a.calls)
+		snapshot := func() (calls []string, userTags, otherWrites int) {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return slices.Clone(a.calls), len(a.userTags), len(a.tagPatches) + len(a.updates) + len(a.moved) + a.runCalls
 		}
-		initial := len(a.calls)
+		initial, tags, _ := snapshot()
+		if tags != 1 {
+			t.Fatalf("expected initial hold cleanup, got %v", initial)
+		}
 		time.Sleep(5*time.Minute - time.Millisecond)
 		synctest.Wait()
-		if len(a.calls) != initial {
-			t.Fatalf("unexpected idle calls: %v", a.calls[initial:])
+		if calls, _, _ := snapshot(); len(calls) != len(initial) {
+			t.Fatalf("unexpected idle calls: %v", calls[len(initial):])
 		}
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
-		if len(a.calls) == initial || len(a.userTags) != 1 || len(a.tagPatches)+len(a.updates)+len(a.moved)+a.runCalls != 0 {
-			t.Fatalf("expected read-only preview refresh, got %v", a.calls)
+		if calls, tags, writes := snapshot(); len(calls) == len(initial) || tags != 1 || writes != 0 {
+			t.Fatalf("expected read-only preview refresh, got %v", calls)
 		}
 	})
 }
