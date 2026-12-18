@@ -69,6 +69,7 @@ type Store struct {
 	readSequence   uint64
 	repairSequence uint64
 	revision       uint64
+	revisionDone   chan struct{}
 	revisions      map[Change]uint64
 	listeners      map[chan Change]bool
 
@@ -2221,4 +2222,24 @@ func keepAbsentPrintJobFields(job *PrintJob, present map[string]json.RawMessage,
 	if _, ok := present["thumbnailUri"]; !ok {
 		job.ThumbnailURI = prev.ThumbnailURI
 	}
+}
+
+// ReconcileQueueWrites checks the pending tags before retrying a write
+// whose response was lost. An uncertain dispatch also needs occupancy.
+func (s *Store) ReconcileQueueWrites(ctx context.Context, dispatch bool) error {
+	ctx = context.WithValue(ctx, recoveryRequest, true)
+	reads := []func(context.Context){s.RefreshPrintJobs}
+	if dispatch {
+		reads = append(reads, s.RefreshPrinters, s.RefreshActivePrintJobs)
+	}
+	for _, read := range reads {
+		readCtx, cancel := context.WithTimeout(ctx, pendingReadTimeout)
+		read(readCtx)
+		err := AutomationError(readCtx)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

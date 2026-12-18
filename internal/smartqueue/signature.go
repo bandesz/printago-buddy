@@ -33,6 +33,7 @@ type SignaturePrinter struct {
 
 // SignatureInput is the snapshot covered by the assignment and dispatch signatures.
 type SignatureInput struct {
+	Groups            []PlanGroup
 	Jobs              []SignatureJob
 	Printers          []SignaturePrinter
 	PrioritizedJobIDs []string
@@ -51,10 +52,14 @@ func AssignmentSignature(in SignatureInput) string {
 func DispatchSignature(in SignatureInput) string {
 	doc := assignmentDoc(in)
 	doc.Ready = readyBits(in.Printers)
+	doc.PairReady = pairReadiness(in.Groups)
 	return signatureDigest(doc)
 }
 
 type digestDoc struct {
+	Edges              map[string][]string
+	Plates             map[string][]string
+	PairReady          map[string]map[string]bool
 	Jobs               []digestJob     `json:"jobs"`
 	Printers           []digestPrinter `json:"printers"`
 	Prioritized        []string        `json:"prioritized,omitempty"`
@@ -105,7 +110,47 @@ func assignmentDoc(in SignatureInput) digestDoc {
 		Prioritized: canonicalIDs(in.PrioritizedJobIDs),
 	}
 	doc.ProcessLowPriority = in.ProcessLowPriority
+	tags := make(map[string][]string)
+	for _, p := range in.Printers {
+		tags[p.ID] = p.Tags
+	}
+	doc.Edges = make(map[string][]string)
+	for _, g := range in.Groups {
+		edges := sortedCopy(edgePrinters(g, tags))
+		for _, id := range g.MemberIDs {
+			doc.Edges[id] = edges
+		}
+	}
+	jobs := make([]PlanJob, len(in.Jobs))
+	for i, j := range in.Jobs {
+		jobs[i] = PlanJob{ID: j.ID, RequiredTags: j.RequiredTags}
+	}
+	doc.Plates = plateTokensByJob(jobs, in.Groups)
+	for id, tokens := range doc.Plates {
+		if len(tokens) == 0 {
+			delete(doc.Plates, id)
+			continue
+		}
+		sort.Strings(tokens)
+	}
 	return doc
+}
+
+// Keep readiness attached to the same jobs even when Printago regroups them.
+func pairReadiness(groups []PlanGroup) map[string]map[string]bool {
+	out := make(map[string]map[string]bool)
+	for _, g := range groups {
+		ready := make(map[string]bool)
+		for _, v := range g.Verdicts {
+			if verdictEligible(v) {
+				ready[v.PrinterID] = printerReady(v, g.Checks[v.PrinterID])
+			}
+		}
+		for _, id := range g.MemberIDs {
+			out[id] = ready
+		}
+	}
+	return out
 }
 
 func signatureDigest(doc any) string {

@@ -16,10 +16,26 @@ type snapshotSource interface {
 // Only a coherent store snapshot can establish whether a previous response
 // is still valid. Plain REST clients continue to read fresh verdicts.
 func (s *Scheduler) pollSnapshot(ctx context.Context, gen uint64, state State, source snapshotSource) error {
-	s.publishLoaded(state)
+	s.publishLoaded(gen, state)
 	settingsErr, resumed, err := s.applySettings(ctx, gen, state)
 	if err != nil {
 		return err
+	}
+	if store, ok := source.(interface {
+		ReconcileQueueWrites(context.Context, bool) error
+	}); ok && (s.uncertainDispatch || s.uncertainReservation) {
+		if err = store.ReconcileQueueWrites(ctx, s.uncertainDispatch); err != nil {
+			return err
+		}
+		if err = s.stopped(ctx, gen); err != nil {
+			return err
+		}
+		if s.uncertainDispatch {
+			s.mu.Lock()
+			s.revalidate = true
+			s.mu.Unlock()
+		}
+		s.uncertainDispatch, s.uncertainReservation = false, false
 	}
 	snap := source.Snapshot()
 	if !snap.Ready {
@@ -28,15 +44,17 @@ func (s *Scheduler) pollSnapshot(ctx context.Context, gen uint64, state State, s
 	if err = s.stopped(ctx, gen); err != nil {
 		return err
 	}
+	s.revision, s.revisionDone = snap.Revision, snap.RevisionDone
+	s.reservationTags = make(map[string]map[string]string, len(snap.Pending))
+	for _, job := range snap.Pending {
+		s.reservationTags[job.ID] = job.RequiredPrinterTags
+	}
 	state, err = s.dropStalePriorities(gen, state, snap.Pending)
 	if err != nil {
 		return s.failOrEnded(ctx, gen, err)
 	}
 	printers := slices.Collect(maps.Values(snap.Printers))
 	fresh, matchErr := s.matchSnapshot(ctx, snap, printers)
-	if err = s.stopped(ctx, gen); err != nil {
-		return err
-	}
 	current := source.Snapshot()
 	if !current.Ready || current.Generation != snap.Generation {
 		return errPassEnded
@@ -45,6 +63,9 @@ func (s *Scheduler) pollSnapshot(ctx context.Context, gen uint64, state State, s
 	// checks fleet and member dependencies before reusing any group.
 	if matchErr == nil {
 		s.evidence.groups = append(s.evidence.groups, fresh...)
+	}
+	if err = s.stopped(ctx, gen); err != nil {
+		return err
 	}
 	if current.Revision != snap.Revision {
 		return errPassEnded
@@ -195,4 +216,25 @@ func (d materialDependencies) add(snap printago.Snapshot, material, variant stri
 	if material != "" {
 		d.Materials[material] = snap.Materials[material]
 	}
+}
+
+type reservationStore interface {
+	ApplyReservation(uint64, map[string]map[string]string, func() error) (uint64, <-chan struct{}, error)
+}
+
+func (s *Scheduler) writeReservation(ids []string, write func() error) error {
+	store, ok := s.client.(reservationStore)
+	if !ok {
+		return write()
+	}
+	tags := make(map[string]map[string]string, len(ids))
+	for _, id := range ids {
+		tags[id] = s.reservationTags[id]
+	}
+	revision, done, err := store.ApplyReservation(s.revision, tags, write)
+	s.uncertainReservation = uncertainWrite(err)
+	if done != nil {
+		s.revision, s.revisionDone = revision, done
+	}
+	return err
 }

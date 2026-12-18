@@ -31,9 +31,10 @@ type Row struct {
 
 // Plan is one published assignment of jobs to printers.
 type Plan struct {
-	Enabled bool
-	Err     string
-	Rows    map[string]Row
+	Revision uint64 // Store snapshot validated by this pass.
+	Enabled  bool
+	Err      string
+	Rows     map[string]Row
 }
 
 // PlanJob is one pending job. A non-empty ParentJobID is a merged-plate child.
@@ -354,9 +355,10 @@ func (c *PlanCache) Snapshot() *Plan {
 
 func clonePlan(plan Plan) Plan {
 	return Plan{
-		Enabled: plan.Enabled,
-		Err:     plan.Err,
-		Rows:    cloneRows(plan.Rows),
+		Revision: plan.Revision,
+		Enabled:  plan.Enabled,
+		Err:      plan.Err,
+		Rows:     cloneRows(plan.Rows),
 	}
 }
 

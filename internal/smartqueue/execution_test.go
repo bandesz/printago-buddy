@@ -1,0 +1,166 @@
+package smartqueue_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/bandesz/printago-buddy/internal/printago"
+	"github.com/bandesz/printago-buddy/internal/smartqueue"
+)
+
+func TestSwappedVerdicts(t *testing.T) {
+	for _, failure := range []string{"available", "ready"} {
+		t.Run(failure, func(t *testing.T) {
+			e := newEnableEnv(t)
+			saveSchedulerState(t, e.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+			set := func(a, b string) {
+				e.api.groups = oneGroup("old", []string{"old"}, "p1", a == "", a)
+				e.api.groups.Groups = append(e.api.groups.Groups, oneGroup("young", []string{"young"}, "p1", b == "", b).Groups...)
+				if err := e.sched.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set(failure, "")
+			e.api.resetCalls()
+			set("", failure)
+			if e.sched.Snapshot().Rows["old"].PrinterID != "p1" || e.api.runCalls != 1 {
+				t.Fatalf("swap missed %+v runs %d", e.sched.Snapshot(), e.api.runCalls)
+			}
+		})
+	}
+}
+
+func TestStoreExecution(t *testing.T) {
+	for _, phase := range []string{"echo", "write", "run", "rename"} {
+		t.Run(phase, func(t *testing.T) {
+			e := newEnableEnv(t)
+			store := printago.NewStore(e.api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			change := func() {
+				if err := store.Apply("printers", []byte(`{"entityType":"printers","action":"UPDATE","entities":{"p1":{"id":"p1","tags":["build_plate_smooth"]}}}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch phase {
+			case "write":
+				e.api.duringTag = change
+			case "run":
+				e.api.duringRun = change
+			case "rename":
+				e.api.duringRun = func() {
+					if err := store.Apply("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{"old":{"label":"renamed"}}}`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			poll := func() {
+				if err := s.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			poll()
+			if phase != "echo" {
+				if len(s.Snapshot().Rows) != 0 || phase == "write" && (len(e.api.tagPatches) != 0 || e.api.runCalls != 0) {
+					t.Fatalf("stale execution %+v calls %v", s.Snapshot(), e.api.calls)
+				}
+				if phase == "rename" {
+					poll()
+					if e.api.runCalls != 1 || len(e.api.groupIDs) != 1 || s.Snapshot().Revision != store.Snapshot().Revision || s.Snapshot().Rows["old"].PrinterID != "p1" {
+						t.Fatalf("missed publication or repeated run %v %+v", e.api.calls, s.Snapshot())
+					}
+				}
+				return
+			}
+			if err := store.Apply("print_jobs", []byte(`{"action":"UPDATE","entityType":"print_jobs","entities":{"old":{"requiredPrinterTags":{"filament.type":"PLA","printer.id":"p1"}}}}`)); err != nil {
+				t.Fatal(err)
+			}
+			poll()
+			if e.api.runCalls != 1 || len(e.api.userTags) != 1 || len(e.api.tagPatches) != 1 {
+				t.Fatalf("duplicate calls %v", e.api.calls)
+			}
+			if s.Snapshot().Revision != store.Snapshot().Revision {
+				t.Fatal("missing revision")
+			}
+			e.api.jobs[1].RequiredPrinterTags["printer.id"] = "wrong"
+			store.RefreshPrintJobs(t.Context())
+			poll()
+			if len(e.api.groupIDs) != 1 || len(e.api.tagPatches) != 2 || s.Snapshot().Revision != store.Snapshot().Revision {
+				t.Fatalf("drift not reconciled %v", e.api.calls)
+			}
+			if err := s.Disable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			poll()
+			if s.Snapshot().Enabled || s.Snapshot().Revision != store.Snapshot().Revision || s.Snapshot().Rows["old"].Order != 1 {
+				t.Fatalf("preview %+v", s.Snapshot())
+			}
+		})
+	}
+}
+
+func TestStoreUncertainDispatch(t *testing.T) {
+	e := newEnableEnv(t)
+	e.api.setSingleJob("old", true, "")
+	store := printago.NewStore(e.api)
+	s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+	if err := s.Enable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store.Connected(t.Context())
+	e.api.runErr = errors.New("response lost")
+	if err := s.Poll(t.Context()); err == nil {
+		t.Fatal("missing error")
+	}
+	e.api.runErr = nil
+	e.api.jobs = nil
+	if err := s.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if e.api.runCalls != 1 || len(s.Snapshot().Rows) > 0 {
+		t.Fatalf("retried completed dispatch %v", e.api.calls)
+	}
+}
+
+func TestOnlyNewlyReadyAssignmentDispatches(t *testing.T) {
+	e := newEnableEnv(t)
+	saveSchedulerState(t, e.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	e.api.groups = oneGroup("old", []string{"old"}, "p1", true, "")
+	e.api.groups.Groups = append(e.api.groups.Groups, oneGroup("young", []string{"young"}, "p1", false, "ready").Groups...)
+	if err := e.sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.api.groups.Groups[1].Printers[0].FirstFailedCheck = ""
+	if err := e.sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if e.api.runCalls != 1 {
+		t.Fatal("unassigned readiness caused extra dispatch")
+	}
+}
+
+func TestStoreUncertainReservation(t *testing.T) {
+	e := newEnableEnv(t)
+	e.api.setSingleJob("old", true, "")
+	store := printago.NewStore(e.api)
+	s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+	if err := s.Enable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store.Connected(t.Context())
+	e.api.tagErr = errors.New("response lost")
+	if err := s.Poll(t.Context()); err == nil || e.api.runCalls != 0 {
+		t.Fatal("unconfirmed reservation")
+	}
+	e.api.tagErr = nil
+	e.api.jobs[0].RequiredPrinterTags["printer.id"] = "p1"
+	if err := s.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if e.api.runCalls != 1 || len(e.api.tagPatches) != 1 {
+		t.Fatalf("retried completed pin %v", e.api.calls)
+	}
+}

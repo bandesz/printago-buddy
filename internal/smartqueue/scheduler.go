@@ -52,6 +52,14 @@ type Scheduler struct {
 	assignmentSig   string
 	dispatchSig     string
 	pendingPlan     *Plan
+	// Pass-local snapshot fence. Only confirmed reservation writes may advance it.
+	revision             uint64
+	revisionDone         <-chan struct{}
+	reservationTags      map[string]map[string]string
+	appliedPlan          *Plan
+	uncertainDispatch    bool
+	uncertainReservation bool
+	lastReady            map[string]bool
 	// passGen changes when the saved switch changes.
 	// workGen changes when a priority update supersedes the in-flight tag pass.
 	passGen         uint64
@@ -145,6 +153,9 @@ func (s *Scheduler) Enable(ctx context.Context) error {
 	}
 	s.settingsPending = true
 	s.passGen++
+	if !s.applyPending {
+		s.hasSig = false
+	}
 	gen = s.passGen
 	s.publishEnabled()
 	s.signal()
@@ -181,6 +192,7 @@ func (s *Scheduler) Disable(ctx context.Context) error {
 	}
 	s.settingsPending = true
 	s.passGen++
+	s.hasSig = false
 	gen := s.passGen
 	merging := state.AutomaticMerging
 	s.publishSwitch(false)
@@ -355,7 +367,7 @@ func (s *Scheduler) poll(ctx context.Context) (result error) {
 	if err = s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	s.publishLoaded(state)
+	s.publishLoaded(gen, state)
 	state, err = s.dropStalePriorities(gen, state, jobs)
 	if err != nil {
 		return s.failOrEnded(ctx, gen, err)
@@ -379,7 +391,7 @@ func (s *Scheduler) readFailed(ctx context.Context, gen uint64, state State, job
 	if err := s.stopped(ctx, gen); err != nil {
 		return err
 	}
-	s.publishLoaded(state)
+	s.publishLoaded(gen, state)
 	if drop {
 		if _, dropErr := s.dropStalePriorities(gen, state, jobs); dropErr != nil {
 			return s.failOrEnded(ctx, gen, dropErr)
@@ -535,6 +547,7 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 			plan.Err = current.Err
 		}
 	}
+	plan.Revision = s.revision
 	listener, notify := s.cache.store(plan)
 	s.mu.Unlock()
 	if listener != nil {
@@ -561,7 +574,7 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	if settingsErr != nil {
 		return settingsErr
 	}
-	s.clearErr(gen)
+	s.finishReconciled(gen)
 	return nil
 }
 
@@ -603,6 +616,9 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 	}
 	s.applyPending = false
 	s.pendingPlan = nil
+	applied := plan
+	s.appliedPlan = &applied
+	s.dispatchPending = true
 	s.storeSigs(assignSig, dispatchSig)
 	s.mu.Unlock()
 	if err := s.runIfReady(ctx, gen, plan, groups); err != nil {
@@ -632,6 +648,9 @@ func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs
 
 func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, dispatchChanged, dispatchPending bool) error {
 	current := s.cache.Snapshot()
+	if state.Enabled && s.appliedPlan != nil {
+		current = s.appliedPlan
+	}
 	plan := Plan{Enabled: state.Enabled}
 	if current != nil {
 		plan = *current
@@ -639,6 +658,9 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 	}
 	adds, removes, pins, skipped := TagDiff(state.Enabled, plan, jobs)
 	wrote := len(adds)+len(removes)+len(pins) > 0
+	if state.Enabled && wrote {
+		s.dispatchPending = true
+	}
 	if wrote || len(skipped) > 0 || len(s.failedTags) > 0 {
 		if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 			if errors.Is(err, errTagBackoff) {
@@ -673,6 +695,21 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 			}
 		}
 	}
+	if state.Enabled && !wrote && dispatchChanged && !dispatchPending {
+		// A ready change on a waiting job, or one printer becoming unready
+		// while another remains ready, is not a reason to dispatch again.
+		ready := readyAssignments(plan, groups)
+		dispatchChanged = false
+		for id := range ready {
+			if !s.lastReady[id] {
+				dispatchChanged = true
+				break
+			}
+		}
+		if !dispatchChanged {
+			s.lastReady = ready
+		}
+	}
 	if state.Enabled && !wrote && (dispatchChanged || dispatchPending) {
 		if dispatchPending {
 			ctx = printago.WithRetry(ctx)
@@ -690,67 +727,38 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
-	s.clearErr(gen)
+	s.finishReconciled(gen)
 	return nil
 }
 
 func (s *Scheduler) retryDispatch(ctx context.Context, gen uint64, groups []PlanGroup, assignSig, dispatchSig string) error {
 	s.mu.Lock()
-	if s.samePass(gen) {
-		s.storeSigs(assignSig, dispatchSig)
-	}
-	s.mu.Unlock()
-	current := s.cache.Snapshot()
-	if current == nil || !assignedPrinterReady(*current, groups) {
-		s.mu.Lock()
-		if s.samePass(gen) {
-			s.dispatchPending = false
-		}
+	if !s.samePass(gen) {
 		s.mu.Unlock()
-		if s.passStale() {
-			return errPassEnded
-		}
-		s.clearErr(gen)
-		return nil
-	}
-	if s.ended(gen) || s.passStale() {
 		return errPassEnded
 	}
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-	if err := printago.AutomationError(callCtx); err != nil {
-		cancel()
-		return err
+	s.storeSigs(assignSig, dispatchSig)
+	s.dispatchPending = true
+	s.mu.Unlock()
+	current := s.appliedPlan
+	if current == nil {
+		current = s.cache.Snapshot()
 	}
-	err := s.client.RunQueue(callCtx)
-	cancel()
+	if current != nil {
+		if err := s.runIfReady(ctx, gen, *current, groups); err != nil {
+			return s.failOrEnded(ctx, gen, err)
+		}
+	}
 	if stop := s.stopped(ctx, gen); stop != nil {
 		return stop
 	}
-	if err != nil {
-		s.mu.Lock()
-		if s.samePass(gen) {
-			s.dispatchPending = true
-		}
-		s.mu.Unlock()
-		if s.passStale() {
-			return errPassEnded
-		}
-		return s.failPublish(gen, err)
-	}
-	s.mu.Lock()
-	if s.samePass(gen) {
-		s.dispatchPending = false
-	}
-	s.mu.Unlock()
-	if s.passStale() {
-		return errPassEnded
-	}
-	s.clearErr(gen)
+	s.finishReconciled(gen)
 	return nil
 }
 
 func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, groups []PlanGroup) error {
-	if !assignedPrinterReady(plan, groups) {
+	s.lastReady = readyAssignments(plan, groups)
+	if len(s.lastReady) == 0 {
 		s.mu.Lock()
 		if s.samePass(gen) {
 			s.dispatchPending = false
@@ -768,6 +776,7 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 	}
 	err := s.client.RunQueue(callCtx)
 	cancel()
+	s.uncertainDispatch = uncertainWrite(err)
 	if err == nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -785,6 +794,11 @@ func (s *Scheduler) runIfReady(ctx context.Context, gen uint64, plan Plan, group
 	}
 	s.dispatchPending = false
 	return nil
+}
+
+func uncertainWrite(err error) bool {
+	var apiErr *printago.APIError
+	return err != nil && (!errors.As(err, &apiErr) || apiErr.Status >= 500)
 }
 
 func (s *Scheduler) pauseMatching(ctx context.Context, gen uint64) error {
@@ -989,6 +1003,21 @@ func (s *Scheduler) recordTagResult(ids []string, kind diffKind, tags map[string
 }
 
 func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes [][]string, pins []PinWrite) error {
+	if s.reservationTags != nil {
+		for _, batch := range adds {
+			for _, id := range batch {
+				s.reservationTags[id], _ = Park(s.reservationTags[id])
+			}
+		}
+		for _, batch := range removes {
+			for _, id := range batch {
+				s.reservationTags[id], _ = ClearTags(s.reservationTags[id])
+			}
+		}
+		for _, pin := range pins {
+			s.reservationTags[pin.ID] = pin.Tags
+		}
+	}
 	s.retainTagFailures(gen, adds, removes, pins)
 	outcome := &tagOutcome{}
 	for _, ids := range adds {
@@ -1024,7 +1053,7 @@ func (s *Scheduler) writeUserTags(ctx context.Context, gen uint64, ids, add, rem
 		cancel()
 		return err
 	}
-	err := s.client.SetPrintJobUserTags(callCtx, ids, add, remove)
+	err := s.writeReservation(ids, func() error { return s.client.SetPrintJobUserTags(callCtx, ids, add, remove) })
 	cancel()
 	kind := diffAdd
 	if len(remove) > 0 {
@@ -1056,7 +1085,7 @@ func (s *Scheduler) writePin(ctx context.Context, gen uint64, pin PinWrite, outc
 		cancel()
 		return err
 	}
-	err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
+	err := s.writeReservation([]string{pin.ID}, func() error { return s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags) })
 	cancel()
 	s.recordTagResult([]string{pin.ID}, diffPin, pin.Tags, err)
 	return s.classifyTagErr(err, []string{pin.ID}, outcome)
@@ -1180,6 +1209,8 @@ func (s *Scheduler) ended(gen uint64) bool {
 // The caller holds s.mu.
 func (s *Scheduler) samePass(gen uint64) bool {
 	select {
+	case <-s.revisionDone:
+		return false
 	case <-s.streamDone:
 		return false
 	default:
@@ -1187,12 +1218,11 @@ func (s *Scheduler) samePass(gen uint64) bool {
 	}
 }
 
-// passStale reports that a priority update bumped the plan generation
-// of the tag pass that is in progress.
+// passStale reports whether an input or connection change ended this pass.
 func (s *Scheduler) passStale() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.passBusy && s.workGen != s.passWork
+	return s.passBusy && !s.samePass(s.passGen)
 }
 
 // beginSettings waits until no settings call is in progress, then owns the next one.
@@ -1244,9 +1274,11 @@ func (s *Scheduler) beginPass(ctx context.Context) (uint64, error) {
 			if done := printago.ConnectionDone(ctx); done != s.streamDone {
 				s.streamDone = done
 				s.revalidate = true
+				s.uncertainDispatch, s.uncertainReservation = false, false
 				s.hasSig = false
 				s.pendingPlan = nil
 			}
+			s.revision, s.revisionDone, s.reservationTags = 0, nil, nil
 			s.passBusy = true
 			s.passWork = s.workGen
 			gen := s.passGen
@@ -1395,6 +1427,7 @@ func (s *Scheduler) publishIfCurrent(gen uint64, plan Plan) bool {
 		s.mu.Unlock()
 		return false
 	}
+	plan.Revision = s.revision
 	listener, notify := s.cache.store(plan)
 	s.mu.Unlock()
 	if listener != nil {
@@ -1422,17 +1455,23 @@ func (s *Scheduler) failPublish(gen uint64, err error) error {
 	return err
 }
 
-func (s *Scheduler) clearErr(gen uint64) {
+func (s *Scheduler) finishReconciled(gen uint64) {
 	s.mu.Lock()
 	if !s.samePass(gen) {
 		s.mu.Unlock()
 		return
 	}
 	current := s.cache.Snapshot()
-	if current == nil || current.Err == "" {
+	if current == nil || current.Err == "" && current.Revision == s.revision {
 		s.mu.Unlock()
 		return
 	}
+	// A display change may have interrupted publication after RunQueue
+	// succeeded. Publish the reservations actually applied in that case.
+	if current.Enabled && s.appliedPlan != nil {
+		current.Rows = s.appliedPlan.Rows
+	}
+	current.Revision = s.revision
 	current.Err = ""
 	listener, notify := s.cache.store(*current)
 	s.mu.Unlock()
@@ -1468,55 +1507,18 @@ func signatureInput(jobs []printago.PrintJob, printers []printago.Printer, slots
 	sigPrinters := make([]SignaturePrinter, len(printers))
 	for i, printer := range printers {
 		sigPrinters[i] = SignaturePrinter{
-			ID:     printer.ID,
-			Tags:   printer.Tags,
-			Slots:  slotsByPrinter[printer.ID],
-			Checks: printerChecks(printer.ID, groups),
+			ID:    printer.ID,
+			Tags:  printer.Tags,
+			Slots: slotsByPrinter[printer.ID],
 		}
 	}
 	return SignatureInput{
+		Groups:             groups,
 		Jobs:               sigJobs,
 		Printers:           sigPrinters,
 		PrioritizedJobIDs:  prioritized,
 		ProcessLowPriority: processLowPriority,
 	}
-}
-
-func printerChecks(printerID string, groups []PlanGroup) []Check {
-	var checks []Check
-	for _, group := range groups {
-		verdict, ok := findVerdict(group.Verdicts, printerID)
-		if !ok {
-			continue
-		}
-		if existing, found := group.Checks[printerID]; found {
-			checks = append(checks, existing...)
-			continue
-		}
-		checks = append(checks, synthesizedChecks(verdict)...)
-	}
-	return checks
-}
-
-func synthesizedChecks(verdict Verdict) []Check {
-	var checks []Check
-	if verdict.FirstFailedCheck != "" {
-		checks = append(checks, Check{Code: verdict.FirstFailedCheck, Passed: false})
-	}
-	if printerCanStart(verdict) {
-		checks = append(checks, Check{Code: "ready", Passed: true})
-	}
-	return checks
-}
-
-func printerCanStart(verdict Verdict) bool {
-	if !verdictEligible(verdict) {
-		return false
-	}
-	if verdict.FirstFailedCheck == "" {
-		return true
-	}
-	return nonBlockingFailure(verdict.FirstFailedCheck) && verdict.FirstFailedCheck != "ready"
 }
 
 func missingMemberIDs(ids []string, groups []printago.MatchGroup) []string {
@@ -1545,26 +1547,35 @@ func derefString(value *string) string {
 
 // publishLoaded reports the saved switch before fallible poll work.
 // A missing file has no saved switch, so it stays unpublished until a later publish.
-func (s *Scheduler) publishLoaded(state State) {
+func (s *Scheduler) publishLoaded(gen uint64, state State) {
 	if _, err := os.Stat(s.cfg.StateFile); err != nil {
 		return
 	}
-	if s.passStale() {
+	s.mu.Lock()
+	if !s.samePass(gen) || s.cache.Snapshot() != nil {
+		s.mu.Unlock()
 		return
 	}
-	s.publishSwitch(state.Enabled)
+	listener, notify := s.cache.store(Plan{Enabled: state.Enabled})
+	s.mu.Unlock()
+	if listener != nil {
+		listener(notify)
+	}
 }
 
-// publishEnabled reports the switch on without replacing the published rows.
+// A Store preview cannot be published as an assignment before tags match.
 func (s *Scheduler) publishEnabled() {
 	s.publishSwitch(true)
 }
 
-// publishSwitch reports the switch without replacing the published rows.
+// Keep the last assignment as a preview during disable cleanup.
 func (s *Scheduler) publishSwitch(enabled bool) {
 	next := Plan{Enabled: enabled}
 	if current := s.cache.Snapshot(); current != nil {
-		next.Rows = current.Rows
+		if _, ok := s.client.(snapshotSource); !ok || !enabled {
+			next.Rows = current.Rows
+			next.Revision = current.Revision
+		}
 		next.Err = current.Err
 	}
 	s.cache.Publish(next)
@@ -1721,20 +1732,18 @@ func idSet(ids []string) map[string]struct{} {
 	return set
 }
 
-// assignedPrinterReady reports whether a plan assigns a job to an eligible printer
-// that can start. An empty first failed check is ready, and that signal does not
-// need a troubleshoot list. When the printer's checks include ready, it must have passed.
-func assignedPrinterReady(plan Plan, groups []PlanGroup) bool {
+func readyAssignments(plan Plan, groups []PlanGroup) map[string]bool {
+	ready := make(map[string]bool)
 	for jobID, row := range plan.Rows {
 		if row.Status != StatusAssigned {
 			continue
 		}
 		verdict, checks, ok := memberVerdict(groups, jobID, row.PrinterID)
 		if ok && Eligible([]Verdict{verdict}, verdict.PrinterID) && printerReady(verdict, checks) {
-			return true
+			ready[jobID] = true
 		}
 	}
-	return false
+	return ready
 }
 
 func printerReady(verdict Verdict, checks []Check) bool {

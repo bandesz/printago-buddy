@@ -29,6 +29,7 @@ var collectionChange = map[string]Change{
 // Snapshot is a point-in-time copy. All maps, pointers and slices belong to the caller.
 type Snapshot struct {
 	Generation, Revision  uint64
+	RevisionDone          <-chan struct{} `json:"-"` // Closed when the snapshot becomes obsolete.
 	Revisions             map[Change]uint64
 	Ready, FilamentReady  bool
 	Failed                map[string]bool
@@ -51,7 +52,7 @@ func (s *Store) Snapshot() Snapshot {
 			failed[name] = true
 		}
 	}
-	return Snapshot{Failed: failed, Generation: s.generation, Revision: s.revision, Revisions: maps.Clone(s.revisions),
+	return Snapshot{RevisionDone: s.watchRevision(), Failed: failed, Generation: s.generation, Revision: s.revision, Revisions: maps.Clone(s.revisions),
 		LowKnown: s.lowKnown, LowPriority: s.lowPriority, Ready: ready, FilamentReady: s.readyLocked(FilamentAutomation),
 		Pending: sortedPrintJobCopies(s.jobs), Active: sortedPrintJobCopies(s.activeJobs),
 		Printers: cloneRows(s.printers, copyPrinter), Slots: cloneRows(s.slots, copySlot),
@@ -101,6 +102,10 @@ func (s *Store) publish(change Change) {
 				s.automation[kind] = automationEpoch{}
 			}
 		}
+	}
+	if s.revisionDone != nil {
+		close(s.revisionDone)
+		s.revisionDone = nil
 	}
 	s.revision++
 	s.revisions[change]++
@@ -177,4 +182,45 @@ func (s *Store) repaired(collection string, target uint64) {
 		delete(s.repairEvents, collection)
 		s.publish(HealthChanged)
 	}
+}
+
+// Caller holds s.mu.
+func (s *Store) watchRevision() <-chan struct{} {
+	if s.revisionDone == nil {
+		s.revisionDone = make(chan struct{})
+	}
+	return s.revisionDone
+}
+
+// ApplyReservation records confirmed tags before another scheduling pass
+// can retry them. An intervening event ends this pass and wins on touched
+// rows. Never hold the store lock over the remote write.
+func (s *Store) ApplyReservation(revision uint64, tags map[string]map[string]string, write func() error) (uint64, <-chan struct{}, error) {
+	s.mu.Lock()
+	if revision != s.revision || !s.readyLocked(QueueAutomation) {
+		s.mu.Unlock()
+		return revision, nil, context.Canceled
+	}
+	read := s.trackJobs()
+	s.mu.Unlock()
+	err := write()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.jobReads, read)
+	if err != nil || s.staleRead(read.stamp) {
+		return revision, nil, err
+	}
+	current := revision == s.revision
+	for id, desired := range tags {
+		job, ok := s.jobs[id]
+		if !ok || !current && read.touched[id] {
+			continue
+		}
+		job.RequiredPrinterTags = desired
+		s.writeJob(nil, id, job)
+	}
+	if !current {
+		return revision, nil, nil
+	}
+	return s.revision, s.watchRevision(), nil
 }
