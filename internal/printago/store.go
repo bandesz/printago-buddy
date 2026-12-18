@@ -88,6 +88,7 @@ type Store struct {
 	assignmentLoaded map[string]bool
 	partReferences   map[string]int
 	assignmentReads  map[string]*assignmentRead
+	partDemand       chan struct{}
 
 	notifyingAssignments bool
 	assignmentsDirty     bool
@@ -168,6 +169,7 @@ func NewStore(inner ClientInterface) *Store {
 		assignmentLoaded: map[string]bool{},
 		partReferences:   map[string]int{},
 		assignmentReads:  map[string]*assignmentRead{},
+		partDemand:       make(chan struct{}, 1),
 
 		mqttAt:      map[string]time.Time{},
 		restAt:      map[string]time.Time{},
@@ -652,6 +654,7 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	s.saveAssignments(window, assignments, now)
 	s.epoch++
 	s.paused = false
+	s.signalPartDemand()
 	s.draining = len(s.queue) > 0
 	s.queueReady = true // Per-collection failures gate readiness independently.
 	s.lostAt = time.Time{}
@@ -1062,23 +1065,8 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 	}
 	next := indexByID(rows, func(job PrintJob) string { return job.ID })
 	events := s.repairEvents[collection]
-	for id := range index {
-		if _, ok := next[id]; ok {
-			continue
-		}
-		if fields, changed := events[id]; changed {
-			// Only a replacement, deletion or explicit membership update
-			// overrides omission during repair. Metadata can outlive visibility.
-			_, status := fields["status"]
-			_, hidden := fields["hidden"]
-			if fields == nil || status || hidden {
-				continue
-			}
-		} else if read.touched[id] {
-			continue
-		}
-		s.writeJob(read, id, PrintJob{})
-	}
+	// Install replacements before retiring omitted jobs so a shared part
+	// keeps its cached assignments across job ID changes.
 	for id, job := range next {
 		// GetPrintJobs is already scoped to pending jobs.
 		if job.Status == "" && collection == printJobsEntity {
@@ -1097,6 +1085,23 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 			continue
 		}
 		s.writeJob(read, id, s.applyJobStatusHold(id, job))
+	}
+	for id := range index {
+		if _, ok := next[id]; ok {
+			continue
+		}
+		if fields, changed := events[id]; changed {
+			// Only a replacement, deletion or explicit membership update
+			// overrides omission during repair. Metadata can outlive visibility.
+			_, status := fields["status"]
+			_, hidden := fields["hidden"]
+			if fields == nil || status || hidden {
+				continue
+			}
+		} else if read.touched[id] {
+			continue
+		}
+		s.writeJob(read, id, PrintJob{})
 	}
 }
 
@@ -1256,6 +1261,7 @@ func (s *Store) Run(ctx context.Context) {
 	s.mu.Unlock()
 
 	var wg sync.WaitGroup
+	wg.Go(func() { s.loadMissingParts(ctx) })
 	wg.Add(2)
 	go func() {
 		defer wg.Done()

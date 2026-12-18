@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/printago"
@@ -785,6 +786,8 @@ func (c *viewClient) GetPrintJobTelemetry(_ context.Context, id string) (printag
 
 func (c *viewClient) GetPartMaterialAssignments(context.Context, string) ([]printago.PartMaterialAssignment, error) {
 	c.record("get-part-assignments")
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.partErr != nil {
 		return nil, c.partErr
 	}
@@ -1027,4 +1030,65 @@ func TestSharedPresentationRevision(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAssignmentArrivalForNewJobs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := richViewClient()
+		api.jobs = nil
+		api.printers[0].IsOnline = true
+		store := printago.NewStore(api)
+		ctx := t.Context()
+		go store.Run(ctx)
+		store.Connected(ctx)
+		hub := NewHub(newSwitchServer(t, store, &stubScheduler{plan: &smartqueue.Plan{}}))
+		store.SetOnChange(func() { hub.Refresh(ctx) })
+		if err := store.Apply("stores/store-1/entities/print_jobs", []byte(`{
+			"action":"INSERT","entityType":"print_jobs","entities":{
+				"pending":{"id":"pending","status":"pending","partId":"part-1","partName":"Box","queueOrder":1,"createdAt":"2026-01-01T00:00:00Z","hidden":false},
+				"active":{"id":"active","status":"printing","partId":"part-1","partName":"Box","queueOrder":2,"createdAt":"2026-01-01T00:00:00Z","hidden":false,"assignedPrinterId":"p-zulu"}
+			}}`)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(store.PartMaterialAssignments()) != 1 {
+			t.Fatal("new jobs did not load their shared part before any page request")
+		}
+		for page, html := range map[string]string{"queue": rowByID(t, hub.view, "pending").HTML, "printers": hub.printers.HTML} {
+			if !strings.Contains(html, "Crimson") {
+				t.Errorf("%s missing assignment", page)
+			}
+		}
+		if strings.Count(strings.Join(api.callList(), ","), "get-part-assignments") != 1 {
+			t.Fatalf("expected one shared part read, got %v", api.callList())
+		}
+	})
+}
+
+func TestAssignmentArrivalRetriesNewRESTPart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := richViewClient()
+		job := api.jobs[4]
+		job.Status = "pending"
+		api.jobs = nil
+		api.partErr = errors.New("temporary")
+		store := printago.NewStore(api)
+		ctx := t.Context()
+		go store.Run(ctx)
+		store.Connected(ctx)
+		api.jobs = []printago.PrintJob{job}
+		store.RefreshPrintJobs(ctx)
+		synctest.Wait()
+		if strings.Count(strings.Join(api.callList(), ","), "get-part-assignments") != 1 {
+			t.Fatalf("expected one failed read, got %v", api.callList())
+		}
+		api.mu.Lock()
+		api.partErr = nil
+		api.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if len(store.PartMaterialAssignments()) != 1 {
+			t.Fatal("failed demand did not retry")
+		}
+	})
 }

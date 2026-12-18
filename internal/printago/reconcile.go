@@ -159,6 +159,10 @@ func (s *Store) retryFailedParts(parent context.Context, gen uint64) {
 		failed = failed || err != nil
 	}
 	if gen == s.generation {
+		// A newly referenced part may have failed while this retry was in flight.
+		for _, loaded := range s.assignmentLoaded {
+			failed = failed || !loaded
+		}
 		s.recordRefresh(partAssignmentsEntity, failed)
 	}
 }

@@ -46,6 +46,9 @@ func (s *Store) updatePartReferences(old, next *string) {
 	}
 	if next != nil && *next != "" {
 		s.partReferences[*next]++
+		if !s.paused && s.partReferences[*next] == 1 {
+			s.signalPartDemand()
+		}
 	}
 	if old == nil || *old == "" {
 		return
@@ -73,6 +76,51 @@ func (s *Store) updatePartReferences(old, next *string) {
 			w.retiredParts = map[string]bool{}
 		}
 		w.retiredParts[part] = true
+	}
+}
+
+func (s *Store) signalPartDemand() {
+	select {
+	case s.partDemand <- struct{}{}:
+	default:
+	}
+}
+
+// Coalesce job bursts into one pass. The startup batch and retry worker own
+// all parts with a known result, including failures and empty lists.
+func (s *Store) loadMissingParts(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.partDemand:
+		}
+		s.mu.Lock()
+		if s.paused {
+			s.mu.Unlock()
+			continue
+		}
+		parent := s.connection
+		var parts []string
+		for part := range s.partReferences {
+			if _, known := s.assignmentLoaded[part]; !known {
+				parts = append(parts, part)
+			}
+		}
+		for _, part := range parts {
+			if ctx.Err() != nil || parent.Err() != nil {
+				break
+			}
+			if _, known := s.assignmentLoaded[part]; known || s.partReferences[part] == 0 {
+				continue
+			}
+			s.mu.Unlock()
+			readCtx, cancel := context.WithTimeout(parent, pendingReadTimeout)
+			_, _ = s.GetPartMaterialAssignments(readCtx, part)
+			cancel()
+			s.mu.Lock()
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -156,6 +204,9 @@ func (s *Store) GetPartMaterialAssignments(ctx context.Context, part string) ([]
 		}
 	case err != nil:
 		s.assignmentLoaded[part] = false
+		if s.refreshes[partAssignmentsEntity].delay == 0 {
+			s.recordRefresh(partAssignmentsEntity, true)
+		}
 	default:
 		touched := window.touched[partAssignmentsEntity]
 		for id := range s.assignmentIDs[part] {
