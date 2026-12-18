@@ -135,3 +135,41 @@ func TestQueueTrafficBaseline(t *testing.T) {
 		t.Errorf("printers views added %d reads", reads.Load())
 	}
 }
+
+func TestLiveViewerTraffic(t *testing.T) {
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/v1/settings/store":
+			_, _ = fmt.Fprint(w, "{}")
+		default:
+			_, _ = fmt.Fprint(w, "[]")
+		}
+	}))
+	defer api.Close()
+	store := printago.NewStore(printago.NewClientWithBaseURL("key", "store", api.URL))
+	store.Connected(t.Context())
+	scheduler := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: filepath.Join(t.TempDir(), "queue.json")})
+	if err := scheduler.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(store, scheduler, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	NewHub(server)
+	fx := liveFixture{srv: newLiveHTTP(t, server)}
+	calls.Store(0)
+	for range 3 {
+		for _, page := range []string{"queue", "printers"} {
+			_, frames := fx.dialPage(t, page)
+			if msg := awaitLive(t, frames); msg.Type != "snapshot" || msg.HTML == "" {
+				t.Fatalf("%s: missing snapshot", page)
+			}
+		}
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("viewers added %d Printago requests", got)
+	}
+}
