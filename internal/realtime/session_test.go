@@ -626,8 +626,8 @@ func TestPrinterStats(t *testing.T) {
 	if stats["p2"].PrinterID != "p2" || stats["p2"].State != "printing" || !stats["p2"].IsOnline {
 		t.Errorf("p2 = %+v, want the p2 payload kept beside p1", stats["p2"])
 	}
-	if stats["p2"].Sequence != 1 {
-		t.Errorf("p2 Sequence = %d, want 1 for that printer's first stored stat", stats["p2"].Sequence)
+	if stats["p2"].Sequence != 3 {
+		t.Errorf("p2 Sequence = %d, want 3 for the third session stat", stats["p2"].Sequence)
 	}
 
 	stats["p1"] = realtime.PrinterStat{PrinterID: "changed"}

@@ -39,6 +39,7 @@ type Hub struct {
 	// the newest start orders whose queue view and printers view were committed.
 	// A queue-only commit does not advance printersApplied. nextPrinter is the
 	// badge last queued for the existing clients. All of these are guarded by mu.
+	statusVersion    uint64
 	seq              uint64
 	queueApplied     uint64
 	printersApplied  uint64
@@ -145,7 +146,7 @@ func (h *Hub) Refresh(ctx context.Context) {
 		return
 	}
 
-	h.mu.Lock()
+	text := h.lockWithStatus()
 	commitQueue := queueOK && seq >= h.queueApplied
 	commitPrinters := printersOK && seq >= h.printersApplied
 	if !commitQueue && !commitPrinters {
@@ -169,7 +170,6 @@ func (h *Hub) Refresh(ctx context.Context) {
 		h.printers = nextPrinters
 		h.printersApplied = seq
 	}
-	text := h.server.dataStatusText()
 	var status []LiveMessage
 	if badge, known := nextPrinterFrame(commitPrinters, printersBadgeKnown, printersBadge, commitQueue, next); known {
 		if !h.nextPrinterKnown || badge != h.nextPrinter {
@@ -283,13 +283,29 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	h.readLoop(ctx, client)
 }
 
+// lockWithStatus returns with h.mu held. Read the store without the hub
+// lock and retry if another opening or refresh committed a status meanwhile.
+func (h *Hub) lockWithStatus() string {
+	h.mu.Lock()
+	for {
+		version := h.statusVersion
+		h.mu.Unlock()
+		text := h.server.dataStatusText()
+		h.mu.Lock()
+		if h.statusVersion == version {
+			h.statusVersion++
+			return text
+		}
+	}
+}
+
 // openClient registers client and queues its opening snapshot.
 // A nil printers view is an empty snapshot. The lock is released on panic.
 func (h *Hub) openClient(client *liveConn) ([]*liveConn, time.Duration, time.Duration) {
-	h.mu.Lock()
+	text := h.lockWithStatus()
 	defer h.mu.Unlock()
 	h.clients[client] = struct{}{}
-	client.dataStatus = h.server.dataStatusText()
+	client.dataStatus = text
 	var snap LiveMessage
 	if client.page == "printers" {
 		html := ""

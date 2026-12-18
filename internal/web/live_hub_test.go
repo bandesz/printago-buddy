@@ -2642,3 +2642,25 @@ func TestSharedAutomationHealth(t *testing.T) {
 	store.ConnectedAfterDrain(ctx, func() { check("Synchronizing data") })
 	check("")
 }
+
+func TestHubReadsHealthOutsideLock(t *testing.T) {
+	server, err := NewServer(&viewClient{}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(server)
+	server.SetDataStatus(func() string {
+		if !h.mu.TryLock() {
+			t.Error("hub lock held during health read")
+		} else {
+			h.mu.Unlock()
+		}
+		return "Synchronizing data"
+	})
+	h.Refresh(context.Background())
+	client := &liveConn{page: "queue"}
+	h.openClient(client)
+	if client.dataStatus != "Synchronizing data" {
+		t.Fatalf("opening status = %q", client.dataStatus)
+	}
+}

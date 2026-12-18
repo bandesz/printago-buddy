@@ -136,7 +136,7 @@ type PrinterStat struct {
 	PrintMinutesLeft *float64
 	Heaters          []Heater
 	ChamberLight     string // "on", "off", or ""
-	// Sequence counts printer-stat messages stored for this printer.
+	// Sequence counts printer-stat messages stored in this session.
 	// ClassifyMessage starts at 1 and increments on each store. Parsing leaves it 0.
 	Sequence uint64
 	Raw      json.RawMessage
@@ -148,7 +148,7 @@ type Session struct {
 
 	mu                 sync.Mutex
 	stats              map[string]PrinterStat
-	sequences          map[string]uint64
+	sequence           uint64
 	expiry             map[string]*time.Timer
 	store              Store
 	connectRetry       time.Duration
@@ -198,13 +198,12 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 	s.mu.Lock()
 	if s.stats == nil {
 		s.stats = make(map[string]PrinterStat)
-		s.sequences = make(map[string]uint64)
 		s.expiry = make(map[string]*time.Timer)
 	}
 	prev, had := s.stats[stat.PrinterID]
 	id := stat.PrinterID
-	s.sequences[id]++
-	stat.Sequence = s.sequences[id]
+	s.sequence++
+	stat.Sequence = s.sequence
 	if timer := s.expiry[id]; timer != nil {
 		timer.Stop()
 		delete(s.expiry, id)
