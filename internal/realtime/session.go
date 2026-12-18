@@ -391,7 +391,11 @@ func (s *Session) Run(ctx context.Context, dialer mqtt.OpenConnectionFunc) error
 func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnectionFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	inbox := make(chan mqtt.Message, 1024)
+	type delivery struct {
+		message mqtt.Message
+		barrier chan struct{}
+	}
+	inbox := make(chan delivery, 1024)
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(s.cfg.DialURL)
 	opts.SetClientID(s.cfg.ClientID)
@@ -405,7 +409,7 @@ func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnecti
 	opts.SetDefaultPublishHandler(func(_ mqtt.Client, message mqtt.Message) {
 		select {
 		case <-ctx.Done():
-		case inbox <- message:
+		case inbox <- delivery{message: message}:
 		default:
 			// A gap would make the snapshot unsafe. Recover on a fresh connection.
 			cancel()
@@ -436,7 +440,24 @@ func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnecti
 		return
 	}
 	if store != nil {
-		go store.Connected(ctx)
+		// Place a marker behind all messages received during subscription
+		// and REST loading. Commit only after the ordered loop forwards them.
+		if synced, ok := store.(interface{ ConnectedAfterDrain(context.Context, func()) }); ok {
+			go synced.ConnectedAfterDrain(ctx, func() {
+				done := make(chan struct{})
+				select {
+				case <-ctx.Done():
+					return
+				case inbox <- delivery{barrier: done}:
+				}
+				select {
+				case <-ctx.Done():
+				case <-done:
+				}
+			})
+		} else {
+			go store.Connected(ctx)
+		}
 	}
 	defer func() {
 		if parent.Err() == nil {
@@ -447,7 +468,12 @@ func (s *Session) runConnection(parent context.Context, dialer mqtt.OpenConnecti
 		select {
 		case <-ctx.Done():
 			return
-		case message := <-inbox:
+		case item := <-inbox:
+			if item.barrier != nil {
+				close(item.barrier)
+				continue
+			}
+			message := item.message
 			if ctx.Err() != nil {
 				return
 			}

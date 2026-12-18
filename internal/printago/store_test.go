@@ -4114,14 +4114,8 @@ func TestStoreRefreshPrintersKeepsMQTTWhenTouched(t *testing.T) {
 	close(release)
 	waitSnapshot(t, done)
 
-	if store.Printers()["p-old"].Name != "Old" {
-		t.Fatalf("p-old = %+v, want the MQTT printer", store.Printers()["p-old"])
-	}
-	if store.Printers()["p-live"].Name != "Live" {
-		t.Fatalf("p-live = %+v, want the MQTT printer", store.Printers()["p-live"])
-	}
-	if _, ok := store.Printers()["p-rest"]; ok {
-		t.Fatal("REST printer was stored after a printer was applied during the fetch")
+	if rows := store.Printers(); rows["p-old"].Name != "from-rest" || rows["p-live"].Name != "Live" || rows["p-rest"].Name != "Rest" {
+		t.Fatalf("expected REST with live insert: %+v", rows)
 	}
 	if got := store.RESTAt("printers"); !got.Equal(now) {
 		t.Errorf("RESTAt(printers) = %s, want %s", got, now)
@@ -4227,11 +4221,8 @@ func TestStoreRefreshPartAssignmentsKeepsMQTTWhenTouched(t *testing.T) {
 	close(release)
 	waitSnapshot(t, done)
 
-	if _, ok := store.PartMaterialAssignments()["a-rest"]; ok {
-		t.Fatal("REST assignment was stored after an assignment was applied during the fetch")
-	}
-	if got := store.PartMaterialAssignments()["a-old"]; got.MaterialID != "m-old" {
-		t.Errorf("a-old = %+v, want the previous assignment", got)
+	if rows := store.PartMaterialAssignments(); len(rows) != 2 || rows["a-rest"].MaterialID != "m-rest" {
+		t.Fatalf("expected REST with live insert: %+v", rows)
 	}
 	if got := store.PartMaterialAssignments()["a-live"]; got.PartID != "part-1" || got.MaterialID != "m-live" {
 		t.Errorf("a-live = %+v, want the MQTT assignment", got)
@@ -6939,8 +6930,8 @@ func TestStoreTelemetryOnChangeIgnoresClientSample(t *testing.T) {
 	if telemetryCallCount(client) != 0 {
 		t.Fatalf("GetPrintJobTelemetry calls = %d, want 0", telemetryCallCount(client))
 	}
-	if len(seen) != 2 || !seen[0] || !seen[1] {
-		t.Fatalf("OnChange cache empty = %v, want [true true]", seen)
+	if len(seen) != 1 || !seen[0] {
+		t.Fatalf("OnChange cache empty = %v, want [true] once for initial load", seen)
 	}
 }
 
@@ -7115,5 +7106,170 @@ func TestStoreJobStalePendingRead(t *testing.T) {
 	waitSnapshot(t, done)
 	if len(store.PrintJobs()) != 0 {
 		t.Fatalf("stale pending jobs %v", store.PrintJobs())
+	}
+}
+
+func TestStoreOverlappingDelete(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := &snapshotClient{printers: []printago.Printer{{ID: "lost"}}, blockGetPrinters: blockFirstCall(entered, release)}
+	s := printago.NewStore(c)
+	done := startRefresh(t, entered, func() { s.RefreshPrinters(t.Context()) })
+	applyEntity(t, s, printerTopic, entityEnvelope("DELETE", "printers", `"lost":null`, ""))
+	c.mu.Lock()
+	c.printers = nil
+	c.mu.Unlock()
+	s.RefreshPrinters(t.Context())
+	close(release)
+	waitSnapshot(t, done)
+	if len(s.Printers()) != 0 {
+		t.Fatal("old list resurrected deleted printer")
+	}
+}
+
+func TestStoreOverlappingMembership(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", Status: "pending"}}, activeJobs: []printago.PrintJob{{ID: "j", Status: "printing"}}, blockGetPrintJobs: blockFirstCall(entered, release)}
+	s := printago.NewStore(c)
+	done := startRefresh(t, entered, func() { s.RefreshPrintJobs(t.Context()) })
+	s.RefreshActivePrintJobs(t.Context())
+	applyPrintJobs(t, s, entityEnvelope("DELETE", "print_jobs", `"j":null`, ""))
+	close(release)
+	waitSnapshot(t, done)
+	if _, err := s.GetPrintJob(t.Context(), "j"); err == nil {
+		t.Fatal("old list resurrected deleted job")
+	}
+}
+
+func TestStoreUnchangedRefresh(t *testing.T) {
+	c := &snapshotClient{printers: []printago.Printer{{ID: "p", Tags: []string{"original"}}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	calls := countChanges(s)
+	s.RefreshPrinters(t.Context())
+	if calls() != 0 {
+		t.Error("identical refresh fired change")
+	}
+	s.Printers()["p"].Tags[0] = "alias"
+	if s.Printers()["p"].Tags[0] != "original" {
+		t.Error("reader mutated store")
+	}
+}
+
+func TestStoreScopedRepair(t *testing.T) {
+	c := &snapshotClient{}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	c.mu.Lock()
+	c.calls = nil
+	c.printers = []printago.Printer{{ID: "repaired"}}
+	c.mu.Unlock()
+	s.Enqueue(printerTopic, []byte("{"))
+	deadline := time.After(time.Second)
+	for len(s.Printers()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("malformed message never repaired")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.calls) != 1 {
+		t.Fatalf("unexpected reads %v", c.calls)
+	}
+}
+
+func TestStoreSnapshotChanges(t *testing.T) {
+	s := printago.NewStore(&snapshotClient{})
+	s.Connected(t.Context())
+	changes, stop := s.SubscribeChanges()
+	defer stop()
+	event := entityEnvelope("INSERT", "printers", `"p":{"id":"p","tags":["a"],"printingJobId":"j"}`, "")
+	applyEntity(t, s, printerTopic, event)
+	first := s.Snapshot()
+	if !first.Ready || first.Revisions[printago.PrintersChanged] == 0 {
+		t.Fatal("missing snapshot state")
+	}
+	select {
+	case got := <-changes:
+		if got != printago.PrintersChanged {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("no event")
+	}
+	first.Printers["p"].Tags[0] = "b"
+	*first.Printers["p"].PrintingJobID = "other"
+	if *s.Snapshot().Printers["p"].PrintingJobID != "j" {
+		t.Fatal("snapshot leaked")
+	}
+	applyEntity(t, s, printerTopic, event)
+	if s.Snapshot().Revision != first.Revision {
+		t.Fatal("duplicate advanced revision")
+	}
+	select {
+	case <-changes:
+		t.Fatal("duplicate notified")
+	default:
+	}
+	s.ConnectionLost()
+	if s.Snapshot().Ready {
+		t.Fatal("ready after disconnect")
+	}
+}
+
+func TestStoreNewerJobReadFinishesLast(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	active, finish := make(chan struct{}), make(chan struct{})
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "j", Status: "pending"}}, activeJobs: []printago.PrintJob{{ID: "j", Status: "printing"}}, blockGetPrintJobs: blockFirstCall(entered, release), blockGetActiveJobs: blockFirstCall(active, finish)}
+	s := printago.NewStore(c)
+	old := startRefresh(t, entered, func() { s.RefreshPrintJobs(t.Context()) })
+	recent := startRefresh(t, active, func() { s.RefreshActivePrintJobs(t.Context()) })
+	close(release)
+	waitSnapshot(t, old)
+	close(finish)
+	waitSnapshot(t, recent)
+	if job, err := s.GetPrintJob(t.Context(), "j"); err != nil || job.Status != "printing" {
+		t.Fatalf("older pending read won: %+v %v", job, err)
+	}
+}
+
+func TestStoreDrainBarrier(t *testing.T) {
+	s := printago.NewStore(&snapshotClient{printers: []printago.Printer{{ID: "p"}}})
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := startRefresh(t, entered, func() { s.ConnectedAfterDrain(t.Context(), blockFirstCall(entered, release)) })
+	if s.Snapshot().Ready {
+		t.Error("ready before inbox drained")
+	}
+	s.Enqueue(printerTopic, []byte(entityEnvelope("DELETE", "printers", `"p":null`, "")))
+	close(release)
+	waitSnapshot(t, done)
+	deadline := time.After(time.Second)
+	for {
+		snapshot := s.Snapshot()
+		if snapshot.Ready {
+			if len(snapshot.Printers) > 0 {
+				t.Fatal("ready before buffered delete")
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("never ready")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestStoreMalformedRow(t *testing.T) {
+	s := printago.NewStore(nil)
+	applyEntity(t, s, printerTopic, entityEnvelope("INSERT", "printers", `"p":{"id":"p","name":"valid"}`, ""))
+	for _, payload := range []string{entityEnvelope("UPDATE", "printers", `"p":null`, ""), entityEnvelope("UPDATE", "printers", "", "{\"p\":{\"name\":{\"old\":\"valid\"}}}")} {
+		if err := s.Apply(printerTopic, []byte(payload)); err == nil {
+			t.Error("invalid update accepted")
+		}
+		if s.Printers()["p"].Name != "valid" {
+			t.Error("lost good row")
+		}
 	}
 }

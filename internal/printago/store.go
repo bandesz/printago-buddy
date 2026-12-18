@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -59,6 +61,12 @@ type readStamp struct {
 
 // Store holds rows applied from entity messages.
 type Store struct {
+	readSequence   uint64
+	repairSequence uint64
+	revision       uint64
+	revisions      map[Change]uint64
+	listeners      map[chan Change]bool
+
 	jobReads      map[*jobRead]struct{}
 	jobs          map[string]PrintJob
 	activeJobs    map[string]PrintJob
@@ -86,7 +94,9 @@ type Store struct {
 	wake          chan struct{}
 	stopApply     bool
 	applyDone     chan struct{}
-	touched       map[string]map[string]struct{}
+	rowReads      map[*rowRead]bool
+	repair        map[string]uint64
+	repairing     map[string]bool
 	readyHold     map[string]bool
 	jobStatusHold map[string]string
 	inner         ClientInterface
@@ -123,25 +133,26 @@ type entityMessage struct {
 // That opening pause does not record a broker drop.
 func NewStore(inner ClientInterface) *Store {
 	s := &Store{
-		jobReads:      make(map[*jobRead]struct{}),
-		jobs:          map[string]PrintJob{},
-		activeJobs:    map[string]PrintJob{},
-		telemetry:     map[string]PrintTelemetry{},
-		printers:      map[string]Printer{},
-		slots:         map[string]PrinterSlot{},
-		materials:     map[string]Material{},
-		variants:      map[string]MaterialVariant{},
-		assignments:   map[string]PartMaterialAssignment{},
-		mqttAt:        map[string]time.Time{},
-		restAt:        map[string]time.Time{},
-		loadErr:       map[string]error{},
-		paused:        true,
-		idleWait:      applyIdleWait,
-		shortEvery:    refreshShortInterval,
-		statusEvery:   refreshStatusInterval,
-		wake:          make(chan struct{}, 1),
-		applyDone:     make(chan struct{}),
-		touched:       map[string]map[string]struct{}{},
+		revisions: make(map[Change]uint64), listeners: make(map[chan Change]bool),
+		jobReads:    make(map[*jobRead]struct{}),
+		jobs:        map[string]PrintJob{},
+		activeJobs:  map[string]PrintJob{},
+		telemetry:   map[string]PrintTelemetry{},
+		printers:    map[string]Printer{},
+		slots:       map[string]PrinterSlot{},
+		materials:   map[string]Material{},
+		variants:    map[string]MaterialVariant{},
+		assignments: map[string]PartMaterialAssignment{},
+		mqttAt:      map[string]time.Time{},
+		restAt:      map[string]time.Time{},
+		loadErr:     map[string]error{},
+		paused:      true,
+		idleWait:    applyIdleWait,
+		shortEvery:  refreshShortInterval,
+		statusEvery: refreshStatusInterval,
+		wake:        make(chan struct{}, 1),
+		applyDone:   make(chan struct{}),
+		rowReads:    make(map[*rowRead]bool), repair: map[string]uint64{}, repairing: map[string]bool{},
 		readyHold:     map[string]bool{},
 		jobStatusHold: map[string]string{},
 		inner:         inner,
@@ -159,11 +170,7 @@ func (s *Store) GetPrinters(context.Context) ([]Printer, error) {
 	}
 	out := make([]Printer, 0, len(s.printers))
 	for _, row := range s.printers {
-		if row.Tags != nil {
-			tags := make([]string, len(row.Tags))
-			copy(tags, row.Tags)
-			row.Tags = tags
-		}
+		row = copyPrinter(row)
 		out = append(out, row)
 	}
 	return out, nil
@@ -177,7 +184,7 @@ func (s *Store) GetPrinterSlots(context.Context) ([]PrinterSlot, error) {
 	}
 	out := make([]PrinterSlot, 0, len(s.slots))
 	for _, row := range s.slots {
-		out = append(out, row)
+		out = append(out, copySlot(row))
 	}
 	return out, nil
 }
@@ -203,7 +210,7 @@ func (s *Store) GetMaterialVariants(context.Context) ([]MaterialVariant, error) 
 	}
 	out := make([]MaterialVariant, 0, len(s.variants))
 	for _, row := range s.variants {
-		out = append(out, row)
+		out = append(out, copyVariant(row))
 	}
 	return out, nil
 }
@@ -221,6 +228,10 @@ func (s *Store) ConfirmPrinterReady(ctx context.Context, printerID string, ready
 	row, ok := s.printers[printerID]
 	if !ok {
 		return nil
+	}
+	s.recordRows(printersEntity, printerID)
+	if row.ConfirmedReady != ready {
+		s.publish(PrintersChanged)
 	}
 	row.ConfirmedReady = ready
 	s.printers[printerID] = row
@@ -527,6 +538,11 @@ func copyMaterialAssignments(in MaterialAssignments) MaterialAssignments {
 // The pause at entry does not record or clear a broker drop. A commit
 // unpauses and clears that drop.
 func (s *Store) Connected(ctx context.Context) {
+	s.ConnectedAfterDrain(ctx, func() {})
+}
+
+// ConnectedAfterDrain flushes the session inbox before committing the REST snapshot.
+func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	ctx = context.WithValue(ctx, recoveryRequest, true)
 	s.mu.Lock()
 	if ctx.Err() != nil {
@@ -537,6 +553,9 @@ func (s *Store) Connected(ctx context.Context) {
 	s.connection, s.cancelConnection = context.WithCancel(ctx)
 	s.generation++
 	gen := s.generation
+	clear(s.repair)
+	clear(s.repairing)
+	window := s.trackRows("")
 	read := s.trackJobs()
 	s.signal()
 	s.mu.Unlock()
@@ -563,31 +582,33 @@ func (s *Store) Connected(ctx context.Context) {
 		partIDs = unionPartIDs(partIDsFromJobs(jobs), partIDsFromJobs(activeJobs))
 	}
 	assignments, assignmentsErr := s.readAssignments(ctx, partIDs)
+	drain()
 
 	s.mu.Lock()
 	delete(s.jobReads, read)
+	delete(s.rowReads, window)
 	if s.generation != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
 	now := s.now()
 	if printersErr == nil {
-		s.replacePrinters(indexByID(printers, func(row Printer) string { return row.ID }))
+		s.saveRows(window, printersEntity, indexByID(printers, func(row Printer) string { return row.ID }), &s.printers)
 		s.restAt[printersEntity] = now
 	}
 	s.rememberRead(printersEntity, printersErr)
 	if slotsErr == nil {
-		s.slots = indexByID(slots, func(row PrinterSlot) string { return row.ID })
+		s.saveRows(window, printerSlotsEntity, indexByID(slots, func(row PrinterSlot) string { return row.ID }), &s.slots)
 		s.restAt[printerSlotsEntity] = now
 	}
 	s.rememberRead(printerSlotsEntity, slotsErr)
 	if materialsErr == nil {
-		s.materials = indexByID(materials, func(row Material) string { return row.ID })
+		s.saveRows(window, materialsEntity, indexByID(materials, func(row Material) string { return row.ID }), &s.materials)
 		s.restAt[materialsEntity] = now
 	}
 	s.rememberRead(materialsEntity, materialsErr)
 	if variantsErr == nil {
-		s.variants = indexByID(variants, func(row MaterialVariant) string { return row.ID })
+		s.saveRows(window, materialVariantsEntity, indexByID(variants, func(row MaterialVariant) string { return row.ID }), &s.variants)
 		s.restAt[materialVariantsEntity] = now
 	}
 	s.rememberRead(materialVariantsEntity, variantsErr)
@@ -604,7 +625,7 @@ func (s *Store) Connected(ctx context.Context) {
 	}
 	s.rememberRead(activePrintJobsEntity, activeErr)
 	if assignmentsErr == nil {
-		s.assignments = indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID })
+		s.saveRows(window, partAssignmentsEntity, indexByID(assignments, func(row PartMaterialAssignment) string { return row.ID }), &s.assignments)
 		s.restAt[partAssignmentsEntity] = now
 	}
 	s.epoch++
@@ -613,6 +634,7 @@ func (s *Store) Connected(ctx context.Context) {
 	s.queueReady = printersErr == nil && slotsErr == nil && jobsErr == nil && activeErr == nil
 	s.materialsReady = materialsErr == nil && variantsErr == nil
 	s.lostAt = time.Time{}
+	s.publish(HealthChanged)
 	var notify func()
 	if len(s.queue) == 0 {
 		notify = s.onChange
@@ -631,11 +653,12 @@ func (s *Store) Connected(ctx context.Context) {
 func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 	s.mu.Lock()
 	read, printers := s.trackJobs(), s.printerList()
+	read.list = activePrintJobsEntity
 	s.mu.Unlock()
 	jobs, err := s.readActivePrintJobs(ctx, printers)
 	s.mu.Lock()
 	delete(s.jobReads, read)
-	if s.staleRead(read.stamp) {
+	if s.staleRead(read.stamp) || read.superseded || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -644,12 +667,17 @@ func (s *Store) RefreshActivePrintJobs(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
+	before := s.revision
 	s.replaceJobs(activePrintJobsEntity, jobs, read)
+	s.repaired(activePrintJobsEntity, read.repairs[activePrintJobsEntity])
 	s.restAt[activePrintJobsEntity] = s.now()
 	s.activeKnown = true
 	s.rememberRead(activePrintJobsEntity, nil)
+	changed := s.revision != before
 	s.mu.Unlock()
-	s.changed()
+	if changed {
+		s.changed()
+	}
 }
 
 func (s *Store) storedPrinters() []Printer {
@@ -742,11 +770,12 @@ func isMissingPrintJob(err error) bool {
 func (s *Store) RefreshPrintJobs(ctx context.Context) {
 	s.mu.Lock()
 	read := s.trackJobs()
+	read.list = printJobsEntity
 	s.mu.Unlock()
 	jobs, err := s.inner.GetPrintJobs(ctx)
 	s.mu.Lock()
 	delete(s.jobReads, read)
-	if s.staleRead(read.stamp) {
+	if s.staleRead(read.stamp) || read.superseded || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -755,35 +784,25 @@ func (s *Store) RefreshPrintJobs(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
+	before := s.revision
 	s.replaceJobs(printJobsEntity, jobs, read)
+	s.repaired(printJobsEntity, read.repairs[printJobsEntity])
 	now := s.now()
 	s.restAt[printJobsEntity] = now
 	s.partBuildAt = now
 	s.rememberRead(printJobsEntity, nil)
+	changed := s.revision != before
 	s.mu.Unlock()
-	s.changed()
+	if changed {
+		s.changed()
+	}
 }
 
 // RefreshPartAssignments reads assignments for the current print jobs' part ids.
 func (s *Store) RefreshPartAssignments(ctx context.Context) {
-	stamp := s.beginTouch(partAssignmentsEntity)
-	rows, err := s.readAssignments(ctx, s.storedPartIDs())
-	s.mu.Lock()
-	touched := s.takeTouched(partAssignmentsEntity)
-	if s.staleRead(stamp) {
-		s.mu.Unlock()
-		return
-	}
-	if err != nil {
-		s.mu.Unlock()
-		return
-	}
-	if len(touched) == 0 {
-		s.assignments = indexByID(rows, func(row PartMaterialAssignment) string { return row.ID })
-	}
-	s.restAt[partAssignmentsEntity] = s.now()
-	s.mu.Unlock()
-	s.changed()
+	s.refreshIndexed(ctx, partAssignmentsEntity, func(ctx context.Context) ([]PartMaterialAssignment, error) {
+		return s.readAssignments(ctx, s.storedPartIDs())
+	}, func(row PartMaterialAssignment) string { return row.ID }, &s.assignments)
 }
 
 // RefreshPrinters reads printers outside the lock and replaces the stored printers.
@@ -791,7 +810,7 @@ func (s *Store) RefreshPrinters(ctx context.Context) {
 	s.refreshIndexed(ctx, printersEntity,
 		func(ctx context.Context) ([]Printer, error) { return s.inner.GetPrinters(ctx) },
 		func(row Printer) string { return row.ID },
-		func(rows map[string]Printer) { s.replacePrinters(rows) },
+		&s.printers,
 	)
 }
 
@@ -800,7 +819,7 @@ func (s *Store) RefreshPrinterSlots(ctx context.Context) {
 	s.refreshIndexed(ctx, printerSlotsEntity,
 		func(ctx context.Context) ([]PrinterSlot, error) { return s.inner.GetPrinterSlots(ctx) },
 		func(row PrinterSlot) string { return row.ID },
-		func(rows map[string]PrinterSlot) { s.slots = rows },
+		&s.slots,
 	)
 }
 
@@ -809,7 +828,7 @@ func (s *Store) RefreshMaterials(ctx context.Context) {
 	s.refreshIndexed(ctx, materialsEntity,
 		func(ctx context.Context) ([]Material, error) { return s.inner.GetMaterials(ctx) },
 		func(row Material) string { return row.ID },
-		func(rows map[string]Material) { s.materials = rows },
+		&s.materials,
 	)
 }
 
@@ -818,7 +837,7 @@ func (s *Store) RefreshMaterialVariants(ctx context.Context) {
 	s.refreshIndexed(ctx, materialVariantsEntity,
 		func(ctx context.Context) ([]MaterialVariant, error) { return s.inner.GetMaterialVariants(ctx) },
 		func(row MaterialVariant) string { return row.ID },
-		func(rows map[string]MaterialVariant) { s.variants = rows },
+		&s.variants,
 	)
 }
 
@@ -827,79 +846,116 @@ func (s *Store) refreshIndexed[T any](
 	collection string,
 	read func(context.Context) ([]T, error),
 	idOf func(T) string,
-	save func(map[string]T),
+	dest *map[string]T,
 ) {
-	stamp := s.beginTouch(collection)
+	s.mu.Lock()
+	window := s.trackRows(collection)
+	s.mu.Unlock()
 	rows, err := read(ctx)
 	s.mu.Lock()
-	touched := s.takeTouched(collection)
-	if s.staleRead(stamp) {
+	delete(s.rowReads, window)
+	if s.staleRead(window.stamp) || ctx.Err() != nil || window.superseded {
 		s.mu.Unlock()
 		return
 	}
+	s.rememberRead(collection, err)
 	if err != nil {
-		s.rememberRead(collection, err)
 		s.mu.Unlock()
 		return
 	}
-	if len(touched) == 0 {
-		save(indexByID(rows, idOf))
-	}
+	before := s.revision
+	s.saveRows(window, collection, indexByID(rows, idOf), dest)
 	s.restAt[collection] = s.now()
-	s.rememberRead(collection, nil)
+	s.repaired(collection, window.repair)
+	changed := s.revision != before
 	s.mu.Unlock()
-	s.changed()
-}
-
-// beginTouch opens the window of ids applied while this collection is read.
-func (s *Store) beginTouch(collection string) readStamp {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.touched[collection] = map[string]struct{}{}
-	return readStamp{generation: s.generation, epoch: s.epoch}
-}
-
-// takeTouched closes the window and returns the ids applied during it.
-// The caller holds s.mu.
-func (s *Store) takeTouched(collection string) map[string]struct{} {
-	ids := s.touched[collection]
-	delete(s.touched, collection)
-	if ids == nil {
-		return map[string]struct{}{}
+	if changed {
+		s.changed()
 	}
-	return ids
 }
 
-// noteTouched records an id applied while collection's refresh window is open.
-// The caller holds s.mu.
-func (s *Store) noteTouched(collection, id string) {
-	ids := s.touched[collection]
-	if ids == nil {
-		return
+// A separate window per read preserves deletion fences even for absent rows.
+type rowRead struct {
+	sequence   uint64
+	stamp      readStamp
+	collection string
+	touched    map[string]map[string]bool
+	superseded bool
+	repair     uint64
+}
+
+func (s *Store) trackRows(collection string) *rowRead {
+	s.readSequence++
+	w := &rowRead{sequence: s.readSequence, stamp: readStamp{s.generation, s.epoch}, collection: collection, touched: make(map[string]map[string]bool), repair: s.repair[collection]}
+	s.rowReads[w] = true
+	return w
+}
+
+func (s *Store) recordRows(collection, id string) {
+	for w := range s.rowReads {
+		if w.collection != "" && w.collection != collection {
+			continue
+		}
+		if w.touched[collection] == nil {
+			w.touched[collection] = map[string]bool{}
+		}
+		w.touched[collection][id] = true
 	}
-	ids[id] = struct{}{}
 }
 
-// noteCollectionTouched records that any row in collection was applied during
-// its refresh. Non-job merges only care that the set is non-empty.
-func (s *Store) noteCollectionTouched(collection string) {
-	s.noteTouched(collection, "*")
+func (s *Store) saveRows[T any](window *rowRead, collection string, next map[string]T, dest *map[string]T) {
+	for w := range s.rowReads {
+		if w.collection == collection && w.stamp == window.stamp && w.sequence < window.sequence {
+			w.superseded = true
+		}
+	}
+	for id := range window.touched[collection] {
+		if row, ok := (*dest)[id]; ok {
+			next[id] = row
+		} else {
+			delete(next, id)
+		}
+	}
+	if printers, ok := any(next).(map[string]Printer); ok {
+		for id, p := range printers {
+			if !window.touched[collection][id] {
+				printers[id] = s.applyReadyHold(id, p)
+			}
+		}
+	}
+	if s.restAt[collection].IsZero() || !reflect.DeepEqual(*dest, next) {
+		s.publish(collectionChange[collection])
+	}
+	*dest = next
 }
 
 // Each in-flight job read tracks both indexes, including deletions of absent IDs.
 type jobRead struct {
+	sequence      uint64
+	list          string
+	superseded    bool
 	stamp         readStamp
 	touched       map[string]bool
 	lifecycleOnly bool
+	repairs       map[string]uint64
 }
 
 func (s *Store) trackJobs() *jobRead {
-	read := &jobRead{stamp: readStamp{s.generation, s.epoch}, touched: make(map[string]bool)}
+	s.readSequence++
+	read := &jobRead{sequence: s.readSequence, repairs: maps.Clone(s.repair), stamp: readStamp{s.generation, s.epoch}, touched: make(map[string]bool)}
 	s.jobReads[read] = struct{}{}
 	return read
 }
 
 func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
+	if s.restAt[collection].IsZero() {
+		s.publish(collectionChange[collection])
+	}
+	for other := range s.jobReads {
+		if other.list == collection && other.sequence < read.sequence {
+			other.superseded = true
+		}
+	}
 	index := s.jobs
 	if collection == activePrintJobsEntity {
 		index = s.activeJobs
@@ -907,7 +963,7 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 	next := indexByID(rows, func(job PrintJob) string { return job.ID })
 	for id := range index {
 		if _, ok := next[id]; !ok && !read.touched[id] {
-			s.transitionJob(id, PrintJob{})
+			s.writeJob(read, id, PrintJob{})
 		}
 	}
 	for id, job := range next {
@@ -918,7 +974,7 @@ func (s *Store) replaceJobs(collection string, rows []PrintJob, read *jobRead) {
 		if job.Status == "" && collection == printJobsEntity {
 			job.Status = "pending"
 		}
-		s.transitionJob(id, s.applyJobStatusHold(id, job))
+		s.writeJob(read, id, s.applyJobStatusHold(id, job))
 	}
 }
 
@@ -939,7 +995,7 @@ const (
 func (s *Store) automationConnection(kind AutomationKind) context.Context {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.paused || s.draining || !s.queueReady || (kind == FilamentAutomation && !s.materialsReady) {
+	if !s.readyLocked(kind) {
 		return nil
 	}
 	return s.connection
@@ -989,6 +1045,7 @@ func (s *Store) ConnectionLost() {
 	s.pauseAutomation()
 	s.queue = nil
 	s.lostAt = s.now()
+	s.publish(HealthChanged)
 	s.generation++
 	s.signal()
 }
@@ -1129,14 +1186,23 @@ func (s *Store) changed() {
 
 func (s *Store) runApply() {
 	defer close(s.applyDone)
+	var dirtyGeneration uint64
+	dirty := false
 	for {
 		batch, gen := s.waitBatch()
 		if batch == nil {
 			return
 		}
+		s.mu.Lock()
+		before := s.revision
+		s.mu.Unlock()
 		s.applyQueued(batch, gen)
-		if s.coalesce(gen) {
-			s.fireOnChange(gen)
+		s.mu.Lock()
+		dirty = before != s.revision || (dirty && dirtyGeneration == gen)
+		dirtyGeneration = gen
+		s.mu.Unlock()
+		if dirty && s.coalesce(gen) {
+			dirty = !s.fireOnChange(gen)
 		}
 	}
 }
@@ -1169,7 +1235,10 @@ func (s *Store) applyQueued(batch []queuedMessage, gen uint64) {
 	}
 	s.mu.Lock()
 	if s.generation == gen && len(s.queue) == 0 {
-		s.draining = false
+		if s.draining {
+			s.draining = false
+			s.publish(HealthChanged)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -1201,16 +1270,19 @@ func (s *Store) coalesce(gen uint64) bool {
 	}
 }
 
-func (s *Store) fireOnChange(gen uint64) {
+func (s *Store) fireOnChange(gen uint64) bool {
 	s.mu.Lock()
 	fn := s.onChange
 	paused := s.paused || s.generation != gen
 	pending := len(s.queue) > 0
 	s.mu.Unlock()
-	if paused || pending || fn == nil {
-		return
+	if paused || pending {
+		return false
 	}
-	fn()
+	if fn != nil {
+		fn()
+	}
+	return true
 }
 
 func (s *Store) signal() {
@@ -1330,14 +1402,47 @@ func (s *Store) applyLocked(topic string, payload []byte) error {
 	default:
 		return nil
 	}
+	stamp := readStamp{s.generation, s.epoch}
 	msg, ok := decodeEntity(topic, payload, suffix)
 	if !ok {
+		s.scheduleRepair(suffix)
 		return nil
 	}
-	if suffix == printJobsEntity {
-		return s.applyPrintJobs(msg)
+	invalid := false
+	if msg.Action != "DELETE" {
+		for id, raw := range msg.Entities {
+			if len(raw) == 0 || raw[0] != '{' {
+				delete(msg.Entities, id)
+				invalid = true
+			}
+		}
+		for id, fields := range msg.Changes {
+			if _, full := msg.Entities[id]; full {
+				continue
+			}
+			for _, field := range fields {
+				if len(field.New) == 0 {
+					delete(msg.Changes, id)
+					invalid = true
+					break
+				}
+			}
+		}
 	}
-	return s.applyRows(suffix, msg)
+	var err error
+	if suffix == printJobsEntity {
+		err = s.applyPrintJobs(msg)
+	} else {
+		err = s.applyRows(suffix, msg)
+	}
+	if invalid {
+		err = errors.Join(err, errors.New("invalid MQTT row or missing new value"))
+	}
+	if err != nil && !s.staleRead(stamp) {
+		dropEntity(topic, "invalid entity update")
+		s.scheduleRepair(suffix)
+	}
+	return err
 }
 
 func decodeEntity(topic string, payload []byte, suffix string) (entityMessage, bool) {
@@ -1386,65 +1491,79 @@ func (s *Store) applyPrintJobs(msg entityMessage) error {
 }
 
 func (s *Store) applyRows(suffix string, msg entityMessage) error {
-	switch msg.Action {
-	case "INSERT", "UPDATE":
-		changed, err := s.upsertRows(suffix, msg)
-		if err != nil {
-			return err
-		}
-		if changed {
-			s.touch(suffix)
-			s.noteCollectionTouched(suffix)
-		}
-		return nil
-	case "DELETE":
-		if s.deleteRows(suffix, msg) {
-			s.touch(suffix)
-			s.noteCollectionTouched(suffix)
-		}
-		return nil
-	default:
-		return nil
+	for id := range msg.Entities {
+		s.recordRows(suffix, id)
 	}
+	for id := range msg.Changes {
+		s.recordRows(suffix, id)
+	}
+	var changed bool
+	var err error
+	if msg.Action == "DELETE" {
+		changed = s.deleteRows(suffix, msg)
+	} else {
+		changed, err = s.upsertRows(suffix, msg)
+	}
+	if changed {
+		s.touch(suffix)
+		s.publish(collectionChange[suffix])
+	}
+	return err
 }
 
 // PrintJobs returns the stored print jobs keyed by id.
 func (s *Store) PrintJobs() map[string]PrintJob {
-	return s.jobs
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneRows(s.jobs, copyPrintJob)
 }
 
 // Printers returns the stored printers keyed by id.
 func (s *Store) Printers() map[string]Printer {
-	return s.printers
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneRows(s.printers, copyPrinter)
 }
 
 // PrinterSlots returns the stored printer slots keyed by id.
 func (s *Store) PrinterSlots() map[string]PrinterSlot {
-	return s.slots
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneRows(s.slots, copySlot)
 }
 
 // Materials returns the stored materials keyed by id.
 func (s *Store) Materials() map[string]Material {
-	return s.materials
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.materials)
 }
 
 // MaterialVariants returns the stored material variants keyed by id.
 func (s *Store) MaterialVariants() map[string]MaterialVariant {
-	return s.variants
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneRows(s.variants, copyVariant)
 }
 
 // PartMaterialAssignments returns the stored part assignments keyed by assignment id.
 func (s *Store) PartMaterialAssignments() map[string]PartMaterialAssignment {
-	return s.assignments
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.assignments)
 }
 
 // SetNow injects the clock used for collection timestamps and stale text.
 func (s *Store) SetNow(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.now = now
 }
 
 // MQTTAt returns the last time a message changed that collection.
 func (s *Store) MQTTAt(collection string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.mqttAt[collection]
 }
 
@@ -1492,12 +1611,32 @@ func (s *Store) indexedJob(id string) (PrintJob, bool) {
 	return job, ok
 }
 
-// transitionJob is the sole membership writer. An empty job removes the ID.
+// transitionJob applies a stream event or local action. An empty job removes the ID.
 func (s *Store) transitionJob(id string, job PrintJob) {
+	s.writeJob(nil, id, job)
+}
+
+func (s *Store) writeJob(source *jobRead, id string, job PrintJob) {
 	// A PATCH can still apply to the latest fields after an ordinary edit.
 	// REST reads must yield to every write, even deletes of absent IDs.
 	prev, known := s.indexedJob(id)
+	defer func() {
+		current, exists := s.indexedJob(id)
+		if exists == known && reflect.DeepEqual(prev, current) {
+			return
+		}
+		if prev.Status == "pending" || current.Status == "pending" {
+			s.publish(PendingChanged)
+		}
+		if activePrintJobStatus(prev.Status) || activePrintJobStatus(current.Status) {
+			s.publish(ActiveChanged)
+		}
+	}()
 	for read := range s.jobReads {
+		// Earlier lists cannot fence a later list or a point recovery.
+		if source != nil && !read.lifecycleOnly && (read.list == "" || read.sequence > source.sequence) {
+			continue
+		}
 		if !read.lifecycleOnly || !known || job.Hidden || prev.Status != job.Status {
 			read.touched[id] = true
 		}
@@ -1645,13 +1784,6 @@ func (s *Store) deletePrintJobs(msg entityMessage) bool {
 	return changed
 }
 
-func (s *Store) replacePrinters(rows map[string]Printer) {
-	for id, row := range rows {
-		rows[id] = s.applyReadyHold(id, row)
-	}
-	s.printers = rows
-}
-
 // applyJobStatusHold writes a posted active status back onto job until a
 // decoded status echoes it. The caller holds s.mu.
 func (s *Store) applyJobStatusHold(id string, job PrintJob) PrintJob {
@@ -1692,8 +1824,7 @@ func (s *Store) upsertPrinters(msg entityMessage) (bool, error) {
 		if err := json.Unmarshal(raw, &row); err != nil {
 			return changed, fmt.Errorf("%s: %w", id, err)
 		}
-		s.printers[id] = s.applyReadyHold(id, row)
-		changed = true
+		changed = putRow(s.printers, id, s.applyReadyHold(id, row)) || changed
 	}
 	if msg.Action != "UPDATE" {
 		return changed, nil
@@ -1713,8 +1844,7 @@ func (s *Store) upsertPrinters(msg entityMessage) (bool, error) {
 		if _, carries := fields["confirmedReady"]; carries {
 			row = s.applyReadyHold(id, row)
 		}
-		s.printers[id] = row
-		changed = true
+		changed = putRow(s.printers, id, row) || changed
 	}
 	return changed, nil
 }
@@ -1765,8 +1895,7 @@ func upsertMap[T any](rows map[string]T, msg entityMessage, accept func(T) bool)
 		if accept != nil && !accept(row) {
 			continue
 		}
-		rows[id] = row
-		changed = true
+		changed = putRow(rows, id, row) || changed
 	}
 	if msg.Action != "UPDATE" {
 		return changed, nil
@@ -1786,10 +1915,17 @@ func upsertMap[T any](rows map[string]T, msg entityMessage, accept func(T) bool)
 		if accept != nil && !accept(row) {
 			continue
 		}
-		rows[id] = row
-		changed = true
+		changed = putRow(rows, id, row) || changed
 	}
 	return changed, nil
+}
+
+func putRow[T any](rows map[string]T, id string, row T) bool {
+	if prev, known := rows[id]; known && reflect.DeepEqual(prev, row) {
+		return false
+	}
+	rows[id] = row
+	return true
 }
 
 func mergeRow[T any](prev T, id string, fields map[string]fieldChange) (T, error) {
