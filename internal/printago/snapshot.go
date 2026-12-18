@@ -101,6 +101,9 @@ func (s *Store) readyLocked(kind AutomationKind) bool {
 		return false
 	}
 	for collection := range s.repair {
+		if collection == partAssignmentsEntity {
+			continue
+		}
 		if kind == QueueAutomation && (collection == materialsEntity || collection == materialVariantsEntity) {
 			continue
 		}

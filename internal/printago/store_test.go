@@ -268,13 +268,13 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 			t.Errorf("insert = %+v, want id p1 name A1 tag filament_pla", got)
 		}
 
-		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "A2"}`, ""))
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "A2"}`, ""))
 		got = storedPrinter(t, store, "p1")
 		if got.Name != "A2" {
 			t.Errorf("name = %q, want A2", got.Name)
 		}
-		if got.ID != "" || got.Tags != nil {
-			t.Errorf("omitted fields id %q tags %#v, want zero values", got.ID, got.Tags)
+		if got.ID != "p1" || got.Tags != nil {
+			t.Errorf("id %q tags %#v, want p1 and nil tags", got.ID, got.Tags)
 		}
 		if store.Printers()["p2"].Name != "keep" {
 			t.Errorf("p2 = %+v, want the other printer kept", store.Printers()["p2"])
@@ -293,12 +293,12 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 			t.Errorf("insert = %+v, want %+v", got, want)
 		}
 
-		applyEntity(t, store, slotTopic, entityEnvelope("UPDATE", "printer_slots", `"s1": {"printerId": "p2"}`, ""))
+		applyEntity(t, store, slotTopic, entityEnvelope("UPDATE", "printer_slots", `"s1": {"id": "s1", "printerId": "p2"}`, ""))
 		got = storedSlot(t, store, "s1")
 		if got.PrinterID != "p2" {
 			t.Errorf("printerId = %q, want p2", got.PrinterID)
 		}
-		if got.ID != "" || got.MaterialID != nil || got.VariantID != nil || got.AmsIndex != 0 || got.SlotIndex != 0 {
+		if got.ID != "s1" || got.MaterialID != nil || got.VariantID != nil || got.AmsIndex != 0 || got.SlotIndex != 0 {
 			t.Errorf("omitted fields = %+v, want zero values", got)
 		}
 	})
@@ -312,9 +312,9 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 			t.Errorf("insert = %+v, want PLA Basic", got)
 		}
 
-		applyEntity(t, store, materialTopic, entityEnvelope("UPDATE", "materials", `"m1": {"name": "PETG"}`, ""))
+		applyEntity(t, store, materialTopic, entityEnvelope("UPDATE", "materials", `"m1": {"id": "m1", "name": "PETG"}`, ""))
 		got = storedMaterial(t, store, "m1")
-		if got != (printago.Material{Name: "PETG"}) {
+		if got != (printago.Material{ID: "m1", Name: "PETG"}) {
 			t.Errorf("update = %+v, want name PETG and zero values for omitted fields", got)
 		}
 	})
@@ -330,9 +330,9 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 			t.Errorf("insert = %+v, want %+v", got, want)
 		}
 
-		applyEntity(t, store, variantTopic, entityEnvelope("UPDATE", "material_variants", `"v1": {"name": "Cyan"}`, ""))
+		applyEntity(t, store, variantTopic, entityEnvelope("UPDATE", "material_variants", `"v1": {"id": "v1", "name": "Cyan"}`, ""))
 		got = storedVariant(t, store, "v1")
-		if got != (printago.MaterialVariant{Name: "Cyan"}) {
+		if got != (printago.MaterialVariant{ID: "v1", Name: "Cyan"}) {
 			t.Errorf("update = %+v, want name Cyan and zero values for omitted fields", got)
 		}
 	})
@@ -350,9 +350,9 @@ func TestStoreApplyOtherUpsertsByID(t *testing.T) {
 			t.Fatal("assignment was stored by partId")
 		}
 
-		applyEntity(t, store, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", `"a1": {"partId": "part-1", "priority": 4}`, ""))
+		applyEntity(t, store, assignmentTopic, entityEnvelope("UPDATE", "part_material_assignments", `"a1": {"id": "a1", "partId": "part-1", "priority": 4}`, ""))
 		got = storedAssignment(t, store, "a1")
-		if got != (printago.PartMaterialAssignment{PartID: "part-1", Priority: 4}) {
+		if got != (printago.PartMaterialAssignment{ID: "a1", PartID: "part-1", Priority: 4}) {
 			t.Errorf("update = %+v, want partId part-1 priority 4 and zero values for omitted fields", got)
 		}
 	})
@@ -5272,7 +5272,7 @@ func TestStoreDataStatusUsesNewerClock(t *testing.T) {
 		}
 		later := start.Add(2 * time.Minute)
 		setClock(clock, later)
-		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "MQTT"}`, ""))
+		applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "MQTT"}`, ""))
 		refreshExcept(store, "printers")
 		if got := store.DataStatusText(); got != "" {
 			t.Fatalf("DataStatusText = %q, want empty when mqttAt is newer than restAt", got)
@@ -5582,7 +5582,7 @@ func TestStoreDataStatusRefreshesDoNotChangeText(t *testing.T) {
 	store.RefreshMaterialVariants(ctx)
 	store.RefreshPartAssignments(ctx)
 	store.RefreshActivePrintJobs(ctx)
-	applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"name": "MQTT"}`, ""))
+	applyEntity(t, store, printerTopic, entityEnvelope("UPDATE", "printers", `"p1": {"id": "p1", "name": "MQTT"}`, ""))
 	if !store.PartBuildAt().Equal(aged) {
 		t.Fatalf("partBuildAt = %s, want %s", store.PartBuildAt(), aged)
 	}
@@ -7271,5 +7271,102 @@ func TestStoreMalformedRow(t *testing.T) {
 		if s.Printers()["p"].Name != "valid" {
 			t.Error("lost good row")
 		}
+	}
+}
+
+func TestStoreUnknownPatchDuringRead(t *testing.T) {
+	for _, collection := range []string{"printers", "printer_slots"} {
+		t.Run(collection, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			c := &snapshotClient{printers: []printago.Printer{{ID: "row"}}, slots: []printago.PrinterSlot{{ID: "row"}}}
+			s := printago.NewStore(c)
+			refresh := s.RefreshPrinters
+			block := blockFirstCall(entered, release)
+			if collection == "printers" {
+				c.blockGetPrinters = block
+			} else {
+				c.blockGetPrinterSlots = block
+				refresh = s.RefreshPrinterSlots
+			}
+			done := startRefresh(t, entered, func() { refresh(t.Context()) })
+			applyEntity(t, s, collection, entityEnvelope("UPDATE", collection, "", `{"row":{"printerId":{"new":"p"},"name":{"new":"A"}}}`))
+			close(release)
+			waitSnapshot(t, done)
+			if s.Printers()["row"].ID == "" && s.PrinterSlots()["row"].ID == "" {
+				t.Fatal("partial update acted as deletion")
+			}
+		})
+	}
+}
+
+func TestStoreMalformedIdentity(t *testing.T) {
+	for _, collection := range []string{"printers", "printer_slots", "materials", "material_variants", "part_material_assignments"} {
+		t.Run(collection, func(t *testing.T) {
+			s := printago.NewStore(nil)
+			applyEntity(t, s, collection, entityEnvelope("INSERT", collection, `"row":{"id":"row","partId":"part","name":"old"}`, ""))
+			before := s.Snapshot()
+			for _, payload := range []string{entityEnvelope("UPDATE", collection, `"row":{}`, ""), entityEnvelope("UPDATE", collection, `"row":{"id":"other","partId":"part"}`, ""), entityEnvelope("UPDATE", collection, "", `{"row":{"id":{"new":"other"}}}`)} {
+				if s.Apply(collection, []byte(payload)) == nil || !reflect.DeepEqual(before, s.Snapshot()) {
+					t.Errorf("accepted %s", payload)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreOptionalAssignmentRepair(t *testing.T) {
+	part := "part"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "job", Status: "pending", PartID: &part}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	c.mu.Lock()
+	c.blockGetAssignments = blockFirstCall(entered, release)
+	c.mu.Unlock()
+	s.Enqueue(assignmentTopic, []byte("{"))
+	waitSnapshot(t, entered)
+	if snap := s.Snapshot(); !snap.Ready || !snap.FilamentReady {
+		t.Fatal("optional repair blocked automation")
+	}
+}
+
+func TestStoreRowRecovery(t *testing.T) {
+	for name, payload := range map[string]string{
+		"unknown patch":  entityEnvelope("UPDATE", "printers", "", `{"row":{"name":{"new":"fresh"}}}`),
+		"empty object":   entityEnvelope("UPDATE", "printers", `"row":{}`, ""),
+		"wrong identity": entityEnvelope("UPDATE", "printers", `"row":{"id":"other"}`, ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &snapshotClient{}
+			s := printago.NewStore(c)
+			s.Connected(t.Context())
+			entered, release := make(chan struct{}), make(chan struct{})
+			c.mu.Lock()
+			c.printers = []printago.Printer{{ID: "row", Name: "fresh"}}
+			c.blockGetPrinters = blockFirstCall(entered, release)
+			c.calls = nil
+			c.mu.Unlock()
+			s.Enqueue(printerTopic, []byte(payload))
+			waitSnapshot(t, entered)
+			snap := s.Snapshot()
+			close(release)
+			if snap.Ready || snap.FilamentReady {
+				t.Fatal("ready during printer repair")
+			}
+			deadline := time.After(time.Second)
+			for !s.Snapshot().Ready {
+				select {
+				case <-deadline:
+					t.Fatal("never repaired")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if len(c.calls) != 1 || s.Printers()["row"].Name != "fresh" {
+				t.Fatalf("unexpected repair %v", c.calls)
+			}
+		})
 	}
 }

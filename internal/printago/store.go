@@ -1491,15 +1491,17 @@ func (s *Store) applyPrintJobs(msg entityMessage) error {
 }
 
 func (s *Store) applyRows(suffix string, msg entityMessage) error {
-	for id := range msg.Entities {
-		s.recordRows(suffix, id)
-	}
-	for id := range msg.Changes {
-		s.recordRows(suffix, id)
-	}
 	var changed bool
 	var err error
 	if msg.Action == "DELETE" {
+		for id := range msg.Entities {
+			s.recordRows(suffix, id)
+		}
+		if len(msg.Entities) == 0 {
+			for id := range msg.Changes {
+				s.recordRows(suffix, id)
+			}
+		}
 		changed = s.deleteRows(suffix, msg)
 	} else {
 		changed, err = s.upsertRows(suffix, msg)
@@ -1817,52 +1819,18 @@ func (s *Store) applyReadyHold(id string, row Printer) Printer {
 	return row
 }
 
-func (s *Store) upsertPrinters(msg entityMessage) (bool, error) {
-	changed := false
-	for id, raw := range msg.Entities {
-		var row Printer
-		if err := json.Unmarshal(raw, &row); err != nil {
-			return changed, fmt.Errorf("%s: %w", id, err)
-		}
-		changed = putRow(s.printers, id, s.applyReadyHold(id, row)) || changed
-	}
-	if msg.Action != "UPDATE" {
-		return changed, nil
-	}
-	for id, fields := range msg.Changes {
-		if _, ok := msg.Entities[id]; ok {
-			continue
-		}
-		prev, ok := s.printers[id]
-		if !ok {
-			continue
-		}
-		row, err := mergeRow(prev, id, fields)
-		if err != nil {
-			return changed, err
-		}
-		if _, carries := fields["confirmedReady"]; carries {
-			row = s.applyReadyHold(id, row)
-		}
-		changed = putRow(s.printers, id, row) || changed
-	}
-	return changed, nil
-}
-
 func (s *Store) upsertRows(suffix string, msg entityMessage) (bool, error) {
 	switch suffix {
 	case printersEntity:
-		return s.upsertPrinters(msg)
+		return upsertMap(s, s.printers, msg, func(row Printer) string { return row.ID })
 	case printerSlotsEntity:
-		return upsertMap(s.slots, msg, nil)
+		return upsertMap(s, s.slots, msg, func(row PrinterSlot) string { return row.ID })
 	case materialsEntity:
-		return upsertMap(s.materials, msg, nil)
+		return upsertMap(s, s.materials, msg, func(row Material) string { return row.ID })
 	case materialVariantsEntity:
-		return upsertMap(s.variants, msg, nil)
+		return upsertMap(s, s.variants, msg, func(row MaterialVariant) string { return row.ID })
 	case partAssignmentsEntity:
-		return upsertMap(s.assignments, msg, func(row PartMaterialAssignment) bool {
-			return row.PartID != ""
-		})
+		return upsertMap(s, s.assignments, msg, func(row PartMaterialAssignment) string { return row.ID })
 	default:
 		return false, nil
 	}
@@ -1885,39 +1853,54 @@ func (s *Store) deleteRows(suffix string, msg entityMessage) bool {
 	}
 }
 
-func upsertMap[T any](rows map[string]T, msg entityMessage, accept func(T) bool) (bool, error) {
+func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity func(T) string) (bool, error) {
 	changed := false
+	var errs []error
+	store := func(id string, row T, fields map[string]fieldChange) {
+		if id == "" || identity(row) != id {
+			errs = append(errs, fmt.Errorf("%s: invalid entity ID", id))
+			return
+		}
+		switch v := any(row).(type) {
+		case Printer:
+			if _, carries := fields["confirmedReady"]; fields == nil || carries {
+				row = any(s.applyReadyHold(id, v)).(T)
+			}
+		case PartMaterialAssignment:
+			if v.PartID == "" {
+				return
+			}
+		}
+		s.recordRows(msg.EntityType, id)
+		changed = putRow(rows, id, row) || changed
+	}
 	for id, raw := range msg.Entities {
 		var row T
 		if err := json.Unmarshal(raw, &row); err != nil {
-			return changed, fmt.Errorf("%s: %w", id, err)
-		}
-		if accept != nil && !accept(row) {
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 			continue
 		}
-		changed = putRow(rows, id, row) || changed
-	}
-	if msg.Action != "UPDATE" {
-		return changed, nil
+		store(id, row, nil)
 	}
 	for id, fields := range msg.Changes {
-		if _, ok := msg.Entities[id]; ok {
+		if _, full := msg.Entities[id]; full {
 			continue
 		}
 		prev, ok := rows[id]
-		if !ok {
+		if !ok || msg.Action != "UPDATE" {
+			// No baseline to patch. Let any in-flight list populate it and
+			// reconcile against a list started after this event.
+			s.scheduleRepair(msg.EntityType)
 			continue
 		}
 		row, err := mergeRow(prev, id, fields)
 		if err != nil {
-			return changed, err
-		}
-		if accept != nil && !accept(row) {
+			errs = append(errs, err)
 			continue
 		}
-		changed = putRow(rows, id, row) || changed
+		store(id, row, fields)
 	}
-	return changed, nil
+	return changed, errors.Join(errs...)
 }
 
 func putRow[T any](rows map[string]T, id string, row T) bool {
