@@ -37,13 +37,11 @@ type Hub struct {
 	printersSucceeded bool
 	// seq is the next read's start order. queueApplied and printersApplied are
 	// the newest start orders whose queue view and printers view were committed.
-	// A queue-only commit does not advance printersApplied. dataStatus and
-	// nextPrinter are the texts last queued for the existing clients. Opening a
-	// socket does not move them. All of these are guarded by mu.
+	// A queue-only commit does not advance printersApplied. nextPrinter is the
+	// badge last queued for the existing clients. All of these are guarded by mu.
 	seq              uint64
 	queueApplied     uint64
 	printersApplied  uint64
-	dataStatus       string
 	nextPrinter      string
 	nextPrinterKnown bool
 }
@@ -55,10 +53,12 @@ type liveConn struct {
 	// mu guards Conn.Write and Conn.Ping. It is never held while Hub.mu is held.
 	mu sync.Mutex
 
-	// pending, writing, and closed are guarded by Hub.mu.
-	pending []LiveMessage
-	writing bool
-	closed  bool
+	// Guarded by Hub.mu. An opening snapshot may have newer health than
+	// the last refresh, so compare against this socket's last queued text.
+	dataStatus string
+	pending    []LiveMessage
+	writing    bool
+	closed     bool
 }
 
 // printersLiveView is one rendered printers fragment, ready to compare.
@@ -171,10 +171,6 @@ func (h *Hub) Refresh(ctx context.Context) {
 	}
 	text := h.server.dataStatusText()
 	var status []LiveMessage
-	if text != h.dataStatus {
-		status = append(status, LiveMessage{Type: "data-status", Text: text})
-		h.dataStatus = text
-	}
 	if badge, known := nextPrinterFrame(commitPrinters, printersBadgeKnown, printersBadge, commitQueue, next); known {
 		if !h.nextPrinterKnown || badge != h.nextPrinter {
 			status = append(status, LiveMessage{Type: "next-printer", Text: badge})
@@ -183,7 +179,7 @@ func (h *Hub) Refresh(ctx context.Context) {
 		}
 	}
 	timeout := h.writeTimeout
-	starters := h.enqueuePages(h.clientSlice(), queueMsgs, printerMsgs, status)
+	starters := h.enqueuePages(h.clientSlice(), queueMsgs, printerMsgs, text, status)
 	h.mu.Unlock()
 
 	broadcastCtx := ctx
@@ -293,7 +289,7 @@ func (h *Hub) openClient(client *liveConn) ([]*liveConn, time.Duration, time.Dur
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.clients[client] = struct{}{}
-	text := h.server.dataStatusText()
+	client.dataStatus = h.server.dataStatusText()
 	var snap LiveMessage
 	if client.page == "printers" {
 		html := ""
@@ -311,7 +307,7 @@ func (h *Hub) openClient(client *liveConn) ([]*liveConn, time.Duration, time.Dur
 	}
 	starters := h.enqueue([]*liveConn{client}, []LiveMessage{
 		snap,
-		{Type: "data-status", Text: text},
+		{Type: "data-status", Text: client.dataStatus},
 	})
 	return starters, h.writeTimeout, h.pingEvery
 }
@@ -346,7 +342,7 @@ func (h *Hub) enqueue(clients []*liveConn, msgs []LiveMessage) []*liveConn {
 
 // enqueuePages appends the diff for each client's page, then status when it changed.
 // The caller holds h.mu. Clients that were not already writing are returned so the caller can start them.
-func (h *Hub) enqueuePages(clients []*liveConn, queueMsgs, printerMsgs, status []LiveMessage) []*liveConn {
+func (h *Hub) enqueuePages(clients []*liveConn, queueMsgs, printerMsgs []LiveMessage, text string, status []LiveMessage) []*liveConn {
 	var starters []*liveConn
 	for _, client := range clients {
 		if client.closed {
@@ -357,6 +353,10 @@ func (h *Hub) enqueuePages(clients []*liveConn, queueMsgs, printerMsgs, status [
 			msgs = append(msgs, printerMsgs...)
 		} else {
 			msgs = append(msgs, queueMsgs...)
+		}
+		if client.dataStatus != text {
+			msgs = append(msgs, LiveMessage{Type: "data-status", Text: text})
+			client.dataStatus = text
 		}
 		msgs = append(msgs, status...)
 		if len(msgs) == 0 {

@@ -129,6 +129,7 @@ type PrinterStat struct {
 	onlineKnown      bool
 	ReceivedAt       string
 	ExpiresAt        string
+	deadline         time.Time
 	PrintJobID       string
 	TaskName         string
 	PrintPercent     *float64
@@ -208,20 +209,23 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 		timer.Stop()
 		delete(s.expiry, id)
 	}
-	if deadline, err := time.Parse(time.RFC3339Nano, stat.ExpiresAt); err == nil {
-		sequence := stat.Sequence
-		s.expiry[id] = time.AfterFunc(time.Until(deadline), func() {
-			s.mu.Lock()
-			if s.stats[id].Sequence != sequence {
-				s.mu.Unlock()
-				return
-			}
-			delete(s.stats, id)
-			delete(s.expiry, id)
-			s.mu.Unlock()
-			s.schedulePrintProgressNotify()
-		})
+	deadline, err := time.Parse(time.RFC3339Nano, stat.ExpiresAt)
+	if err != nil {
+		deadline = time.Now().Add(time.Minute)
 	}
+	stat.deadline = deadline
+	sequence := stat.Sequence
+	s.expiry[id] = time.AfterFunc(time.Until(deadline), func() {
+		s.mu.Lock()
+		if s.stats[id].Sequence != sequence {
+			s.mu.Unlock()
+			return
+		}
+		delete(s.stats, id)
+		delete(s.expiry, id)
+		s.mu.Unlock()
+		s.schedulePrintProgressNotify()
+	})
 	s.stats[stat.PrinterID] = stat
 	s.mu.Unlock()
 	if printProgressChanged(had, prev, stat) {
@@ -235,6 +239,9 @@ func (s *Session) ClassifyMessage(topic string, payload []byte) MessageClass {
 // Offline distinguishes explicit offline reports from omitted connectivity.
 func (stat PrinterStat) Offline() bool { return stat.onlineKnown && !stat.IsOnline }
 func (stat PrinterStat) Expired() bool {
+	if !stat.deadline.IsZero() {
+		return !time.Now().Before(stat.deadline)
+	}
 	deadline, err := time.Parse(time.RFC3339Nano, stat.ExpiresAt)
 	return err == nil && !time.Now().Before(deadline)
 }

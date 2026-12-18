@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -1584,6 +1585,25 @@ func sameTopics(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+func TestFallbackStatExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testSession()
+		var calls atomic.Int32
+		s.SetPrintProgressNotify(func() { calls.Add(1) })
+		s.ClassifyMessage("stores/store-42/printer-stats/p1", []byte(`{"printerId":"p1","state":"IDLE"}`))
+		s.ClassifyMessage("stores/store-42/printer-stats/p2", []byte(`{"printerId":"p2","state":"RUNNING","expiresAt":"invalid"}`))
+		time.Sleep(59 * time.Second)
+		stats := s.PrinterStats()
+		if len(stats) != 2 || calls.Load() != 1 {
+			t.Fatal("expected both fresh stats and a progress notification")
+		}
+		time.Sleep(2 * time.Second)
+		if len(s.PrinterStats()) != 0 || !stats["p1"].Expired() || !stats["p2"].Expired() || calls.Load() != 2 {
+			t.Fatal("expected both stats to expire and notify after one minute")
+		}
+	})
 }
 
 func TestIdleAndExpiryNotify(t *testing.T) {
