@@ -1,6 +1,6 @@
 # Event-driven Smart Queue and shared printer data
 
-**Status — planned.** [Implementation tasks and verification](tasks.md)
+**Status — in progress.** [Implementation tasks and verification](tasks.md)
 
 The goal is to keep both pages and automated writes consistent with Printago while avoiding repeated requests for unchanged data. Keep the in-memory store and atomic local state file. The seven decisions below replace conflicting behavior in earlier designs as their tasks land. Preserve the switch lifecycle in [smart-queue-reconcile](../smart-queue-reconcile/) and the shared numbering in [assignment-sequence](../assignment-sequence/).
 
@@ -49,3 +49,19 @@ Do a full required snapshot on connection. Coalesce simultaneous triggers, skip 
 - Treat jobs, printer occupancy, printers and slots as critical to scheduling. Require matching evidence and known settings for affected decisions. Preserve the last successful low-priority setting on a transient failure and exclude low jobs until first known. Filament tagging also needs materials and variants. Isolate optional display failures from unrelated operations.
 - Verify Printago's actual visibility fields, partial event shapes, tag comparison representation and assignment pagination against fixtures and the bundled spec before relying on them. Use targeted recovery for ambiguous events. Never infer compatibility from missing troubleshooting details.
 - Retire the old poll interval setting with a migration notice. Use the agreed intervals as defaults. A legacy state file must load without losing switch, priority IDs or merging snapshot. Ignore obsolete half-life data and omit it on the next normal save.
+
+## Public surface and assumptions
+
+GET /queue and GET /printers retain their live subscriptions and manual controls. GET /queue opens a preview when disabled. POST /half-life with halfLife=1h no longer changes state or redirects to a success message. Remove the endpoint and ignore QUEUE_POLL_INTERVAL even when malformed. No new public API, permission or state file is required. Assume a single daemon per store and UTC instant comparisons. Multi-writer coordination, changing physical plates and deployment are outside this implementation.
+
+## Production checks
+
+- Shutdown (1.3). On SIGINT or SIGTERM stop scheduling, cancel workers and bound drain to 60 seconds. Keep outbound deadlines (REST at most 30 seconds per attempt) and cancel obsolete generations.
+- Consistency (2.1–2.5, 4.3). Reflect confirmed actions locally or invalidate and refresh before reuse. Serialize switch changes, retain newer events over delayed reads and distinguish missing evidence from confirmed absence. Keep the last view with F4 warnings.
+- Caching (2–5). Protect Printago request capacity. Scope data to the configured store and latest collection, assignments to known parts, matching to current groups and generation. Replace on reconciliation at the intervals above, discard obsolete evidence on dependency changes and keep only last good display data through outages.
+- Concurrency (1–5). Queue ordered events and coalesce work in Go workers. Limit data locks to memory operations without nested locks or network calls. Upsert by entity ID, diff desired tags and reconcile uncertain dispatches by job and printer before retry.
+- Dependency boundaries (1–6). Inject the REST client, clock or timers and broker delivery at their edges. Use local servers, controlled time and fixture events for verification.
+
+## Implementation status
+
+Baseline SHA `eafc9936199d8149c8fb15df9d255ae48ab0df86`. No deferrals. See [task ledger](tasks.md) for gates and commits.

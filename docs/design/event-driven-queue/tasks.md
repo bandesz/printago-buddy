@@ -1,6 +1,6 @@
 # Implementation tasks
 
-**Status — planned.** Follow the [decisions, intervals and flows](index.md). Work in batch order. Each checkbox is a reviewable change including its tests. Write failing regression tests first for changed behavior. Use fake clocks, an instrumented fake Printago server, controlled MQTT delivery and temporary state files. No live printer actions are needed.
+**Status — in progress.** Follow the [decisions, intervals and flows](index.md). Work in batch order. Each checkbox is a reviewable change including its tests. Write failing regression tests first for changed behavior. Use fake clocks, an instrumented fake Printago server, controlled MQTT delivery and temporary state files. No live printer actions are needed.
 
 ## Batch 1 — Establish the baseline and stop unsafe writes
 
@@ -62,3 +62,19 @@ go vet ./...
 golangci-lint run ./...
 go build -o bin/printago-buddy ./cmd/printago-buddy
 ```
+
+## Task contracts and verification
+
+Each numbered item defines acceptance. Apply its batch Verify commands to each task, including final checks for batch 6. Use TDD for all code changes and adjacent Go test files. Documentation in 6.3 uses direct verification. Each batch excludes later batch changes. Test flow references at the affected layer until the HTTP, WebSocket and goja checks in batch 5 and wired fixture replay in batch 6. No framework-specific UI skill applies.
+
+| Tasks | Additional files and flow coverage |
+|---|---|
+| 1.1 | client and local test harnesses for store, scheduler and web counters, F8 |
+| 1.2–1.3 | realtime session, store health, scheduler, reservation helpers, main and tagger, F4 backend including bounded shutdown |
+| 2.1–2.5 | printago store, types, client, realtime session, settings and assignment consumers in scheduler and web handlers, F1/F4/F7/F8 |
+| 3.1–3.3 | smartqueue edges, tags, reserve, matching, plan and scheduler, F2/F3 |
+| 3.4 | smartqueue weight, state, plan, scheduler and signature, web server, handlers, live view, queue template and live.js, F3. Remove every half-life writer and reader including live payloads |
+| 4.1–4.4 | smartqueue scheduler, signature, reserve, store notifications, config, main and mise.toml, F3/F4/F8 |
+| 5.1–5.4 | web files named above plus live_diff.go, server.go, main and realtime stats, F1/F3–F7. Scheduler publishes numbered pairs, queue and printer HTTP and live builders consume the same revision or omit stale pairs |
+| 6.1–6.2 | cmd/printago-buddy and internal integration tests and testdata, F1–F8 |
+| 6.3 | README, AGENTS.md, mise.toml and docs/design, F1–F8. Live preview, backups, remote checks and deployment remain operator steps |
