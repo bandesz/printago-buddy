@@ -390,3 +390,51 @@ func TestRejectMalformedMatchingEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestUnknownMatchingPrinter(t *testing.T) {
+	for _, recovery := range []string{"refresh", "event"} {
+		t.Run(recovery, func(t *testing.T) {
+			e := newEnableEnv(t)
+			printers := e.api.printers
+			e.api.printers = nil
+			store := printago.NewStore(e.api)
+			s := smartqueue.NewScheduler(store, smartqueue.Config{StateFile: e.path})
+			if err := s.Enable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			store.Connected(t.Context())
+			e.api.resetCalls()
+			if recovery == "refresh" {
+				e.api.printers = printers
+			}
+			err := s.Poll(t.Context())
+			if recovery == "event" {
+				if err == nil || s.Poll(t.Context()) == nil {
+					t.Errorf("expected incomplete matching evidence while printer missing")
+				}
+				if err := store.Apply("printers", []byte(`{"entityType":"printers","action":"INSERT","entities":{"p1":{"id":"p1","tags":[]}}}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(e.api.tagPatches) != 0 || e.api.runCalls != 0 || len(s.Snapshot().Rows) != 0 {
+				t.Fatalf("acted on unknown printer: %v %+v", e.api.calls, s.Snapshot())
+			}
+			reads := 0
+			for _, call := range e.api.calls {
+				if call == "get-printers" {
+					reads++
+				}
+			}
+			if reads != 1 {
+				t.Fatalf("want one printer refresh, got %v", e.api.calls)
+			}
+			matches := len(e.api.groupIDs)
+			if err := s.Poll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.api.groupIDs) != matches+1 || len(e.api.tagPatches) != 1 || e.api.runCalls != 1 || s.Snapshot().Rows["old"].PrinterID != "p1" {
+				t.Fatalf("missing fresh dispatch: %v %+v", e.api.calls, s.Snapshot())
+			}
+		})
+	}
+}

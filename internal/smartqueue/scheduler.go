@@ -43,6 +43,7 @@ type Scheduler struct {
 	stateOps        chan struct{}
 	matchFailure    matchingFailure
 	evidence        matchingEvidence // owned by the active pass
+	nextFleetRead   time.Time
 	revalidate      bool
 	mu              sync.Mutex
 	settingsBusy    bool
@@ -1466,6 +1467,8 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, pr
 	for _, id := range ids {
 		pending[id] = true
 	}
+	tags := printerTags(printers)
+	_, snapshot := s.client.(snapshotSource)
 	for _, group := range result.Groups {
 		if group.RepresentativePrintJobID == "" || !slices.Contains(group.MemberPrintJobIDs, group.RepresentativePrintJobID) {
 			return nil, errors.New("group matching omitted representative")
@@ -1476,6 +1479,17 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, pr
 				return nil, errors.New("missing or repeated matching printer ID")
 			}
 			seen[v.PrinterID] = true
+			if _, known := tags[v.PrinterID]; snapshot && !known {
+				// Multiple events may trigger matching before the scheduled retry.
+				// Even a successful refresh needs a new pass against its revision.
+				if store, ok := s.client.(interface{ RefreshPrinters(context.Context) }); ok && !time.Now().Before(s.nextFleetRead) {
+					s.nextFleetRead = time.Now().Add(passRetryDelay)
+					readCtx, cancel := context.WithTimeout(ctx, callTimeout)
+					store.RefreshPrinters(readCtx)
+					cancel()
+				}
+				return nil, fmt.Errorf("group matching returned unknown printer %q", v.PrinterID)
+			}
 		}
 		for _, id := range group.MemberPrintJobIDs {
 			if !pending[id] {
@@ -1487,7 +1501,7 @@ func (s *Scheduler) loadGroups(ctx context.Context, jobs []printago.PrintJob, pr
 	if len(pending) != 0 {
 		return nil, errors.New("group matching omitted requested jobs")
 	}
-	groups, err := s.planGroups(ctx, result, jobs, printerTags(printers))
+	groups, err := s.planGroups(ctx, result, jobs, tags)
 	if err == nil {
 		s.matchFailure = matchingFailure{}
 	}
