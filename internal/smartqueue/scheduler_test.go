@@ -2335,7 +2335,7 @@ func (a loggedPatchAPI) SetPrintJobUserTags(ctx context.Context, ids, add, remov
 }
 
 func TestPatchRequestRetryLog(t *testing.T) {
-	for _, scenario := range []string{"pause", "restore", "split"} {
+	for _, scenario := range []string{"pause", "restore", "split", "cleanup"} {
 		t.Run(scenario, func(t *testing.T) {
 			var logs bytes.Buffer
 			old := slog.Default()
@@ -2359,10 +2359,16 @@ func TestPatchRequestRetryLog(t *testing.T) {
 			if scenario == "pause" {
 				want = append(want, false) // The following tag write is new.
 			}
-			if scenario == "split" {
+			switch scenario {
+			case "split":
 				env.api.jobs = []printago.PrintJob{holdJob("a", time.Hour), holdJob("b", time.Hour), holdJob("c", time.Hour), holdJob("d", time.Hour)}
 				want = []bool{false, true, true, true, true}
-			} else {
+			case "cleanup":
+				env.api.jobs = []printago.PrintJob{holdJob("a", time.Hour)}
+				if err := sched.Poll(t.Context()); err == nil {
+					t.Fatal("expected failed cleanup")
+				}
+			default:
 				saveSchedulerState(t, env.path, smartqueue.State{Enabled: scenario == "pause", HasMergingSnapshot: true})
 				if err := sched.Poll(t.Context()); err == nil {
 					t.Fatal("expected failed settings patch")
@@ -2370,6 +2376,13 @@ func TestPatchRequestRetryLog(t *testing.T) {
 			}
 			if err := sched.Poll(t.Context()); err != nil {
 				t.Fatal(err)
+			}
+			if scenario == "cleanup" {
+				// The fixture still reports the hold after a successful cleanup.
+				if err := sched.Poll(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, false)
 			}
 			assertRetryFlags(t, logs.String(), want)
 		})
@@ -2390,6 +2403,35 @@ func (a loggedDispatchAPI) UpdatePrintJobTags(ctx context.Context, id string, ta
 		return err
 	}
 	return a.enableAPI.UpdatePrintJobTags(ctx, id, tags)
+}
+
+func TestPinRetryLogStopsAtFirstUnattemptedPin(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+
+	first := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if first {
+			first = false
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	env := newEnableEnv(t)
+	saveSchedulerState(t, env.path, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+	env.api.jobs = []printago.PrintJob{pinnedHoldJob("a", 2*time.Hour, "old"), pinnedHoldJob("b", time.Hour, "old")}
+	env.api.groups = oneGroup("a", []string{"a", "b"}, "p1", true, "ready")
+	api := loggedDispatchAPI{env.api, printago.NewClientWithBaseURL("", "", server.URL)}
+	sched := smartqueue.NewScheduler(api, smartqueue.Config{StateFile: env.path, PollInterval: time.Hour})
+	if err := sched.Poll(t.Context()); err == nil {
+		t.Fatal("expected failed first pin")
+	}
+	if err := sched.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRetryFlags(t, logs.String(), []bool{false, true, false})
 }
 
 func TestDispatchRequestRetryLog(t *testing.T) {

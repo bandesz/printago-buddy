@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -64,6 +65,10 @@ type Scheduler struct {
 	// tagWait is the delay the next tag 429 imposes. Zero starts at 1s.
 	tagWait time.Duration
 	tagHold time.Time
+	// Only the active poll pass accesses failed tag writes.
+	failedTags    map[string]failedTagWrite
+	failedTagGen  uint64
+	failedTagWork uint64
 }
 
 // errMatchingTruncated is returned when a group-matching request that names
@@ -547,7 +552,7 @@ func (s *Scheduler) publishRecomputed(ctx context.Context, gen uint64, state Sta
 	if !state.Enabled {
 		return s.publishCleared(ctx, gen, plan, jobs, assignSig, dispatchSig, settingsErr)
 	}
-	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig, false)
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
 }
 
 func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, plan Plan) error {
@@ -555,7 +560,7 @@ func (s *Scheduler) retryApply(ctx context.Context, gen uint64, state State, job
 	if !plan.Enabled {
 		return errPassEnded
 	}
-	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig, true)
+	return s.applyOnPlan(ctx, gen, plan, jobs, groups, assignSig, dispatchSig)
 }
 
 func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, assignSig, dispatchSig string, settingsErr error) error {
@@ -606,13 +611,9 @@ func (s *Scheduler) publishCleared(ctx context.Context, gen uint64, plan Plan, j
 	return nil
 }
 
-func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string, retryTags bool) error {
+func (s *Scheduler) applyOnPlan(ctx context.Context, gen uint64, plan Plan, jobs []printago.PrintJob, groups []PlanGroup, assignSig, dispatchSig string) error {
 	adds, removes, pins, skipped := TagDiff(true, plan, jobs)
-	tagCtx := ctx
-	if retryTags {
-		tagCtx = printago.WithRetry(ctx)
-	}
-	if err := s.applyTagDiff(tagCtx, gen, adds, removes, pins); err != nil {
+	if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 		if errors.Is(err, errTagBackoff) {
 			return nil
 		}
@@ -684,7 +685,7 @@ func (s *Scheduler) reconcileIdle(ctx context.Context, gen uint64, state State, 
 	}
 	adds, removes, pins, skipped := TagDiff(state.Enabled, plan, jobs)
 	wrote := len(adds)+len(removes)+len(pins) > 0
-	if wrote || len(skipped) > 0 {
+	if wrote || len(skipped) > 0 || len(s.failedTags) > 0 {
 		if err := s.applyTagDiff(ctx, gen, adds, removes, pins); err != nil {
 			if errors.Is(err, errTagBackoff) {
 				return nil
@@ -971,7 +972,56 @@ func tagUpdateFailed(err error) error {
 	return fmt.Errorf("%s%w", tagUpdatePrefix, err)
 }
 
+type failedTagWrite struct {
+	kind diffKind
+	tags map[string]string
+}
+
+func (s *Scheduler) retainTagFailures(gen uint64, adds, removes [][]string, pins []PinWrite) {
+	if s.failedTagGen != gen || s.failedTagWork != s.passWork {
+		clear(s.failedTags)
+		s.failedTagGen, s.failedTagWork = gen, s.passWork
+	}
+	if len(s.failedTags) == 0 {
+		return
+	}
+	stillPending := make(map[string]failedTagWrite)
+	retain := func(id string, kind diffKind, tags map[string]string) {
+		if failed, ok := s.failedTags[id]; ok && failed.kind == kind && maps.Equal(failed.tags, tags) {
+			stillPending[id] = failed
+		}
+	}
+	for _, ids := range adds {
+		for _, id := range ids {
+			retain(id, diffAdd, nil)
+		}
+	}
+	for _, ids := range removes {
+		for _, id := range ids {
+			retain(id, diffRemove, nil)
+		}
+	}
+	for _, pin := range pins {
+		retain(pin.ID, diffPin, pin.Tags)
+	}
+	s.failedTags = stillPending
+}
+
+func (s *Scheduler) recordTagResult(ids []string, kind diffKind, tags map[string]string, err error) {
+	for _, id := range ids {
+		if err == nil {
+			delete(s.failedTags, id)
+			continue
+		}
+		if s.failedTags == nil {
+			s.failedTags = make(map[string]failedTagWrite)
+		}
+		s.failedTags[id] = failedTagWrite{kind, tags}
+	}
+}
+
 func (s *Scheduler) applyTagDiff(ctx context.Context, gen uint64, adds, removes [][]string, pins []PinWrite) error {
+	s.retainTagFailures(gen, adds, removes, pins)
 	outcome := &tagOutcome{}
 	for _, ids := range adds {
 		if err := s.writeUserTags(ctx, gen, ids, []string{parkTag}, nil, outcome); err != nil {
@@ -998,11 +1048,18 @@ func (s *Scheduler) writeUserTags(ctx context.Context, gen uint64, ids, add, rem
 	if s.tagWritesHeld() {
 		return errTagBackoff
 	}
+	if slices.ContainsFunc(ids, func(id string) bool { _, failed := s.failedTags[id]; return failed }) {
+		ctx = printago.WithRetry(ctx)
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	err := s.client.SetPrintJobUserTags(callCtx, ids, add, remove)
 	cancel()
+	kind := diffAdd
+	if len(remove) > 0 {
+		kind = diffRemove
+	}
+	s.recordTagResult(ids, kind, nil, err)
 	if batchConflict(err) && len(ids) > 1 {
-		ctx = printago.WithRetry(ctx)
 		mid := len(ids) / 2
 		if splitErr := s.writeUserTags(ctx, gen, ids[:mid], add, remove, outcome); splitErr != nil {
 			return splitErr
@@ -1019,9 +1076,13 @@ func (s *Scheduler) writePin(ctx context.Context, gen uint64, pin PinWrite, outc
 	if s.tagWritesHeld() {
 		return errTagBackoff
 	}
+	if _, failed := s.failedTags[pin.ID]; failed {
+		ctx = printago.WithRetry(ctx)
+	}
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	err := s.client.UpdatePrintJobTags(callCtx, pin.ID, pin.Tags)
 	cancel()
+	s.recordTagResult([]string{pin.ID}, diffPin, pin.Tags, err)
 	return s.classifyTagErr(err, []string{pin.ID}, outcome)
 }
 
