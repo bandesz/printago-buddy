@@ -123,6 +123,9 @@ func (s *Store) scheduleRepair(collection string) {
 	}
 	s.repairSequence++
 	s.repair[collection] = s.repairSequence
+	// Only events after this trigger can override its repair. In-flight
+	// reads keep their own touched rows until their responses arrive.
+	delete(s.repairTouched, collection)
 	if s.repairing[collection] {
 		return
 	}

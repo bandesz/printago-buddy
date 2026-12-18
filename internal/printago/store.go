@@ -156,7 +156,10 @@ func NewStore(inner ClientInterface) *Store {
 		wake:        make(chan struct{}, 1),
 		applyDone:   make(chan struct{}),
 		rowReads:    make(map[*rowRead]bool), repair: map[string]uint64{}, repairing: map[string]bool{},
-		pendingRows:   map[string]map[string]map[string]fieldChange{printersEntity: {}, printerSlotsEntity: {}},
+		pendingRows: map[string]map[string]map[string]fieldChange{
+			printersEntity: {}, printerSlotsEntity: {}, materialsEntity: {},
+			materialVariantsEntity: {}, partAssignmentsEntity: {},
+		},
 		repairTouched: map[string]map[string]bool{},
 		readyHold:     map[string]bool{},
 		jobStatusHold: map[string]string{},
@@ -1942,7 +1945,6 @@ func upsertMap[T any](s *Store, rows map[string]T, msg entityMessage, identity f
 					pending[id] = map[string]fieldChange{}
 				}
 				maps.Copy(pending[id], fields)
-				delete(s.repairTouched[msg.EntityType], id)
 			}
 			s.scheduleRepair(msg.EntityType)
 			continue

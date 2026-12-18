@@ -7457,3 +7457,65 @@ func TestStoreUnknownPatchSuperseded(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreUnknownCatalogPatches(t *testing.T) {
+	part := "part"
+	c := &snapshotClient{jobs: []printago.PrintJob{{ID: "job", Status: "pending", PartID: &part}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	c.materials = []printago.Material{{ID: "m", Brand: "brand"}}
+	c.variants = []printago.MaterialVariant{{ID: "v", MaterialID: "m"}}
+	c.assignments = map[string][]printago.PartMaterialAssignment{part: {{ID: "a", PartID: part}}}
+	for entity, patch := range map[string]string{
+		"materials":                 `{"m":{"name":{"new":"PLA"}}}`,
+		"material_variants":         `{"v":{"name":{"new":"red"}}}`,
+		"part_material_assignments": `{"a":{"variantId":{"new":"v"}}}`,
+	} {
+		applyEntity(t, s, entity, entityEnvelope("UPDATE", entity, "", patch))
+	}
+	deadline := time.After(time.Second)
+	for !s.Snapshot().FilamentReady || len(s.PartMaterialAssignments()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("repairs did not finish")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if m := s.Materials()["m"]; m.Name != "PLA" || m.Brand != "brand" {
+		t.Errorf("material %+v", m)
+	}
+	if v := s.MaterialVariants()["v"]; v.Name != "red" || v.MaterialID != "m" {
+		t.Errorf("variant %+v", v)
+	}
+	if a := s.PartMaterialAssignments()["a"]; a.VariantID != "v" || a.PartID != part {
+		t.Errorf("assignment %+v", a)
+	}
+}
+
+func TestStoreSuccessiveRepairOccupancy(t *testing.T) {
+	c := &snapshotClient{printers: []printago.Printer{{ID: "p"}}}
+	s := printago.NewStore(c)
+	s.Connected(t.Context())
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.blockGetPrinters = blockFirstCall(entered, release)
+	applyEntity(t, s, "printers", "{")
+	waitSnapshot(t, entered)
+	applyEntity(t, s, "printers", entityEnvelope("UPDATE", "printers", "", `{"p":{"isOnline":{"new":true}}}`))
+	if err := s.Apply("printers", []byte(entityEnvelope("UPDATE", "printers", "", `{"p":{"printingJobId":{"new":123}}}`))); err == nil {
+		t.Error("accepted malformed occupancy")
+	}
+	job := "active"
+	c.printers = []printago.Printer{{ID: "p", IsOnline: true, PrintingJobID: &job}}
+	close(release)
+	deadline := time.After(time.Second)
+	for !s.Snapshot().Ready {
+		select {
+		case <-deadline:
+			t.Fatal("repair did not finish")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if p := s.Printers()["p"]; p.PrintingJobID == nil || *p.PrintingJobID != job {
+		t.Errorf("stale occupancy %+v", p)
+	}
+}
