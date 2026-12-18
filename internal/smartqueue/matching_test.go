@@ -1,17 +1,16 @@
 package smartqueue_test
 
 import (
-	"math"
 	"testing"
 	"time"
 
 	"github.com/bandesz/printago-buddy/internal/smartqueue"
 )
 
-func TestHeavyJobDoesNotTakeTheOnlyPrinterOfALighterJob(t *testing.T) {
+func TestOlderJobDoesNotTakeTheOnlyPrinterOfANewerJob(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "H", Priority: 100, Weight: 4},
-		{ID: "L", Priority: 100, Weight: 1},
+		{ID: "H", Priority: 100, CreatedAt: planNow.Add(-4 * time.Hour)},
+		{ID: "L", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "H", PrinterID: "A"},
@@ -26,43 +25,9 @@ func TestHeavyJobDoesNotTakeTheOnlyPrinterOfALighterJob(t *testing.T) {
 	}
 }
 
-func TestHeavyJobOverflowingAgeDoesNotTakeTheOnlyPrinterOfALighterJob(t *testing.T) {
-	heavy := overflowingAgeWeight(t)
+func TestLaneAssignsFreePrinter(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "H", Priority: 100, Weight: heavy},
-		{ID: "L", Priority: 100, Weight: 1},
-	}
-	edges := []smartqueue.Edge{
-		{JobID: "H", PrinterID: "A"},
-		{JobID: "H", PrinterID: "B"},
-		{JobID: "L", PrinterID: "A"},
-	}
-
-	got := smartqueue.Assign(jobs, edges, nil)
-
-	if got["L"] != "A" || got["H"] != "B" {
-		t.Errorf("assignment = %v, want L on A and H on B", got)
-	}
-}
-
-func TestLaneAssignsFreePrinterWithPositiveWeight(t *testing.T) {
-	jobs := []smartqueue.Job{
-		{ID: "J", Priority: 100, Weight: 1},
-	}
-	edges := []smartqueue.Edge{
-		{JobID: "J", PrinterID: "A"},
-	}
-
-	got := smartqueue.Assign(jobs, edges, nil)
-
-	if got["J"] != "A" {
-		t.Errorf("assignment = %v, want J→A", got)
-	}
-}
-
-func TestLaneOverflowingAgeWeightGetsFreePrinter(t *testing.T) {
-	jobs := []smartqueue.Job{
-		{ID: "J", Priority: 100, Weight: overflowingAgeWeight(t)},
+		{ID: "J", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "J", PrinterID: "A"},
@@ -77,8 +42,8 @@ func TestLaneOverflowingAgeWeightGetsFreePrinter(t *testing.T) {
 
 func TestLaneJobWithNoEdgeStaysUnmatched(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "orphan", Priority: 100, Weight: 4},
-		{ID: "connected", Priority: 100, Weight: 1},
+		{ID: "orphan", Priority: 100, CreatedAt: planNow.Add(-4 * time.Hour)},
+		{ID: "connected", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "connected", PrinterID: "A"},
@@ -96,28 +61,8 @@ func TestLaneJobWithNoEdgeStaysUnmatched(t *testing.T) {
 
 func TestLaneNormalJobKeepsPrinterALowJobCanUse(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "normal", Priority: 100, Weight: 1},
-		{ID: "low", Priority: 1000, Weight: 8},
-	}
-	edges := []smartqueue.Edge{
-		{JobID: "normal", PrinterID: "A"},
-		{JobID: "low", PrinterID: "A"},
-	}
-
-	got := smartqueue.Assign(jobs, edges, nil)
-
-	if got["normal"] != "A" {
-		t.Errorf("normal assigned %q, want A", got["normal"])
-	}
-	if _, ok := got["low"]; ok {
-		t.Errorf("low assigned %q, want unmatched", got["low"])
-	}
-}
-
-func TestLaneOverflowingNormalJobDoesNotLeaveSharedPrinterToLowJob(t *testing.T) {
-	jobs := []smartqueue.Job{
-		{ID: "normal", Priority: 100, Weight: overflowingAgeWeight(t)},
-		{ID: "low", Priority: 1000, Weight: 8},
+		{ID: "normal", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "low", Priority: 1000, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "normal", PrinterID: "A"},
@@ -136,8 +81,8 @@ func TestLaneOverflowingNormalJobDoesNotLeaveSharedPrinterToLowJob(t *testing.T)
 
 func TestLanePriorityOtherThan1000IsNormal(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "other", Priority: 200, Weight: 1},
-		{ID: "low", Priority: 1000, Weight: 8},
+		{ID: "other", Priority: 200, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "low", Priority: 1000, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "other", PrinterID: "A"},
@@ -156,8 +101,8 @@ func TestLanePriorityOtherThan1000IsNormal(t *testing.T) {
 
 func TestLaneAssignsLowJobWhenNormalCannotUsePrinter(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "normal", Priority: 100, Weight: 1},
-		{ID: "low", Priority: 1000, Weight: 8},
+		{ID: "normal", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "low", Priority: 1000, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "normal", PrinterID: "A"},
@@ -176,8 +121,8 @@ func TestLaneAssignsLowJobWhenNormalCannotUsePrinter(t *testing.T) {
 
 func TestPrioritizeNormalJobBeforeUnprioritized(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "marked", Priority: 100, Weight: 1},
-		{ID: "plain", Priority: 100, Weight: 8},
+		{ID: "marked", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "plain", Priority: 100, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "marked", PrinterID: "A"},
@@ -196,8 +141,8 @@ func TestPrioritizeNormalJobBeforeUnprioritized(t *testing.T) {
 
 func TestPrioritizeLowJobDoesNotTakePrinterANormalJobCanUse(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "normal", Priority: 100, Weight: 1},
-		{ID: "low", Priority: 1000, Weight: 8},
+		{ID: "normal", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "low", Priority: 1000, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
 		{JobID: "normal", PrinterID: "A"},
@@ -214,35 +159,26 @@ func TestPrioritizeLowJobDoesNotTakePrinterANormalJobCanUse(t *testing.T) {
 	}
 }
 
-func TestPrioritizeHeavierNormalJobGetsContestedPrinter(t *testing.T) {
+func TestPrioritizeOlderNormalJobGetsContestedPrinter(t *testing.T) {
 	jobs := []smartqueue.Job{
-		{ID: "light", Priority: 100, Weight: 1},
-		{ID: "heavy", Priority: 100, Weight: 8},
+		{ID: "newer", Priority: 100, CreatedAt: planNow.Add(-1 * time.Hour)},
+		{ID: "older", Priority: 100, CreatedAt: planNow.Add(-8 * time.Hour)},
 	}
 	edges := []smartqueue.Edge{
-		{JobID: "light", PrinterID: "A"},
-		{JobID: "heavy", PrinterID: "A"},
+		{JobID: "newer", PrinterID: "A"},
+		{JobID: "older", PrinterID: "A"},
 	}
 	prioritized := map[string]struct{}{
-		"light": {},
-		"heavy": {},
+		"newer": {},
+		"older": {},
 	}
 
 	got := smartqueue.Assign(jobs, edges, prioritized)
 
-	if got["heavy"] != "A" {
-		t.Errorf("heavy assigned %q, want A", got["heavy"])
+	if got["older"] != "A" {
+		t.Errorf("older assigned %q, want A", got["older"])
 	}
-	if _, ok := got["light"]; ok {
-		t.Errorf("light assigned %q, want unmatched", got["light"])
+	if _, ok := got["newer"]; ok {
+		t.Errorf("newer assigned %q, want unmatched", got["newer"])
 	}
-}
-
-func overflowingAgeWeight(t *testing.T) float64 {
-	t.Helper()
-	weight := smartqueue.Weight(1024*time.Hour, time.Hour)
-	if !math.IsInf(weight, 1) {
-		t.Fatalf("Weight(1024 half-lives) = %v, want +Inf", weight)
-	}
-	return weight
 }

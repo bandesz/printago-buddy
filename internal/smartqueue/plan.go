@@ -2,7 +2,6 @@ package smartqueue
 
 import (
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -92,9 +91,9 @@ func BuildPlan(in PlanInput) Plan {
 			continue
 		}
 		vertices = append(vertices, Job{
-			ID:       job.ID,
-			Priority: job.Priority,
-			Weight:   Weight(in.Now.Sub(created), in.HalfLife),
+			ID:        job.ID,
+			Priority:  job.Priority,
+			CreatedAt: created,
 		})
 		vertex[job.ID] = job
 	}
@@ -123,8 +122,15 @@ func BuildPlan(in PlanInput) Plan {
 		}
 	}
 
-	assigned := Assign(vertices, edges, in.Prioritized)
-	assigned = preferPlatePrinters(assigned, in.Jobs, in.Groups, in.PrinterTags, in.Prioritized, edges)
+	orderJobs(vertices, in.Prioritized)
+	assigned := assignOrdered(vertices, edges)
+	matched := make([]PlanJob, 0, len(assigned))
+	for _, job := range vertices {
+		if _, ok := assigned[job.ID]; ok {
+			matched = append(matched, vertex[job.ID])
+		}
+	}
+	assigned = preferPlatePrinters(assigned, matched, in.Groups, in.PrinterTags, edges)
 	hasEdge := make(map[string]struct{}, len(edges))
 	for _, edge := range edges {
 		hasEdge[edge.JobID] = struct{}{}
@@ -140,7 +146,11 @@ func BuildPlan(in PlanInput) Plan {
 		}
 		rows[job.ID] = Row{Status: StatusIncompatible}
 	}
-	numberAssigned(rows, in.Jobs, in.Prioritized)
+	for i, job := range matched {
+		row := rows[job.ID]
+		row.Order = i + 1
+		rows[job.ID] = row
+	}
 	return Plan{Rows: rows}
 }
 
@@ -165,14 +175,12 @@ func edgePrinters(group PlanGroup, printerTags map[string][]string) []string {
 // A printer's score is how many of the job's distinct plate tokens it carries.
 // One extra token outweighs which job is earlier. The same best score keeps
 // Assign's printers, unless giving the plate printer to the earlier job breaks the tie.
-func preferPlatePrinters(assigned map[string]string, jobs []PlanJob, groups []PlanGroup, printerTags map[string][]string, prioritized map[string]struct{}, edges []Edge) map[string]string {
-	matched := matchedPlanJobs(jobs, assigned)
+func preferPlatePrinters(assigned map[string]string, matched []PlanJob, groups []PlanGroup, printerTags map[string][]string, edges []Edge) map[string]string {
 	if len(matched) == 0 {
 		return assigned
 	}
 	tokens := plateTokensByJob(matched, groups)
-	ranks := earlierRanks(matched, prioritized)
-	weights, printers, links := plateLinks(matched, tokens, ranks, printerTags, edges)
+	weights, printers, links := plateLinks(matched, tokens, printerTags, edges)
 	if len(links) == 0 {
 		return assigned
 	}
@@ -197,7 +205,7 @@ func preferPlatePrinters(assigned map[string]string, jobs []PlanJob, groups []Pl
 // plateLinks scores each edge of a matched job.
 // The stay-matched base is larger than any plate bonus, so dropping a job never wins.
 // The plate scale is larger than the rank term, so one token outweighs which job is earlier.
-func plateLinks(matched []PlanJob, tokens map[string][]string, ranks map[string]int, printerTags map[string][]string, edges []Edge) (map[[2]int]int, []string, []link) {
+func plateLinks(matched []PlanJob, tokens map[string][]string, printerTags map[string][]string, edges []Edge) (map[[2]int]int, []string, []link) {
 	maxTokens := 0
 	for _, job := range matched {
 		if n := len(tokens[job.ID]); n > maxTokens {
@@ -233,7 +241,7 @@ func plateLinks(matched []PlanJob, tokens map[string][]string, ranks map[string]
 			continue
 		}
 		score := plateScore(tokens[edge.JobID], printerTags[edge.PrinterID])
-		weight := base + score*plateScale + score*ranks[edge.JobID]
+		weight := base + score*plateScale + score*(jobCount-ji)
 		weights[key] = weight
 		links = append(links, link{job: ji, printer: pi, weight: float64(weight)})
 	}
@@ -260,68 +268,6 @@ func plateAssignmentScore(assigned map[string]string, matched []PlanJob, printer
 		score += weight
 	}
 	return score, true
-}
-
-func matchedPlanJobs(jobs []PlanJob, assigned map[string]string) []PlanJob {
-	matched := make([]PlanJob, 0, len(assigned))
-	for _, job := range jobs {
-		if _, ok := assigned[job.ID]; ok {
-			matched = append(matched, job)
-		}
-	}
-	return matched
-}
-
-// numberAssigned writes 1..N on assigned rows. Rows that are not assigned stay at 0.
-func numberAssigned(rows map[string]Row, jobs []PlanJob, prioritized map[string]struct{}) {
-	assigned := make([]PlanJob, 0, len(jobs))
-	for _, job := range jobs {
-		if rows[job.ID].Status != StatusAssigned {
-			continue
-		}
-		assigned = append(assigned, job)
-	}
-	slices.SortFunc(assigned, func(a, b PlanJob) int {
-		return compareEarlier(a, b, prioritized)
-	})
-	for i, job := range assigned {
-		row := rows[job.ID]
-		row.Order = i + 1
-		rows[job.ID] = row
-	}
-}
-
-// earlierRanks gives the earliest job the largest rank.
-func earlierRanks(jobs []PlanJob, prioritized map[string]struct{}) map[string]int {
-	ordered := slices.Clone(jobs)
-	slices.SortFunc(ordered, func(a, b PlanJob) int {
-		return compareEarlier(a, b, prioritized)
-	})
-	ranks := make(map[string]int, len(ordered))
-	for i, job := range ordered {
-		ranks[job.ID] = len(ordered) - i
-	}
-	return ranks
-}
-
-// compareEarlier orders jobs for setup numbers and plate tie-breaks.
-// Earlier means prioritized normal, then normal, then prioritized low, then low.
-// Inside a lane, older createdAt is earlier, then the smaller job id.
-func compareEarlier(a, b PlanJob, prioritized map[string]struct{}) int {
-	laneA := laneIndex(Job{ID: a.ID, Priority: a.Priority}, prioritized)
-	laneB := laneIndex(Job{ID: b.ID, Priority: b.Priority}, prioritized)
-	if laneA != laneB {
-		return laneA - laneB
-	}
-	createdA, errA := time.Parse(time.RFC3339, a.CreatedAt)
-	createdB, errB := time.Parse(time.RFC3339, b.CreatedAt)
-	if errA == nil && errB == nil && !createdA.Equal(createdB) {
-		if createdA.Before(createdB) {
-			return -1
-		}
-		return 1
-	}
-	return strings.Compare(a.ID, b.ID)
 }
 
 func plateTokensByJob(jobs []PlanJob, groups []PlanGroup) map[string][]string {

@@ -1,43 +1,45 @@
 package smartqueue
 
+import (
+	"slices"
+	"strings"
+	"time"
+)
+
 // LowPriority is the Printago priority of a low-lane job.
 // Every other priority, including 100, is a normal job.
 const LowPriority = 1000
 
-// Job is one side of the assignment. Weight is that job's age weight.
+// Job is one side of the assignment.
 type Job struct {
-	ID       string
-	Priority int
-	Weight   float64
+	ID        string
+	Priority  int
+	CreatedAt time.Time
 }
 
-// Edge means the job can run on the printer. The edge weight is the job weight.
+// Edge means the job can run on the printer.
 type Edge struct {
 	JobID     string
 	PrinterID string
 }
 
-// Assign matches jobs to printers by maximum-weight bipartite matching.
-// Lanes run in order: normal prioritized, normal, low prioritized, low.
-// Each lane uses only printers an earlier lane left free.
-// prioritized is the set of prioritized job ids and does not change a job's lane.
-// Unmatched jobs are absent from the result.
+// Assign selects the earliest feasible jobs without changing the input order.
 func Assign(jobs []Job, edges []Edge, prioritized map[string]struct{}) map[string]string {
-	out := make(map[string]string)
-	used := make(map[string]bool)
-	for _, lane := range jobLanes(jobs, prioritized) {
-		assignStage(lane, edges, used, out)
-	}
-	return out
+	ordered := slices.Clone(jobs)
+	orderJobs(ordered, prioritized)
+	return assignOrdered(ordered, edges)
 }
 
-func jobLanes(jobs []Job, prioritized map[string]struct{}) [4][]Job {
-	var lanes [4][]Job
-	for _, job := range jobs {
-		i := laneIndex(job, prioritized)
-		lanes[i] = append(lanes[i], job)
-	}
-	return lanes
+func orderJobs(jobs []Job, prioritized map[string]struct{}) {
+	slices.SortFunc(jobs, func(a, b Job) int {
+		if diff := laneIndex(a, prioritized) - laneIndex(b, prioritized); diff != 0 {
+			return diff
+		}
+		if diff := a.CreatedAt.Compare(b.CreatedAt); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 }
 
 func laneIndex(job Job, prioritized map[string]struct{}) int {
@@ -55,60 +57,48 @@ func laneIndex(job Job, prioritized map[string]struct{}) int {
 	}
 }
 
-// assignStage matches jobs to printers that are not already used.
-// Non-finite weights are replaced with one finite stand-in before scaling,
-// then edge weights are scaled by this stage's maximum before solving.
-func assignStage(jobs []Job, edges []Edge, used map[string]bool, out map[string]string) {
-	if len(jobs) == 0 {
-		return
-	}
-	raw := make([]float64, len(jobs))
-	for i, job := range jobs {
-		raw[i] = finiteAgeStandIn(job.Weight)
-	}
-	scaled := ScaleWeights(raw)
-	weightOf := make(map[string]float64, len(jobs))
-	jobIndex := make(map[string]int, len(jobs))
-	for i, job := range jobs {
-		weightOf[job.ID] = scaled[i]
-		jobIndex[job.ID] = i
-	}
-
-	printerIndex := make(map[string]int)
-	var printers []string
-	seen := make(map[[2]int]struct{})
-	var links []link
+// assignOrdered keeps a single matching across lanes. A path only changes
+// ownership on the way back from a free printer, so a failed search leaves
+// every earlier job in place.
+func assignOrdered(jobs []Job, edges []Edge) map[string]string {
+	choices := make(map[string][]string)
+	printers := make(map[string]struct{})
 	for _, edge := range edges {
-		ji, ok := jobIndex[edge.JobID]
-		if !ok || used[edge.PrinterID] {
+		choices[edge.JobID] = append(choices[edge.JobID], edge.PrinterID)
+		printers[edge.PrinterID] = struct{}{}
+	}
+	owner := make(map[string]string, len(printers))
+	visited := make(map[string]bool, len(printers))
+	var place func(string) bool
+	place = func(id string) bool {
+		for _, printer := range choices[id] {
+			if visited[printer] {
+				continue
+			}
+			visited[printer] = true
+			occupant, busy := owner[printer]
+			if !busy || place(occupant) {
+				owner[printer] = id
+				return true
+			}
+		}
+		return false
+	}
+	for _, job := range jobs {
+		if len(owner) == len(printers) {
+			break
+		}
+		if len(choices[job.ID]) == 0 {
 			continue
 		}
-		weight := weightOf[edge.JobID]
-		// A non-positive weight must not occupy a printer a later lane could use.
-		if weight <= 0 {
-			continue
-		}
-		pi, ok := printerIndex[edge.PrinterID]
-		if !ok {
-			pi = len(printers)
-			printerIndex[edge.PrinterID] = pi
-			printers = append(printers, edge.PrinterID)
-		}
-		key := [2]int{ji, pi}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		links = append(links, link{job: ji, printer: pi, weight: weight})
+		clear(visited)
+		place(job.ID)
 	}
-	if len(links) == 0 {
-		return
+	assigned := make(map[string]string, len(owner))
+	for printer, id := range owner {
+		assigned[id] = printer
 	}
-
-	for job, printer := range maximumWeightMatching(len(jobs), len(printers), links) {
-		out[jobs[job].ID] = printers[printer]
-		used[printers[printer]] = true
-	}
+	return assigned
 }
 
 type link struct {

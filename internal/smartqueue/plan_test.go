@@ -544,7 +544,7 @@ func TestBuildPlanUnreadableJobIsNotAVertex(t *testing.T) {
 	}
 }
 
-func TestBuildPlanGroupMembersShareEdgesAndKeepWeights(t *testing.T) {
+func TestBuildPlanGroupMembersShareEdgesAndKeepAges(t *testing.T) {
 	// The representative is younger and listed first. Its verdict is the only edge source.
 	plan := smartqueue.BuildPlan(planInput(
 		[]smartqueue.PlanJob{
@@ -825,4 +825,39 @@ var planNow = time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
 
 func ago(age time.Duration) string {
 	return planNow.Add(-age).Format(time.RFC3339)
+}
+
+func TestBuildPlanAlternatingPathAcrossLanes(t *testing.T) {
+	in := planInput([]smartqueue.PlanJob{
+		job("low", 1000, ago(3*time.Hour)),
+		job("normal", 100, ago(2*time.Hour)),
+		job("marked", 100, ago(time.Hour)),
+	}, nil, []smartqueue.PlanGroup{
+		plateGroup("marked", []string{"marked"}, []string{"A", "B"}, "build_plate_textured"),
+		plateGroup("normal", []string{"normal"}, []string{"B", "C"}),
+		matchedGroup("low", []string{"low"}, "A"),
+	})
+	in.Prioritized = map[string]struct{}{"marked": {}}
+	in.PrinterTags = map[string][]string{"A": {"build_plate_textured"}}
+	plan := smartqueue.BuildPlan(in)
+	for i, id := range []string{"marked", "normal", "low"} {
+		assertOrder(t, plan, id, smartqueue.StatusAssigned, i+1)
+		if got, want := plan.Rows[id].PrinterID, []string{"B", "C", "A"}[i]; got != want {
+			t.Errorf("%s assigned %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestBuildPlanOldestThenIDAtCapacity(t *testing.T) {
+	in := planInput([]smartqueue.PlanJob{
+		job("b", 100, "1800-01-01T00:00:00Z"),
+		job("a", 100, "1800-01-01T01:00:00+01:00"),
+		job("z", 100, "1799-12-31T23:59:59.999999999Z"),
+	}, nil, []smartqueue.PlanGroup{
+		plateGroup("b", []string{"b", "a", "z"}, []string{"A", "B"}),
+	})
+	plan := smartqueue.BuildPlan(in)
+	assertOrder(t, plan, "z", smartqueue.StatusAssigned, 1)
+	assertOrder(t, plan, "a", smartqueue.StatusAssigned, 2)
+	assertOrder(t, plan, "b", smartqueue.StatusWaiting, 0)
 }
