@@ -564,7 +564,8 @@ func (s *Store) ConnectedAfterDrain(ctx context.Context, drain func()) {
 	s.pauseAutomation()
 	s.connection, s.cancelConnection = context.WithCancel(ctx)
 	ctx = context.WithValue(s.connection, recoveryRequest, true)
-	clear(s.refreshes)
+	// Keep recovery schedules until snapshot results replace them. A second
+	// disconnect can discard this snapshot before it commits.
 	s.generation++
 	gen := s.generation
 	clear(s.repair)

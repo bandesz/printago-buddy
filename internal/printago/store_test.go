@@ -7966,6 +7966,40 @@ func TestReconciliationTimeoutAndDisconnect(t *testing.T) {
 	})
 }
 
+func TestReconciliationAfterInterruptedReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := loadedClient()
+		c.settingsSet = true
+		s := printago.NewStore(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.Connected(ctx)
+		go s.Run(ctx)
+		s.ConnectionLost()
+
+		draining, release := make(chan struct{}), make(chan struct{})
+		go s.ConnectedAfterDrain(ctx, func() {
+			close(draining)
+			<-release
+		})
+		<-draining
+		s.ConnectionLost()
+		close(release)
+		synctest.Wait()
+		time.Sleep(30 * time.Minute)
+		synctest.Wait()
+		calls := c.snapshotCalls()
+		for name, want := range map[string]int{"GetPrintJobs": 8, "GetActivePrintJobs": 4, "GetPrinters": 3, "GetPrinterSlots": 3} {
+			if got := callCount(calls, name); got != want {
+				t.Errorf("%s got %d want %d", name, got, want)
+			}
+		}
+		if snap := s.Snapshot(); snap.Ready || snap.FilamentReady {
+			t.Fatal("outage reads resumed automation")
+		}
+	})
+}
+
 func TestReconciliationRetriesOnlyFailedStartupParts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := loadedClient()
