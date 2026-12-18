@@ -2,6 +2,7 @@ package smartqueue_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -160,5 +161,64 @@ func TestDiscardMatchingDuringChange(t *testing.T) {
 	}
 	if p := s.Snapshot(); p != nil && len(p.Rows) > 0 {
 		t.Fatalf("stale rows %+v", p)
+	}
+}
+
+type delayedReadyAPI struct {
+	*enableAPI
+	release chan struct{}
+}
+
+func (a *delayedReadyAPI) ConfirmPrinterReady(context.Context, string, bool) error {
+	<-a.release
+	return nil
+}
+
+func TestDelayedReadyDoesNotDispatch(t *testing.T) {
+	for _, echo := range []bool{true, false} {
+		t.Run(fmt.Sprintf("echo=%t", echo), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, s := evidenceQueue(t)
+				saveSchedulerState(t, a.statePath, smartqueue.State{Enabled: true, HasMergingSnapshot: true})
+				api := &delayedReadyAPI{a.enableAPI, make(chan struct{})}
+				store := printago.NewStore(api)
+				go store.Run(t.Context())
+				store.RefreshPrinters(t.Context())
+				poll := func() {
+					a.snap.Printers = store.Printers()
+					a.snap.Revision++
+					if err := s.Poll(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				poll()
+				done := make(chan error, 1)
+				go func() { done <- store.ConfirmPrinterReady(t.Context(), "p1", true) }()
+				synctest.Wait()
+				update := func(ready bool) {
+					msg := fmt.Sprintf(`{"action":"UPDATE","entityType":"printers","changes":{"p1":{"confirmedReady":{"new":%t}}}}`, ready)
+					if err := store.Apply("stores/store-1/entities/printers", []byte(msg)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if echo {
+					update(true)
+				}
+				update(false)
+				close(api.release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				poll()
+				if a.runCalls != 0 || a.snap.Printers["p1"].ConfirmedReady {
+					t.Fatalf("late PATCH changed readiness, dispatches=%d", a.runCalls)
+				}
+				update(true)
+				poll()
+				if a.runCalls != 1 {
+					t.Fatalf("real readiness dispatches=%d", a.runCalls)
+				}
+			})
+		})
 	}
 }

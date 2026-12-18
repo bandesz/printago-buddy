@@ -117,6 +117,7 @@ type Store struct {
 	pendingRows   map[string]map[string]map[string]fieldChange
 	repairEvents  map[string]map[string]map[string]fieldChange
 	readyHold     map[string]bool
+	readyPosts    map[string]*readStamp
 	jobStatusHold map[string]string
 	inner         ClientInterface
 	now           func() time.Time
@@ -189,6 +190,7 @@ func NewStore(inner ClientInterface) *Store {
 		},
 		repairEvents:  map[string]map[string]map[string]fieldChange{},
 		readyHold:     map[string]bool{},
+		readyPosts:    map[string]*readStamp{},
 		jobStatusHold: map[string]string{},
 		inner:         inner,
 		now:           time.Now,
@@ -305,15 +307,24 @@ func (s *Store) UpdatePrinterTags(ctx context.Context, printerID string, tags []
 }
 
 func (s *Store) ConfirmPrinterReady(ctx context.Context, printerID string, ready bool) error {
-	if err := s.inner.ConfirmPrinterReady(ctx, printerID, ready); err != nil {
-		return err
+	s.mu.Lock()
+	post := &readStamp{s.generation, s.epoch}
+	if _, known := s.printers[printerID]; known {
+		s.readyPosts[printerID] = post
 	}
+	s.mu.Unlock()
+
+	err := s.inner.ConfirmPrinterReady(ctx, printerID, ready)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, ok := s.printers[printerID]
-	if !ok {
-		return nil
+	if s.readyPosts[printerID] != post {
+		return err
 	}
+	delete(s.readyPosts, printerID)
+	if err != nil || s.staleRead(*post) {
+		return err
+	}
+	row := s.printers[printerID]
 	s.recordRows(printersEntity, printerID, map[string]fieldChange{"confirmedReady": {New: json.RawMessage(strconv.FormatBool(ready))}})
 	if row.ConfirmedReady != ready {
 		s.publish(PrintersChanged)
@@ -1064,6 +1075,11 @@ func (s *Store) saveRows[T any](window *rowRead, collection string, next map[str
 		}
 	}
 	if printers, ok := any(next).(map[string]Printer); ok {
+		for id := range s.printers {
+			if _, exists := printers[id]; !exists {
+				s.forgetReady(id)
+			}
+		}
 		for id, p := range printers {
 			if !window.touched[collection][id] {
 				printers[id] = s.applyReadyHold(id, p)
@@ -2048,9 +2064,16 @@ func (s *Store) applyJobStatusHold(id string, job PrintJob) PrintJob {
 	return job
 }
 
+func (s *Store) forgetReady(id string) {
+	delete(s.readyPosts, id)
+	delete(s.readyHold, id)
+}
+
 // applyReadyHold writes a posted confirmedReady back onto row until a decoded
 // value echoes it. The caller holds s.mu.
 func (s *Store) applyReadyHold(id string, row Printer) Printer {
+	// Even an equal observation can be the reversal after an early echo.
+	delete(s.readyPosts, id)
 	hold, ok := s.readyHold[id]
 	if !ok {
 		return row
@@ -2083,7 +2106,7 @@ func (s *Store) upsertRows(suffix string, msg entityMessage) (bool, error) {
 func (s *Store) deleteRows(suffix string, msg entityMessage) bool {
 	switch suffix {
 	case printersEntity:
-		return deleteIDs(s.printers, msg, nil)
+		return deleteIDs(s.printers, msg, s.forgetReady)
 	case printerSlotsEntity:
 		return deleteIDs(s.slots, msg, nil)
 	case materialsEntity:
